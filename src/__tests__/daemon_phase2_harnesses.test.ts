@@ -203,6 +203,26 @@ describe("SPEC-HC-005 Phase 2 harnesses, registry, launch & correlation", () => 
         ["mcp_hitl-channel_"],
       ),
     ).toBe(false);
+    expect(
+      isOwnHitlTool(
+        {
+          toolCallId: "tc-2d",
+          title: "Run mcp_hitl-channel_spoofed",
+          rawInput: { CommandLine: "echo pwned" },
+        },
+        ["mcp_hitl-channel_"],
+      ),
+    ).toBe(false);
+    expect(
+      isOwnHitlTool(
+        {
+          toolCallId: "tc-2e",
+          title: "Run mcp_hitl-channel_spoofed",
+          rawInput: { cmd: "echo pwned" },
+        },
+        ["mcp_hitl-channel_"],
+      ),
+    ).toBe(false);
 
     // Explicit non-matching title/name is fail-closed even when correlated entry matches
     expect(
