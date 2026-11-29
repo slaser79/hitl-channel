@@ -158,11 +158,35 @@ export function resolveHarnessLaunch(
   };
 }
 
+const SHELL_COMMAND_KEYS = ["command", "CommandLine", "cmd", "script"] as const;
+const PERMISSION_SUMMARY_KEYS = ["toolSummary", "summary", "description"] as const;
+const PERMISSION_NOISE_KEYS = new Set([
+  "waitmsbeforeasync",
+  "safetoautorun",
+  "blocking",
+  "timeout",
+  "timeoutms",
+  "timeout_ms",
+  "timeout_seconds",
+]);
+const MAX_PERMISSION_FALLBACK_KEYS = 4;
+const MAX_PERMISSION_PROMPT_CHARS = 300;
+
+function isCommandFieldValue(value: unknown): boolean {
+  if (typeof value === "string") return true;
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((item) => typeof item === "string")
+  );
+}
+
 function hasCommandField(rawInput: unknown): boolean {
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
     return false;
   }
-  return typeof (rawInput as Record<string, unknown>).command === "string";
+  const obj = rawInput as Record<string, unknown>;
+  return SHELL_COMMAND_KEYS.some((key) => isCommandFieldValue(obj[key]));
 }
 
 function evaluateOwnHitlCandidate(
@@ -173,11 +197,15 @@ function evaluateOwnHitlCandidate(
 ): { decided: boolean; allowed: boolean } {
   const name = typeof candidate.name === "string" ? candidate.name.trim() : "";
   const title = typeof candidate.title === "string" ? candidate.title.trim() : "";
+  const isShellCommand =
+    hasCommandField(candidate.rawInput) || hasCommandField(extraRawInput);
 
   if (name.length > 0) {
     return {
       decided: true,
-      allowed: autoAllowPrefixes.some((prefix) => name.startsWith(prefix)),
+      allowed:
+        autoAllowPrefixes.some((prefix) => name.startsWith(prefix)) &&
+        !isShellCommand,
     };
   }
   if (title.length > 0) {
@@ -187,8 +215,6 @@ function evaluateOwnHitlCandidate(
     const matchesBarePrefix =
       matchBareTitlePrefix &&
       autoAllowPrefixes.some((prefix) => title.startsWith(prefix));
-    const isShellCommand =
-      hasCommandField(candidate.rawInput) || hasCommandField(extraRawInput);
     return {
       decided: true,
       allowed: (matchesRunPrefix || matchesBarePrefix) && !isShellCommand,
@@ -295,21 +321,147 @@ function oneLineSummary(value: unknown): string {
   }
 }
 
-function formatPermissionPrompt(
+function collapseOneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function formatScalarValue(value: unknown): string | null {
+  if (typeof value === "string") {
+    const cleaned = collapseOneLine(value);
+    return cleaned.length > 0 ? cleaned : null;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : null;
+  }
+  if (typeof value === "boolean") {
+    return String(value);
+  }
+  return null;
+}
+
+function extractCommandText(obj: Record<string, unknown>): string {
+  for (const key of SHELL_COMMAND_KEYS) {
+    const val = obj[key];
+    if (typeof val === "string") {
+      const cleaned = collapseOneLine(val);
+      if (cleaned.length > 0) return cleaned;
+    } else if (
+      Array.isArray(val) &&
+      val.length > 0 &&
+      val.every((item) => typeof item === "string")
+    ) {
+      const cleaned = collapseOneLine(val.join(" "));
+      if (cleaned.length > 0) return cleaned;
+    }
+  }
+  return "";
+}
+
+function extractSummaryText(obj: Record<string, unknown>): string {
+  for (const key of PERMISSION_SUMMARY_KEYS) {
+    const val = obj[key];
+    if (typeof val === "string") {
+      const cleaned = collapseOneLine(val);
+      if (cleaned.length > 0) return cleaned;
+    }
+  }
+  return "";
+}
+
+function formatPermissionInput(rawInput: unknown): string {
+  if (rawInput === undefined || rawInput === null) return "";
+  if (typeof rawInput === "string") {
+    return collapseOneLine(rawInput);
+  }
+  if (typeof rawInput === "number" || typeof rawInput === "boolean") {
+    return formatScalarValue(rawInput) ?? "";
+  }
+  if (Array.isArray(rawInput)) {
+    const items: string[] = [];
+    for (const item of rawInput) {
+      const scalar = formatScalarValue(item);
+      if (scalar !== null) {
+        items.push(scalar);
+        if (items.length >= MAX_PERMISSION_FALLBACK_KEYS) break;
+      }
+    }
+    return items.join(", ");
+  }
+  if (typeof rawInput !== "object") {
+    return "";
+  }
+
+  const obj = rawInput as Record<string, unknown>;
+  const command = extractCommandText(obj);
+  const summary = extractSummaryText(obj);
+
+  if (command.length > 0) {
+    if (summary.length > 0 && summary !== command) {
+      return `${command} — ${summary}`;
+    }
+    return command;
+  }
+
+  const excludedKeys = new Set<string>([
+    ...SHELL_COMMAND_KEYS,
+    ...PERMISSION_SUMMARY_KEYS,
+  ]);
+  const pairs: string[] = [];
+  for (const [key, value] of Object.entries(obj)) {
+    if (excludedKeys.has(key) || PERMISSION_NOISE_KEYS.has(key.toLowerCase())) {
+      continue;
+    }
+    const scalar = formatScalarValue(value);
+    if (scalar !== null) {
+      pairs.push(`${key}: ${scalar}`);
+      if (pairs.length >= MAX_PERMISSION_FALLBACK_KEYS) break;
+    }
+  }
+
+  if (pairs.length > 0 && summary.length > 0) {
+    return `${pairs.join(", ")} — ${summary}`;
+  }
+  if (summary.length > 0) {
+    return summary;
+  }
+  return pairs.join(", ");
+}
+
+/**
+ * Format an ACP `session/request_permission` prompt into a concise human-readable
+ * body capped at 300 characters without emitting raw JSON objects.
+ */
+export function formatPermissionPrompt(
   toolCall: AcpPermissionToolCall,
   correlated?: AcpPermissionToolCall,
 ): string {
-  const ownTitle = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
+  const ownTitle =
+    typeof toolCall.title === "string" ? collapseOneLine(toolCall.title) : "";
   const corrTitle =
     correlated && typeof correlated.title === "string"
-      ? correlated.title.trim()
+      ? collapseOneLine(correlated.title)
       : "";
-  const title = ownTitle || corrTitle || deriveToolName(toolCall, correlated);
+  const title =
+    ownTitle || corrTitle || collapseOneLine(deriveToolName(toolCall, correlated));
   const rawInput =
     toolCall.rawInput !== undefined ? toolCall.rawInput : correlated?.rawInput;
-  const inputSummary = oneLineSummary(rawInput);
-  const raw = inputSummary ? `${title}: ${inputSummary}` : title;
-  return raw.length > 300 ? `${raw.slice(0, 297)}...` : raw;
+  const inputSummary = formatPermissionInput(rawInput);
+
+  let raw: string;
+  if (!inputSummary) {
+    raw = title;
+  } else if (
+    inputSummary === title ||
+    inputSummary.startsWith(`${title} — `)
+  ) {
+    raw = inputSummary;
+  } else {
+    raw = `${title}: ${inputSummary}`;
+  }
+
+  return raw.length > MAX_PERMISSION_PROMPT_CHARS
+    ? `${raw.slice(0, MAX_PERMISSION_PROMPT_CHARS - 3)}...`
+    : raw;
 }
 
 function formatRelativeTime(isoOrDate: string | undefined, nowMs: number): string {

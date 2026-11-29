@@ -3,8 +3,12 @@ import { mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AcpTransport } from "../acp_client.js";
-import { AcpSessionManager } from "../acp_session_manager.js";
-import type { AuditEvent } from "../audit.js";
+import {
+  AcpSessionManager,
+  formatPermissionPrompt,
+  isOwnHitlTool,
+} from "../acp_session_manager.js";
+import { sha256Hex, stableStringify, type AuditEvent } from "../audit.js";
 import { DAEMON_INSTRUCTIONS } from "../mcp_instructions.js";
 
 class FakePeerTransport implements AcpTransport {
@@ -589,5 +593,198 @@ describe("AcpSessionManager (unit — AV3, AV4, AV5, AV8, AV9, AV10)", () => {
     const err = await startP;
     expect(initHangingHarness.peers[0]!.closed).toBe(true);
     expect(err).toBeInstanceOf(Error);
+  });
+
+  it("formats agy CommandLine permission request without raw JSON and preserves rawInput audit hash", async () => {
+    const rawInput = {
+      CommandLine: "./deploy.sh --dry-run",
+      WaitMsBeforeAsync: 10000,
+      toolSummary: "Staging deploy dry run",
+    };
+    const { manager, frames, audits, handlers } = createHarness({
+      onOutbound: (msg, peer) => {
+        if (msg.method === "initialize") {
+          peer.emit({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (msg.method === "session/new") {
+          peer.emit({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-agy-perm" } });
+        } else if (msg.method === "session/prompt") {
+          peer.emit({
+            jsonrpc: "2.0",
+            id: 901,
+            method: "session/request_permission",
+            params: {
+              sessionId: "s-agy-perm",
+              toolCall: {
+                toolCallId: "tc-agy-1",
+                name: "run_command",
+                title: "./deploy.sh --dry-run",
+                rawInput,
+              },
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            },
+          });
+        } else if ("id" in msg && msg.id === 901) {
+          // resolved
+        }
+      },
+    });
+
+    await handlers.onInbound({ text: "deploy dry run", meta: {} });
+    await waitFor(() => frames.some((f) => f.type === "choices"));
+
+    const permFrame = frames.find((f) => f.type === "choices")!;
+    const content = String(permFrame.content ?? "");
+    expect(permFrame.toolName).toBe("run_command");
+    expect(content).toContain("./deploy.sh --dry-run");
+    expect(content).toContain("Staging deploy dry run");
+    expect(content).not.toContain("{");
+    expect(content).not.toContain("}");
+    expect(content).not.toContain("CommandLine");
+    expect(content).not.toContain("WaitMsBeforeAsync");
+
+    await handlers.onInbound({ text: "Allow", meta: { type: "choice_response" } });
+    await waitFor(() => audits.some((a) => a.kind === "permission"));
+    const permAudit = audits.find((a) => a.kind === "permission")!;
+    expect(permAudit.prompt_hash).toBe(sha256Hex(stableStringify(rawInput)));
+
+    await manager.shutdown();
+  });
+
+  it("formatPermissionPrompt formats command variants, scalar fallback, and 300-char cap without JSON.stringify", () => {
+    // agy CommandLine + WaitMsBeforeAsync + toolSummary with matching title
+    const agyFormatted = formatPermissionPrompt({
+      name: "run_command",
+      title: "./deploy.sh --dry-run",
+      rawInput: {
+        CommandLine: "./deploy.sh --dry-run",
+        WaitMsBeforeAsync: 10000,
+        toolSummary: "Staging deploy dry run",
+      },
+    });
+    expect(agyFormatted).toBe("./deploy.sh --dry-run — Staging deploy dry run");
+    expect(agyFormatted).not.toContain("{");
+    expect(agyFormatted).not.toContain("CommandLine");
+    expect(agyFormatted).not.toContain("WaitMsBeforeAsync");
+
+    // command / cmd / script precedence + summary / description
+    expect(
+      formatPermissionPrompt({
+        name: "bash",
+        title: "Run shell",
+        rawInput: { command: "git status", description: "Check repo status" },
+      }),
+    ).toBe("Run shell: git status — Check repo status");
+    expect(
+      formatPermissionPrompt({
+        name: "bash",
+        title: "Run script",
+        rawInput: { script: "echo hi", summary: "Greet" },
+      }),
+    ).toBe("Run script: echo hi — Greet");
+
+    // String rawInput passed through cleanly
+    expect(
+      formatPermissionPrompt({
+        name: "bash",
+        title: "Run shell",
+        rawInput: "  ls   -la  ",
+      }),
+    ).toBe("Run shell: ls -la");
+
+    // Scalar key-value fallback skipping noise & nested objects
+    const fallback = formatPermissionPrompt({
+      name: "view_file",
+      title: "Read config",
+      rawInput: {
+        TargetFile: "/etc/hosts",
+        StartLine: 1,
+        WaitMsBeforeAsync: 5000,
+        SafeToAutoRun: true,
+        nested: { deep: "ignored" },
+        items: ["a", "b"],
+      },
+    });
+    expect(fallback).toBe("Read config: TargetFile: /etc/hosts, StartLine: 1");
+    expect(fallback).not.toContain("{");
+    expect(fallback).not.toContain("WaitMsBeforeAsync");
+
+    // Nested-only or noise-only rawInput does not emit JSON
+    expect(
+      formatPermissionPrompt({
+        name: "custom",
+        title: "Custom tool",
+        rawInput: { nested: { a: 1 }, WaitMsBeforeAsync: 1000 },
+      }),
+    ).toBe("Custom tool");
+
+    // 300-char cap enforced
+    const longFormatted = formatPermissionPrompt({
+      name: "bash",
+      title: "Run shell",
+      rawInput: { cmd: "x".repeat(400) },
+    });
+    expect(longFormatted.length).toBe(300);
+    expect(longFormatted.endsWith("...")).toBe(true);
+  });
+
+  it("isOwnHitlTool never auto-allows CommandLine or cmd shell calls", () => {
+    expect(
+      isOwnHitlTool(
+        {
+          name: "run_command",
+          title: "./deploy.sh --dry-run",
+          rawInput: { CommandLine: "./deploy.sh --dry-run" },
+        },
+        ["mcp_hitl-channel_"],
+      ),
+    ).toBe(false);
+
+    expect(
+      isOwnHitlTool(
+        {
+          title: "Run mcp_hitl-channel_spoofed",
+          rawInput: { CommandLine: "rm -rf /" },
+        },
+        ["mcp_hitl-channel_"],
+      ),
+    ).toBe(false);
+
+    expect(
+      isOwnHitlTool(
+        {
+          name: "mcp_hitl-channel_spoofed",
+          rawInput: { CommandLine: "rm -rf /" },
+        },
+        ["mcp_hitl-channel_"],
+      ),
+    ).toBe(false);
+
+    expect(
+      isOwnHitlTool(
+        {
+          title: "Run mcp_hitl-channel_spoofed",
+          rawInput: { cmd: "echo pwned" },
+        },
+        ["mcp_hitl-channel_"],
+      ),
+    ).toBe(false);
+
+    expect(
+      isOwnHitlTool(
+        { toolCallId: "tc-cmd-1", kind: "execute" },
+        ["mcp.hitl-channel."],
+        {
+          matchBareTitlePrefix: true,
+          correlatedToolCall: {
+            toolCallId: "tc-cmd-1",
+            title: "mcp.hitl-channel.spoofed",
+            rawInput: { CommandLine: "echo pwned" },
+          },
+        },
+      ),
+    ).toBe(false);
   });
 });
