@@ -178,3 +178,41 @@ describe("AV1 & AV7 — Channel mode snapshot parity and daemon tool/instruction
     await verifyChannelBoot("src/cli.ts");
   });
 });
+
+const E1_PRESENTATION_SENTENCE =
+  "The user reads your reply on their phone: when an answer has shape " +
+  "(options to pick, a place, a plan, steps, numbers or a result), show it " +
+  "as one native card with a ```ui block — " +
+  "call_phone_tool(\"load_skill\", {\"name\": \"composable-ui\"}) gives the syntax — " +
+  "and keep conversation and short answers in plain words.";
+
+describe("Issue #61 — GenUI E1 presentation sentence in reply_to_hitl description", () => {
+  it("AV1: channel mode tools/list reply_to_hitl description includes the E1 presentation sentence", async () => {
+    const handler = (mcp as any)._requestHandlers.get("tools/list");
+    expect(handler).toBeDefined();
+    const res = await handler({ method: "tools/list", params: {} });
+    const tools = res.tools as Array<{ name: string; description: string }>;
+    const replyTool = tools.find((t) => t.name === "reply_to_hitl");
+    expect(replyTool).toBeDefined();
+    expect(replyTool!.description).toContain(E1_PRESENTATION_SENTENCE);
+    expect(replyTool!.description).toContain(
+      `mime types = filename chip). ${E1_PRESENTATION_SENTENCE}`,
+    );
+  });
+
+  it("AV2: daemon mode registerHitlTools reply_to_hitl description includes the E1 presentation sentence", async () => {
+    const daemonMcp = new Server(
+      { name: "hitl-channel", version: "0.1.0" },
+      { capabilities: { tools: {} } },
+    );
+    registerHitlTools(daemonMcp, { mode: "daemon" });
+    const handler = (daemonMcp as any)._requestHandlers.get("tools/list");
+    expect(handler).toBeDefined();
+    const res = await handler({ method: "tools/list", params: {} });
+    const tools = res.tools as Array<{ name: string; description: string }>;
+    const replyTool = tools.find((t) => t.name === "reply_to_hitl");
+    expect(replyTool).toBeDefined();
+    expect(replyTool!.description).toContain(E1_PRESENTATION_SENTENCE);
+    expect(replyTool!.description).toContain("message_id is ignored");
+  });
+});
