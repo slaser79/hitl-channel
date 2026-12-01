@@ -259,7 +259,12 @@ const CHANNEL_REPLY_TO_HITL_DESCRIPTION =
   "Pass the message_id from the inbound channel tag for threading. " +
   "Optionally include image/file attachments — they render inline " +
   "on the phone CC chat (images = thumbnail + tap-to-zoom; other " +
-  "mime types = filename chip).";
+  "mime types = filename chip). " +
+  "The user reads your reply on their phone: when an answer has shape " +
+  "(options to pick, a place, a plan, steps, numbers or a result), show it " +
+  "as one native card with a ```ui block — " +
+  "call_phone_tool(\"load_skill\", {\"name\": \"composable-ui\"}) gives the syntax — " +
+  "and keep conversation and short answers in plain words.";
 
 const DAEMON_REPLY_TO_HITL_SUFFIX =
   " Interim updates / attachments only; your turn text is delivered automatically; message_id is ignored.";
