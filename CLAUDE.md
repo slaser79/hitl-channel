@@ -89,6 +89,7 @@ bun run src/cli.ts daemon --harness agy --cwd ~/lab/hitl
 - `HITL_CHANNEL_IDENTITY_FILE`: Override identity file path
 - `HITL_CHANNEL_NAME`: Display name (`<harness>@<hostname>` in daemon mode)
 - `HITL_MCP_TRANSPORT` (default: `auto` in daemon mode): `auto`, `http`, or `stdio` (`mcp-shim`)
+- `HITL_DANGEROUSLY_SKIP_PERMISSIONS` (default: `false` in daemon mode): Set to `1`/`true` (or pass `--dangerously-skip-permissions`) to auto-approve host tool permission requests without phone confirmation (opt-in; forwarded to `agy acp`)
 - `HITL_AGY_BIN` / `HITL_CODEX_ACP_BIN` / `HITL_HERMES_BIN`: Override harness binary path
 - `INITIAL_AGENT_MODE`: Initial Codex mode (e.g., `workspace-write` or `read-only` to surface phone approval cards)
 - `HITL_CHANNEL_API_KEY`: Legacy API key (optional)

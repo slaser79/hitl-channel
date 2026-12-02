@@ -72,6 +72,7 @@ export interface HarnessDefinition {
   name: string;
   command: string;
   args: string[];
+  skipPermissionsArgs?: string[];
   fallbackCommand?: string;
   fallbackArgs?: string[];
   commandEnvVar?: string;
@@ -90,6 +91,7 @@ export const HARNESS_REGISTRY: Record<string, HarnessDefinition> = {
     name: "agy",
     command: "agy",
     args: ["acp"],
+    skipPermissionsArgs: ["--dangerously-skip-permissions"],
     commandEnvVar: "HITL_AGY_BIN",
     defaultPort: 8790,
     defaultMcpTransport: "http",
@@ -142,19 +144,24 @@ export function resolveHarnessLaunch(
   def: HarnessDefinition,
   env: NodeJS.ProcessEnv = process.env,
   whichFn: (cmd: string) => string | null = (cmd) => Bun.which(cmd),
+  opts?: { dangerouslySkipPermissions?: boolean },
 ): { command: string; args: string[] } {
+  const extraArgs =
+    opts?.dangerouslySkipPermissions && def.skipPermissionsArgs?.length
+      ? def.skipPermissionsArgs
+      : [];
   if (def.commandEnvVar) {
     const override = env[def.commandEnvVar]?.trim();
     if (override) {
-      return { command: override, args: [...def.args] };
+      return { command: override, args: [...def.args, ...extraArgs] };
     }
   }
   if (!def.fallbackCommand || whichFn(def.command)) {
-    return { command: def.command, args: [...def.args] };
+    return { command: def.command, args: [...def.args, ...extraArgs] };
   }
   return {
     command: def.fallbackCommand,
-    args: [...(def.fallbackArgs ?? def.args)],
+    args: [...(def.fallbackArgs ?? def.args), ...extraArgs],
   };
 }
 
@@ -1045,6 +1052,7 @@ export interface AcpSessionManagerOptions {
   maxWorkerProcesses?: number;
   workerOutboxPath?: string;
   workerGcIntervalMs?: number;
+  dangerouslySkipPermissions?: boolean;
 }
 
 export class AcpSessionManager {
@@ -1077,6 +1085,7 @@ export class AcpSessionManager {
   private readonly maxWorkerSessions: number;
   private readonly workerIdleTtlMs: number;
   private readonly maxWorkerProcesses: number;
+  private readonly dangerouslySkipPermissions: boolean;
 
   private client: AcpClient | null = null;
   private pendingClient: AcpClient | null = null;
@@ -1175,6 +1184,7 @@ export class AcpSessionManager {
     this.maxWorkerSessions = opts.maxWorkerSessions ?? DEFAULT_MAX_WORKER_SESSIONS;
     this.workerIdleTtlMs = opts.workerIdleTtlMs ?? DEFAULT_WORKER_IDLE_TTL_MS;
     this.maxWorkerProcesses = opts.maxWorkerProcesses ?? DEFAULT_MAX_WORKER_PROCESSES;
+    this.dangerouslySkipPermissions = opts.dangerouslySkipPermissions === true;
     this.workerOutbox = new WorkerOutbox({
       instanceId: this.instanceId,
       filePath: opts.workerOutboxPath,
@@ -1528,7 +1538,9 @@ export class AcpSessionManager {
     }
 
     this.startPromise = (async () => {
-      const launch = resolveHarnessLaunch(this.harness);
+      const launch = resolveHarnessLaunch(this.harness, process.env, undefined, {
+        dangerouslySkipPermissions: this.dangerouslySkipPermissions,
+      });
       const transport = this.transportFactory(
         launch.command,
         launch.args,
@@ -3275,6 +3287,7 @@ export class AcpSessionManager {
     const promptHash = sha256Hex(stableStringify(rawInputForHash));
 
     if (
+      this.dangerouslySkipPermissions ||
       isOwnHitlTool(toolCall, this.harness.autoAllowPrefixes, {
         matchBareTitlePrefix: this.harness.matchBareTitlePrefix,
         correlatedToolCall: correlated,
@@ -4674,7 +4687,9 @@ export class AcpSessionManager {
       }
 
       if (this.workerProcesses.length < this.maxWorkerProcesses) {
-        const launch = resolveHarnessLaunch(this.harness);
+        const launch = resolveHarnessLaunch(this.harness, process.env, undefined, {
+        dangerouslySkipPermissions: this.dangerouslySkipPermissions,
+      });
         const transport = this.transportFactory(launch.command, launch.args, {
           cwd: this.defaultCwd,
         });
