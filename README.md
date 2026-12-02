@@ -97,6 +97,7 @@ Claude Code (your terminal)
 | `HITL_CHANNEL_HOME` | `~/.hitl/channels` | Directory for paired devices, audit logs, and identity files |
 | `HITL_CHANNEL_IDENTITY_FILE` | `identity.json` in the channel home (daemon: `identity-daemon-<harness>.json`) | Override identity file path |
 | `HITL_MCP_TRANSPORT` | `auto` (daemon mode) | MCP transport: `auto`, `http`, or `stdio` (`mcp-shim`) |
+| `HITL_DANGEROUSLY_SKIP_PERMISSIONS` | `false` (daemon mode) | Set to `1` / `true` to auto-approve host tool permission requests without phone confirmation (opt-in) |
 | `HITL_AGY_BIN` / `HITL_CODEX_ACP_BIN` / `HITL_HERMES_BIN` | binary on `PATH` | Override harness binary path in daemon mode |
 | `HITL_CHANNEL_API_KEY` | (none) | Legacy API key auth (optional) |
 
@@ -162,6 +163,7 @@ If an ACP harness does not support HTTP MCP (`mcpCapabilities.http === false`), 
 | `--name <displayName>` | `<harness>@<hostname>` | Override instance display name |
 | `--cwd <dir>` | current working directory | Default directory for auto-created / `/new` sessions |
 | `--mcp-transport <mode>` | `auto` (or `HITL_MCP_TRANSPORT`) | MCP injection mode: `auto`, `http`, or `stdio` (`mcp-shim`) |
+| `--dangerously-skip-permissions` | `false` (or `HITL_DANGEROUSLY_SKIP_PERMISSIONS=1`) | Auto-approve all host tool permission requests (opt-in; forwarded to `agy acp`) |
 
 ### Using Daemon Mode from the HITL App
 

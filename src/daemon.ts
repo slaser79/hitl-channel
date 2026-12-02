@@ -25,7 +25,14 @@ export interface DaemonCliArgs {
   name?: string;
   cwd: string;
   mcpTransport: McpTransportMode;
+  dangerouslySkipPermissions: boolean;
   help: boolean;
+}
+
+function parseBooleanEnv(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
 }
 
 function parseMcpTransportMode(raw: string): McpTransportMode {
@@ -59,12 +66,19 @@ export function parseDaemonArgs(argv: string[]): DaemonCliArgs {
   let mcpTransport: McpTransportMode = rawEnvTransport
     ? parseMcpTransportMode(rawEnvTransport)
     : "auto";
+  let dangerouslySkipPermissions = parseBooleanEnv(
+    process.env.HITL_DANGEROUSLY_SKIP_PERMISSIONS,
+  );
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "-h" || arg === "--help") {
       help = true;
+      continue;
+    }
+    if (arg === "--dangerously-skip-permissions") {
+      dangerouslySkipPermissions = true;
       continue;
     }
     if (arg === "--harness" || arg.startsWith("--harness=")) {
@@ -113,7 +127,15 @@ export function parseDaemonArgs(argv: string[]): DaemonCliArgs {
   const defaultPort = HARNESS_REGISTRY[harness]?.defaultPort ?? 8790;
   const port = explicitPort ?? envPort ?? defaultPort;
 
-  return { harness, port, name, cwd, mcpTransport, help };
+  return {
+    harness,
+    port,
+    name,
+    cwd,
+    mcpTransport,
+    dangerouslySkipPermissions,
+    help,
+  };
 }
 
 function constantTimeBearerMatch(
@@ -321,6 +343,7 @@ export interface StartDaemonOptions {
   maxWorkerSessions?: number;
   workerIdleTtlMs?: number;
   maxWorkerProcesses?: number;
+  dangerouslySkipPermissions?: boolean;
 }
 
 export interface DaemonHandle {
@@ -353,6 +376,9 @@ export async function startDaemon(
   const mcpTransport: McpTransportMode =
     options.mcpTransport ??
     (rawEnvTransport ? parseMcpTransportMode(rawEnvTransport) : "auto");
+  const dangerouslySkipPermissions =
+    options.dangerouslySkipPermissions ??
+    parseBooleanEnv(process.env.HITL_DANGEROUSLY_SKIP_PERMISSIONS);
 
   const identityFile =
     options.identityFile ??
@@ -407,6 +433,7 @@ export async function startDaemon(
     maxWorkerSessions: options.maxWorkerSessions,
     workerIdleTtlMs: options.workerIdleTtlMs,
     maxWorkerProcesses: options.maxWorkerProcesses,
+    dangerouslySkipPermissions,
     onPairingCode: async (code) => {
       process.stdout.write(`PAIRING CODE: ${code}\n`);
       if (options.enableDesktopNotifications !== false) {
@@ -457,6 +484,11 @@ export async function startDaemon(
   process.stderr.write(`[hitl-channel] Instance ID: ${identity.instanceId}\n`);
   process.stderr.write(`[hitl-channel] Display Name: ${identity.displayName}\n`);
   process.stderr.write(`[hitl-channel] Loopback MCP: ${mcpHandle.url}\n`);
+  if (dangerouslySkipPermissions) {
+    process.stderr.write(
+      `[hitl-channel] WARNING: --dangerously-skip-permissions enabled; host tool calls will auto-approve without phone confirmation\n`,
+    );
+  }
 
   let stopped = false;
   const shutdown = async () => {
@@ -506,8 +538,9 @@ export async function runDaemonCli(argv: string[]): Promise<void> {
         "  --port <port>             HTTP/WS bridge port (defaults: agy=8790, codex=8791, hermes=8792)",
         "  --name <name>             Display name (default: <harness>@<hostname>)",
         "  --cwd <dir>               Default working directory (default: cwd)",
-        "  --mcp-transport <mode>    MCP transport: auto, http, stdio (default: auto)",
-        "  -h, --help                Show this help message",
+        "  --mcp-transport <mode>            MCP transport: auto, http, stdio (default: auto)",
+        "  --dangerously-skip-permissions    Auto-approve all host tool permission requests (opt-in; env: HITL_DANGEROUSLY_SKIP_PERMISSIONS=1)",
+        "  -h, --help                        Show this help message",
         "",
       ].join("\n"),
     );
@@ -537,6 +570,7 @@ export async function runDaemonCli(argv: string[]): Promise<void> {
     name: parsed.name,
     cwd: parsed.cwd,
     mcpTransport: parsed.mcpTransport,
+    dangerouslySkipPermissions: parsed.dangerouslySkipPermissions,
   });
 
   if (exitRequestedDuringBoot) {
