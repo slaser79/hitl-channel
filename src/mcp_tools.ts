@@ -9,6 +9,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import {
   broadcastReply,
+  deliverChoicesFrame,
   unicastFrame,
   unicastCorrelatedFrame,
   getMostRecentlyActiveClient,
@@ -41,6 +42,7 @@ export interface RegisterHitlToolsOptions {
   requestAcpSessionId?: string | null;
   getFallbackAcpSessionId?: () => string | null;
   getFallbackTurnId?: () => string | null;
+  getSessionDeviceId?: (acpSessionId?: string | null) => string | undefined;
   getWorkerContext?: (acpSessionId: string) => WorkerSessionContext | null;
   onWorkerReply?: (
     acpSessionId: string,
@@ -57,11 +59,30 @@ export interface RegisterHitlToolsOptions {
     acpSessionId: string,
     args: Record<string, unknown>,
   ) => { handled: boolean; requestId?: string; error?: string };
-  onChoicesPresented?: (choiceId: string) => void;
+  onChoicesPresented?: (choiceId: string, acpSessionId?: string | null) => void;
   onReplySent?: (acpSessionId?: string | null) => void;
 }
 
 export type HitlToolsOptions = RegisterHitlToolsOptions;
+
+function resolveUnicastTargetDevice(
+  explicitDevice: unknown,
+  acpSessionId: string | null | undefined,
+  options: RegisterHitlToolsOptions,
+): string | undefined {
+  const explicit =
+    typeof explicitDevice === "string" && explicitDevice.trim().length > 0
+      ? explicitDevice.trim()
+      : undefined;
+  if (explicit) return explicit;
+  if (options.mode === "daemon") {
+    const sessionDeviceId = options.getSessionDeviceId?.(acpSessionId);
+    if (sessionDeviceId && getMostRecentlyActiveClient(sessionDeviceId)) {
+      return sessionDeviceId;
+    }
+  }
+  return undefined;
+}
 
 function resolveDaemonAcpSessionId(
   rawConvId: unknown,
@@ -707,6 +728,7 @@ export function registerHitlTools(
           device_id: tokenHash,
           connected_at: ws.data?.connectedAt ?? null,
           last_seen: ws.data?.lastSeen ?? null,
+          last_interaction_at: ws.data?.lastInteractionAt ?? null,
           is_active: ws === mostActive,
         };
       });
@@ -724,7 +746,10 @@ export function registerHitlTools(
       const prompt = args.prompt as string;
       const choices = args.choices as string[];
       const multiSelect = args.multi_select as boolean | undefined;
-      const targetDevice = args.device as string | undefined;
+      const targetDevice =
+        typeof args.device === "string" && args.device.trim().length > 0
+          ? args.device.trim()
+          : undefined;
 
       process.stderr.write(
         `[hitl-channel] Choices: ${prompt} [${choices.join(", ")}] (multi: ${multiSelect ?? false})\n`
@@ -789,20 +814,20 @@ export function registerHitlTools(
         ...(options.mode === "daemon" && turnId ? { turnId } : {}),
       };
 
-      const unicastResult = unicastFrame(frame, targetDevice);
-      if (!unicastResult.delivered) {
+      const deliveryResult = deliverChoicesFrame(frame, targetDevice);
+      if (!deliveryResult.delivered) {
         return {
           isError: true,
           content: [
             {
               type: "text" as const,
-              text: `present_choices_to_hitl failed: ${unicastResult.error ?? "no_phone_connected"}`,
+              text: `present_choices_to_hitl failed: ${deliveryResult.error ?? "no_phone_connected"}`,
             },
           ],
         };
       }
 
-      options.onChoicesPresented?.(frameId);
+      options.onChoicesPresented?.(frameId, acpSessionId);
 
       const identity = await getIdentity();
       appendAudit({
@@ -816,7 +841,7 @@ export function registerHitlTools(
         duration_ms: null,
         attachment_count: 0,
         attachment_bytes: 0,
-        device_id: unicastResult.targetDevice ?? null,
+        device_id: deliveryResult.targetDevice ?? null,
         ...acpAuditField,
       }).catch((err) =>
         process.stderr.write(
@@ -848,7 +873,11 @@ export function registerHitlTools(
         };
       }
       const filter = (args.filter as string | undefined) ?? undefined;
-      const targetDevice = args.device as string | undefined;
+      const targetDevice = resolveUnicastTargetDevice(
+        args.device,
+        acpSessionId,
+        options,
+      );
       const requestId = generateRequestId();
       const frame = {
         type: "list_tools_request" as const,
@@ -949,7 +978,11 @@ export function registerHitlTools(
         300,
         Math.max(1, Number.isFinite(rawTimeout) ? rawTimeout : 60),
       );
-      const targetDevice = args.device as string | undefined;
+      const targetDevice = resolveUnicastTargetDevice(
+        args.device,
+        acpSessionId,
+        options,
+      );
       const identity = await getIdentity();
       const requestId = generateRequestId();
       const frame = {
@@ -1310,7 +1343,11 @@ export function registerHitlTools(
         };
       }
 
-      const targetDevice = args.device as string | undefined;
+      const targetDevice = resolveUnicastTargetDevice(
+        args.device,
+        acpSessionId,
+        options,
+      );
       const identity = await getIdentity();
       const timeoutSeconds = 60;
       const requestId = generateRequestId();
@@ -1509,7 +1546,17 @@ export function registerHitlTools(
           };
         }
       }
-      return presentQuestionsToHitl(args, {
+      const targetDevice = resolveUnicastTargetDevice(
+        args.device,
+        acpSessionId,
+        options,
+      );
+      const resolvedArgs =
+        targetDevice &&
+        !(typeof args.device === "string" && args.device.trim().length > 0)
+          ? { ...args, device: targetDevice }
+          : args;
+      return presentQuestionsToHitl(resolvedArgs, {
         correlator,
         unicastFrame,
         clientsSize: () => clients.size,
@@ -1752,7 +1799,11 @@ export function registerHitlTools(
         300,
         Math.max(1, Number.isFinite(rawTimeout) ? rawTimeout : defaultTimeout),
       );
-      const targetDevice = args.device as string | undefined;
+      const targetDevice = resolveUnicastTargetDevice(
+        args.device,
+        origin.acp_session_id ?? acpSessionId,
+        options,
+      );
       const identity = await getIdentity();
       const requestId = generateRequestId();
       const frame = {

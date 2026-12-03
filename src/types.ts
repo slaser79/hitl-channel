@@ -50,6 +50,7 @@ export interface HitlWebSocketData {
   tokenHash?: string;
   connectedAt?: string;
   lastSeen?: string;
+  lastInteractionAt?: string;
   proto?: number;
   features?: Set<string>;
   [key: string]: unknown;

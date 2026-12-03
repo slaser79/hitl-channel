@@ -154,6 +154,7 @@ export interface LoopbackMcpServerOptions {
   token?: string;
   getFallbackAcpSessionId?: () => string | null;
   getFallbackTurnId?: () => string | null;
+  getSessionDeviceId?: (acpSessionId?: string | null) => string | undefined;
   resolveBoundAcpSessionId?: (bindingId: string) => string | null;
   getWorkerContext?: (acpSessionId: string) => WorkerSessionContext | null;
   onWorkerReply?: (
@@ -171,7 +172,7 @@ export interface LoopbackMcpServerOptions {
     acpSessionId: string,
     args: Record<string, unknown>,
   ) => { handled: boolean; requestId?: string; error?: string };
-  onChoicesPresented?: (choiceId: string) => void;
+  onChoicesPresented?: (choiceId: string, acpSessionId?: string | null) => void;
   onReplySent?: (acpSessionId?: string | null) => void;
 }
 
@@ -268,6 +269,7 @@ export function startLoopbackMcpServer(
         requestAcpSessionId,
         getFallbackAcpSessionId: opts.getFallbackAcpSessionId,
         getFallbackTurnId: opts.getFallbackTurnId,
+        getSessionDeviceId: opts.getSessionDeviceId,
         getWorkerContext: opts.getWorkerContext,
         onWorkerReply: opts.onWorkerReply,
         onWorkerChoices: opts.onWorkerChoices,
@@ -402,6 +404,7 @@ export async function startDaemon(
   const mcpHandle = startLoopbackMcpServer({
     getFallbackAcpSessionId: () => manager.getAttributionSessionId(),
     getFallbackTurnId: () => manager.getActiveTurnId(),
+    getSessionDeviceId: (sid) => manager.getSessionDeviceId(sid),
     resolveBoundAcpSessionId: (bindingId) =>
       manager.resolveBoundAcpSessionId(bindingId),
     getWorkerContext: (sid) => manager.getWorkerContext(sid),
@@ -411,7 +414,8 @@ export async function startDaemon(
       manager.handleWorkerChoicesTool(sid, prompt, choices, multiSelect),
     onWorkerQuestions: (sid, args) =>
       manager.handleWorkerQuestionsTool(sid, args),
-    onChoicesPresented: (choiceId) => manager.onChoicesPresented(choiceId),
+    onChoicesPresented: (choiceId, sid) =>
+      manager.onChoicesPresented(choiceId, sid),
     onReplySent: (sid) => manager.onReplySent(sid),
   });
 
