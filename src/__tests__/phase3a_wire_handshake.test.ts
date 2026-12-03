@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { Bonjour, type ServiceConfig } from "bonjour-service";
@@ -17,6 +16,7 @@ import {
 } from "../http_bridge.js";
 import { startMDNS, stopMDNS } from "../mdns.js";
 import type { HitlWebSocket } from "../types.js";
+import { createTestTempDir } from "./test_temp_dir.js";
 
 const FAKE_AGENT_PATH = join(import.meta.dir, "fixtures", "fake_acp_agent.ts");
 
@@ -57,9 +57,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3a AV1: /instance, mDNS, client_hello fe
   });
 
   function setupIsolatedEnv() {
-    const dir = mkdtempSync(
-      join(process.env.HITL_CHANNEL_TEST_ROOT || tmpdir(), "hitl-p3a-wire-"),
-    );
+    const dir = createTestTempDir("hitl-p3a-wire-");
     const prev = {
       HOME: process.env.HOME,
       HITL_CHANNEL_IDENTITY_FILE: process.env.HITL_CHANNEL_IDENTITY_FILE,
