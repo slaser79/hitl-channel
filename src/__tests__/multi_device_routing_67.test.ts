@@ -224,6 +224,17 @@ describe("Issue #67: Multi-device liveness vs interaction, per-session affinity,
       }),
     );
 
+    // Mismatched-device tool_call_result for a LIVE request_id targeted to Phone A
+    // must be dropped and MUST NOT update Phone B's lastInteractionAt.
+    const liveWaiter = correlator.register<{ success: boolean }>("req-target-a", 5000, hashA);
+    connB2.ws.send(
+      JSON.stringify({
+        type: "tool_call_result",
+        request_id: "req-target-a",
+        success: true,
+      }),
+    );
+
     await waitFor(
       () =>
         controlFrames.includes("session_list_request") &&
@@ -233,6 +244,10 @@ describe("Issue #67: Multi-device liveness vs interaction, per-session affinity,
 
     // Phone B's lastSeen is newer than Phone A's, but Phone A remains active!
     expect(getMostRecentlyActiveClient()?.data?.tokenHash).toBe(hashA);
+    expect(
+      correlator.resolve("req-target-a", { success: true }, hashA),
+    ).toBe(true);
+    await liveWaiter;
 
     const listRes = await callMcpTool(mcpServer, "list_devices", {});
     const { devices } = JSON.parse((listRes.content[0] as { text: string }).text) as {

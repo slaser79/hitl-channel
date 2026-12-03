@@ -1266,6 +1266,7 @@ export function startHttpBridge(
               );
               return;
             }
+            // Reached only after target-device validation and correlator.resolve(...) succeeded.
             if (
               frameType === "questions_batch_result" ||
               frameType === "tool_call_result"
