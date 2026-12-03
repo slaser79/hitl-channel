@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { AcpTransport } from "../acp_client.js";
 import {
@@ -10,6 +9,7 @@ import {
 } from "../acp_session_manager.js";
 import type { AuditEvent } from "../audit.js";
 import { parseDaemonArgs } from "../daemon.js";
+import { createTestTempDir } from "./test_temp_dir.js";
 
 class FakeTransport implements AcpTransport {
   readonly pid = 42424;
@@ -66,7 +66,7 @@ describe("Issue #63 — opt-in --dangerously-skip-permissions", () => {
     prevEnvSkip = process.env.HITL_DANGEROUSLY_SKIP_PERMISSIONS;
     delete process.env.HITL_DANGEROUSLY_SKIP_PERMISSIONS;
     prevHome = process.env.HOME;
-    tempHome = mkdtempSync(join(tmpdir(), "hitl-skip-perm-"));
+    tempHome = createTestTempDir("hitl-skip-perm-");
     process.env.HOME = tempHome;
   });
 

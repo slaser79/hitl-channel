@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { AcpTransport } from "../acp_client.js";
 import {
@@ -10,6 +9,7 @@ import {
 } from "../acp_session_manager.js";
 import { sha256Hex, stableStringify, type AuditEvent } from "../audit.js";
 import { DAEMON_INSTRUCTIONS } from "../mcp_instructions.js";
+import { createTestTempDir } from "./test_temp_dir.js";
 
 class FakePeerTransport implements AcpTransport {
   readonly pid = 99999;
@@ -69,7 +69,7 @@ describe("AcpSessionManager (unit — AV3, AV4, AV5, AV8, AV9, AV10)", () => {
 
   beforeEach(() => {
     prevHome = process.env.HOME;
-    tempHome = mkdtempSync(join(tmpdir(), "hitl-sm-home-"));
+    tempHome = createTestTempDir("hitl-sm-home-");
     process.env.HOME = tempHome;
   });
 

@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { AcpTransport } from "../acp_client.js";
 import { AcpSessionManager } from "../acp_session_manager.js";
@@ -12,6 +11,7 @@ import {
   type InboundMessage,
 } from "../http_bridge.js";
 import type { HitlWebSocket } from "../types.js";
+import { createTestTempDir } from "./test_temp_dir.js";
 
 class FakePeerTransport implements AcpTransport {
   readonly pid = 77777;
@@ -74,7 +74,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3a AV7: choices_id / option_id HTTP corr
   beforeEach(() => {
     prevHome = process.env.HOME;
     prevApiKey = process.env.HITL_CHANNEL_API_KEY;
-    tempHome = mkdtempSync(join(tmpdir(), "hitl-p3a-choices-"));
+    tempHome = createTestTempDir("hitl-p3a-choices-");
     process.env.HOME = tempHome;
     clients.clear();
     replyBuffer.drain();

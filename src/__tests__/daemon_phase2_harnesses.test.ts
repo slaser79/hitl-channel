@@ -521,7 +521,7 @@ describe("SPEC-HC-005 Phase 2 Integration (Codex, Hermes, stdio mcp-shim)", () =
 
   it("stdio_only capability triggers automatic mcp-shim fallback end-to-end", async () => {
     const dir = setupEnv();
-    const { logFile, replies, toolCalls, post } = await bootFakeHarnessDaemon(
+    const { daemon, logFile, replies, toolCalls, post } = await bootFakeHarnessDaemon(
       dir,
       "codex",
       "stdio_only",
@@ -540,11 +540,17 @@ describe("SPEC-HC-005 Phase 2 Integration (Codex, Hermes, stdio mcp-shim)", () =
     const args = mcp?.args as string[];
     expect(args[0]).toBe("run");
     expect(args[2]).toBe("mcp-shim");
-    expect(args.join(" ")).not.toContain("phase2"); // bearer token stays in env, not argv
+    const cliFlags = args.slice(2).join(" ");
+    expect(cliFlags).not.toContain("--token");
+    expect(cliFlags).not.toContain("phase2");
+    expect(daemon.mcpToken.length).toBeGreaterThan(0);
+    expect(args.join(" ")).not.toContain(daemon.mcpToken); // bearer token stays in env, not argv
     const envPairs = mcp?.env as Array<{ name: string; value: string }>;
-    expect(envPairs.some((e) => e.name === "HITL_MCP_SHIM_TOKEN" && e.value.length > 0)).toBe(
-      true,
-    );
+    expect(
+      envPairs.some(
+        (e) => e.name === "HITL_MCP_SHIM_TOKEN" && e.value === daemon.mcpToken,
+      ),
+    ).toBe(true);
 
     const toolsListEvt = events.find((e) => e.event === "stdio_mcp_tools_list");
     expect(toolsListEvt?.toolNames as string[]).toContain("call_phone_tool");

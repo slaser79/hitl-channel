@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { spawnAcpTransport, type AcpTransport } from "../acp_client.js";
@@ -20,6 +19,7 @@ import type {
   ModelsStateFrame,
   SessionErrorFrame,
 } from "../types.js";
+import { createTestTempDir } from "./test_temp_dir.js";
 
 const FAKE_MC_AGENT_PATH = join(
   import.meta.dir,
@@ -117,7 +117,7 @@ describe("SPEC-HITL-APP-10831 Phase 2 AV5 & AV6: models, session_set_model, comm
   beforeEach(() => {
     prevHome = process.env.HOME;
     prevApiKey = process.env.HITL_CHANNEL_API_KEY;
-    tempHome = mkdtempSync(join(process.env.HITL_CHANNEL_TEST_ROOT || tmpdir(), "hitl-10831-p2-"));
+    tempHome = createTestTempDir("hitl-10831-p2-");
     process.env.HOME = tempHome;
     process.env.HITL_CHANNEL_API_KEY = "p2-mc-key";
     clients.clear();
