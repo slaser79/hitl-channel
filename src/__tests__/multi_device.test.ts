@@ -193,32 +193,71 @@ describe("Multi-device routing and arbitration (Issue #40)", () => {
     expect(req4.type).toBe("questions_batch_request");
   });
 
-  it("AV3e: present_choices_to_hitl sends choices frame to unicast target", async () => {
+  it("AV3e: present_choices_to_hitl mirrors untargeted choices across open clients and unicasts when explicit device is given", async () => {
     const callTool = getCallHandler();
     const clientA = createMockSocket("hash-device-A", Date.now() - 5000);
     const clientB = createMockSocket("hash-device-B", Date.now());
     clients.add(clientA);
     clients.add(clientB);
 
-    await callTool("present_choices_to_hitl", {
+    // Untargeted present_choices_to_hitl mirrors to both open sockets
+    const mirrorRes = await callTool("present_choices_to_hitl", {
       prompt: "Pick one",
       choices: ["Choice 1", "Choice 2"],
     });
-    expect(clientA.sent.length).toBe(0);
+    expect(mirrorRes.isError).toBeUndefined();
+    expect(clientA.sent.length).toBe(1);
     expect(clientB.sent.length).toBe(1);
-    const req5 = JSON.parse(clientB.sent[0]!);
-    expect(req5.type).toBe("choices");
+    const reqA = JSON.parse(clientA.sent[0]!);
+    const reqB = JSON.parse(clientB.sent[0]!);
+    expect(reqA.type).toBe("choices");
+    expect(reqB.type).toBe("choices");
+    expect(reqA.id).toBe(reqB.id);
+
+    // Explicit device overrides mirror and unicasts ONLY to target socket
+    const targetedRes = await callTool("present_choices_to_hitl", {
+      prompt: "Targeted pick",
+      choices: ["Only A", "Skip"],
+      device: "hash-device-A",
+    });
+    expect(targetedRes.isError).toBeUndefined();
+    expect(clientA.sent.length).toBe(2);
+    expect(clientB.sent.length).toBe(1);
+
+    // Unknown explicit device fails clearly without mirroring
+    const unknownRes = await callTool("present_choices_to_hitl", {
+      prompt: "Unknown target",
+      choices: ["X", "Y"],
+      device: "nonexistent-device",
+    });
+    expect(unknownRes.isError).toBe(true);
+    expect((unknownRes.content[0] as { text: string }).text).toContain(
+      "device 'nonexistent-device' not found",
+    );
+    expect(clientA.sent.length).toBe(2);
+    expect(clientB.sent.length).toBe(1);
   });
 
-  it("AV5: The grep invariant holds — for (const ws of clients) appears ONLY in broadcastReply", async () => {
+  it("AV5: The grep invariant holds — for (const ws of clients) appears ONLY in broadcastReply and deliverChoicesFrame", async () => {
     const bridgeSrc = await readFile("src/http_bridge.ts", "utf8");
     const serverSrc = await readFile("src/server.ts", "utf8");
     const batchSrc = await readFile("src/questions_batch.ts", "utf8");
+    const toolsSrc = await readFile("src/mcp_tools.ts", "utf8");
 
-    const allCode = `${bridgeSrc}\n${serverSrc}\n${batchSrc}`;
-    const matches = allCode.match(/for\s*\(\s*const\s+\w+\s+of\s+clients\s*\)/g) ?? [];
+    const allCode = `${bridgeSrc}\n${serverSrc}\n${batchSrc}\n${toolsSrc}`;
+    const loopPattern = /for\s*\(\s*const\s+\w+\s+of\s+clients\s*\)/g;
+    const matches = allCode.match(loopPattern) ?? [];
 
-    expect(matches.length).toBe(1);
+    expect(matches.length).toBe(2);
+
+    const deliverFnMatch = bridgeSrc.match(
+      /export function deliverChoicesFrame[\s\S]*?\n\}/,
+    );
+    const broadcastFnMatch = bridgeSrc.match(
+      /export function broadcastReply[\s\S]*?\n\}/,
+    );
+    expect(deliverFnMatch?.[0].match(loopPattern)?.length).toBe(1);
+    expect(broadcastFnMatch?.[0].match(loopPattern)?.length).toBe(1);
   });
 
   it("AV6 & AV7: Late/second response cannot alter settled result & deny-fast-path race is removed", async () => {

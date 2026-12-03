@@ -274,12 +274,16 @@ export async function presentQuestionsToHitl(
     )
   );
   if (!unicastResult.delivered) {
+    const reason =
+      unicastResult.error && unicastResult.error !== "no_phone_connected"
+        ? unicastResult.error
+        : "no_phone_connected_post_check";
     return {
       isError: true,
       content: [
         {
           type: "text" as const,
-          text: `present_questions_to_hitl failed: no_phone_connected_post_check (request_id=${requestId})`,
+          text: `present_questions_to_hitl failed: ${reason} (request_id=${requestId})`,
         },
       ],
     };

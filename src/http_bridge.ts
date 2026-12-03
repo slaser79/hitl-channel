@@ -35,6 +35,14 @@ export interface UnicastResult {
   error?: string;
 }
 
+export interface DeliverChoicesResult {
+  delivered: boolean;
+  deliveredCount: number;
+  targetDevice?: string;
+  targetDevices: string[];
+  error?: string;
+}
+
 export type CorrelatedUnicastResult<T> =
   | {
       delivered: true;
@@ -47,12 +55,33 @@ export type CorrelatedUnicastResult<T> =
       error: string;
     };
 
+function parseTimestampMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function compareClientsByActivityDesc(a: HitlWebSocket, b: HitlWebSocket): number {
+  const interA = parseTimestampMs(a.data?.lastInteractionAt);
+  const interB = parseTimestampMs(b.data?.lastInteractionAt);
+  if (interA !== interB) {
+    return interB - interA;
+  }
+  const seenA = parseTimestampMs(a.data?.lastSeen);
+  const seenB = parseTimestampMs(b.data?.lastSeen);
+  return seenB - seenA;
+}
+
 /**
  * Find the most-recently-active connected client, or target a specific device by tokenHash.
+ * Prioritizes genuine human interaction (`lastInteractionAt`) over passive keepalive/ACK
+ * liveness (`lastSeen`), falling back to `lastSeen` only when neither has interacted.
  */
 export function getMostRecentlyActiveClient(targetDevice?: string): HitlWebSocket | undefined {
   const openClients = Array.from(clients).filter((ws) => ws.readyState === 1);
   if (openClients.length === 0) return undefined;
+
+  openClients.sort(compareClientsByActivityDesc);
 
   if (targetDevice) {
     const exact = openClients.find((ws) => ws.data?.tokenHash === targetDevice);
@@ -63,18 +92,15 @@ export function getMostRecentlyActiveClient(targetDevice?: string): HitlWebSocke
       return hash && hash.startsWith(targetDevice);
     });
 
-    if (prefixMatches.length === 1) {
-      return prefixMatches[0];
+    if (prefixMatches.length > 0) {
+      const uniqueHashes = new Set(prefixMatches.map((ws) => ws.data?.tokenHash));
+      if (uniqueHashes.size === 1) {
+        return prefixMatches[0];
+      }
     }
     return undefined;
   }
 
-  // Sort by lastSeen descending
-  openClients.sort((a, b) => {
-    const tA = a.data?.lastSeen ? new Date(a.data.lastSeen).getTime() : 0;
-    const tB = b.data?.lastSeen ? new Date(b.data.lastSeen).getTime() : 0;
-    return tB - tA;
-  });
   return openClients[0];
 }
 
@@ -143,6 +169,60 @@ export function unicastCorrelatedFrame<T>(
     delivered: true,
     targetDevice: deviceId,
     waiter,
+  };
+}
+
+/**
+ * Deliver a `choices` frame (interactive user choices or ACP permission prompt).
+ * Unicasts to `targetDevice` when explicitly specified (failing clearly if not
+ * connected), and mirrors to all open sockets when `targetDevice` is omitted.
+ */
+export function deliverChoicesFrame(
+  frame: Record<string, unknown>,
+  targetDevice?: string,
+): DeliverChoicesResult {
+  const explicit =
+    typeof targetDevice === "string" && targetDevice.trim().length > 0
+      ? targetDevice.trim()
+      : undefined;
+  if (explicit) {
+    const res = unicastFrame(frame, explicit);
+    return {
+      delivered: res.delivered,
+      deliveredCount: res.delivered ? 1 : 0,
+      ...(res.targetDevice ? { targetDevice: res.targetDevice } : {}),
+      targetDevices: res.delivered && res.targetDevice ? [res.targetDevice] : [],
+      ...(res.error ? { error: res.error } : {}),
+    };
+  }
+
+  const raw = JSON.stringify(frame);
+  const targetDevices: string[] = [];
+  let openCount = 0;
+  for (const ws of clients) {
+    if (ws.readyState === 1) {
+      openCount++;
+      if (wsSendAccepted(ws, raw)) {
+        targetDevices.push(ws.data?.tokenHash ?? "unknown");
+      }
+    }
+  }
+  if (targetDevices.length === 0) {
+    return {
+      delivered: false,
+      deliveredCount: 0,
+      targetDevices: [],
+      error:
+        openCount === 0
+          ? "no_phone_connected"
+          : "failed to send choices frame to any connected client",
+    };
+  }
+  return {
+    delivered: true,
+    deliveredCount: targetDevices.length,
+    ...(targetDevices.length === 1 ? { targetDevice: targetDevices[0] } : {}),
+    targetDevices,
   };
 }
 
@@ -521,6 +601,38 @@ export interface InboundMessage {
   text: string;
   attachments?: HitlAttachment[];
   meta: Record<string, unknown>;
+  senderDeviceId?: string;
+}
+
+const INTERACTIVE_CONTROL_FRAMES = new Set([
+  "session_new",
+  "session_resume",
+  "session_set_model",
+  "cancel_turn",
+  "host_run_start",
+  "host_run_message",
+  "host_run_cancel",
+]);
+
+function extractRequestTokenHash(req: Request, url: URL): string | undefined {
+  const authHeader = req.headers.get("authorization");
+  const urlToken = url.searchParams.get("token");
+  let rawToken: string | undefined;
+  if (authHeader?.startsWith("Bearer ")) {
+    rawToken = authHeader.slice(7);
+  } else if (urlToken) {
+    rawToken = urlToken;
+  }
+  return rawToken ? hashToken(rawToken) : undefined;
+}
+
+function touchClientInteraction(tokenHash: string, nowIso: string): void {
+  for (const ws of Array.from(clients)) {
+    if (ws.readyState === 1 && ws.data?.tokenHash === tokenHash) {
+      ws.data.lastSeen = nowIso;
+      ws.data.lastInteractionAt = nowIso;
+    }
+  }
 }
 
 export interface InboundHandlers {
@@ -890,15 +1002,7 @@ export function startHttpBridge(
 
       // WebSocket upgrade
       if (url.pathname === "/ws") {
-        const authHeader = req.headers.get("authorization");
-        const urlToken = url.searchParams.get("token");
-        let rawToken: string | undefined;
-        if (authHeader?.startsWith("Bearer ")) {
-          rawToken = authHeader.slice(7);
-        } else if (urlToken) {
-          rawToken = urlToken;
-        }
-        const tokenHash = rawToken ? hashToken(rawToken) : undefined;
+        const tokenHash = extractRequestTokenHash(req, url);
         const nowIso = new Date().toISOString();
         if (server.upgrade(req, { data: { tokenHash, connectedAt: nowIso, lastSeen: nowIso } })) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
@@ -924,10 +1028,16 @@ export function startHttpBridge(
               );
             }
 
+            const tokenHash = extractRequestTokenHash(req, url);
+            if (tokenHash) {
+              touchClientInteraction(tokenHash, new Date().toISOString());
+            }
+
             const inboundRes = await handlers.onInbound({
               text: normalized.text,
               attachments: normalized.attachments,
               meta: normalized.meta,
+              ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
             });
             const acpSessionId = isDaemon
               ? (inboundRes?.acpSessionId ?? null)
@@ -935,6 +1045,7 @@ export function startHttpBridge(
 
             emitInboundAudit(normalized, {
               instanceId: process.env.HITL_INSTANCE_ID ?? "unknown",
+              ...(tokenHash ? { deviceId: tokenHash } : {}),
               acpSessionId,
             });
 
@@ -1001,8 +1112,10 @@ export function startHttpBridge(
         try {
           const typedWs = ws as unknown as HitlWebSocket;
           if (!typedWs.data) typedWs.data = {};
-          typedWs.data.lastSeen = new Date().toISOString();
-          const senderDeviceId = typedWs.data.tokenHash ?? "unknown";
+          const nowIso = new Date().toISOString();
+          typedWs.data.lastSeen = nowIso;
+          const tokenHash = typedWs.data.tokenHash;
+          const senderDeviceId = tokenHash ?? "unknown";
 
           const data = JSON.parse(String(raw)) as Record<string, unknown> & HitlMessage;
           // SPEC-HITL-CC-001 §4.2 — `type`-first routing: control frames must
@@ -1011,6 +1124,9 @@ export function startHttpBridge(
           // request_id is logged at warn level and dropped (no waiter, no
           // audit double-count) per the idempotency contract.
           const frameType = typeof data.type === "string" ? data.type : undefined;
+          if (frameType === "heartbeat") {
+            return;
+          }
           if (frameType === "client_hello") {
             if (typeof data.proto === "number" && Number.isFinite(data.proto)) {
               typedWs.data.proto = data.proto;
@@ -1042,6 +1158,9 @@ export function startHttpBridge(
             frameType === "host_run_ack" ||
             frameType === "phone_run_wake"
           ) {
+            if (INTERACTIVE_CONTROL_FRAMES.has(frameType)) {
+              typedWs.data.lastInteractionAt = nowIso;
+            }
             if (handlers.onControlFrame) {
               void Promise.resolve(handlers.onControlFrame(typedWs, data)).catch((err) => {
                 process.stderr.write(
@@ -1147,6 +1266,13 @@ export function startHttpBridge(
               );
               return;
             }
+            // Reached only after target-device validation and correlator.resolve(...) succeeded.
+            if (
+              frameType === "questions_batch_result" ||
+              frameType === "tool_call_result"
+            ) {
+              typedWs.data.lastInteractionAt = nowIso;
+            }
             if (frameType === "questions_batch_result") {
               // SPEC-HC-004 — closed-schema audit emission for the return path.
               // prompt_hash is computed over `answers` so the dispatch row's
@@ -1214,11 +1340,13 @@ export function startHttpBridge(
 
           const normalized = normalizeInboundPayload(data);
           if (!normalized.isEmpty) {
+            typedWs.data.lastInteractionAt = nowIso;
             void handlers
               .onInbound({
                 text: normalized.text,
                 attachments: normalized.attachments,
                 meta: normalized.meta,
+                ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
               })
               .then((inboundRes) => {
                 const acpSessionId = isDaemon

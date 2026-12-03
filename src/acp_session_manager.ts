@@ -25,6 +25,7 @@ import { appendAudit, sha256Hex, stableStringify } from "./audit.js";
 import {
   broadcastReply,
   broadcastToCapable,
+  deliverChoicesFrame,
   processAttachments,
   sendControlToClient,
   unicastFrame,
@@ -1038,6 +1039,7 @@ export interface AcpSessionManagerOptions {
   broadcastToCapableFn?: typeof broadcastToCapable;
   sendControlToClientFn?: typeof sendControlToClient;
   unicastFrameFn?: typeof unicastFrame;
+  deliverChoicesFrameFn?: typeof deliverChoicesFrame;
   auditFn?: typeof appendAudit;
   processAttachmentsFn?: typeof processAttachments;
   outOfTurnQuietMs?: number;
@@ -1073,6 +1075,7 @@ export class AcpSessionManager {
   private readonly broadcastToCapableFn: typeof broadcastToCapable;
   private readonly sendControlToClientFn: typeof sendControlToClient;
   private readonly unicastFrameFn: typeof unicastFrame;
+  private readonly deliverChoicesFrameFn: typeof deliverChoicesFrame;
   private readonly auditFn: typeof appendAudit;
   private readonly processAttachmentsFn: typeof processAttachments;
   private readonly outOfTurnQuietMs: number;
@@ -1107,6 +1110,8 @@ export class AcpSessionManager {
   private readonly pendingPermissionsBySession = new Map<string, PendingPermission[]>();
   private readonly pendingWorkerMcpChoices = new Map<string, PendingWorkerMcpChoice>();
   private readonly openUserChoiceIds = new Set<string>();
+  private readonly openUserChoiceSessionById = new Map<string, string | null>();
+  private readonly lastDeviceBySession = new Map<string, string>();
   private legacyChoiceSeq = 0;
   private permSeq = 0;
   private turnSeq = 0;
@@ -1169,6 +1174,21 @@ export class AcpSessionManager {
     this.broadcastToCapableFn = opts.broadcastToCapableFn ?? broadcastToCapable;
     this.sendControlToClientFn = opts.sendControlToClientFn ?? sendControlToClient;
     this.unicastFrameFn = opts.unicastFrameFn ?? unicastFrame;
+    this.deliverChoicesFrameFn =
+      opts.deliverChoicesFrameFn ??
+      (opts.unicastFrameFn
+        ? (frame, targetDevice) => {
+            const res = opts.unicastFrameFn!(frame, targetDevice);
+            return {
+              delivered: res.delivered,
+              deliveredCount: res.delivered ? 1 : 0,
+              ...(res.targetDevice ? { targetDevice: res.targetDevice } : {}),
+              targetDevices:
+                res.delivered && res.targetDevice ? [res.targetDevice] : [],
+              ...(res.error ? { error: res.error } : {}),
+            };
+          }
+        : deliverChoicesFrame);
     this.auditFn = opts.auditFn ?? appendAudit;
     this.processAttachmentsFn = opts.processAttachmentsFn ?? processAttachments;
     this.outOfTurnQuietMs = opts.outOfTurnQuietMs ?? 3000;
@@ -1233,6 +1253,29 @@ export class AcpSessionManager {
     return this.runningTurn?.turnId ?? null;
   }
 
+  private recordSessionDevice(
+    sessionId: string | null | undefined,
+    deviceId: string | undefined,
+  ): void {
+    if (
+      typeof sessionId === "string" &&
+      sessionId.length > 0 &&
+      typeof deviceId === "string" &&
+      deviceId.length > 0
+    ) {
+      this.lastDeviceBySession.set(sessionId, deviceId);
+    }
+  }
+
+  getSessionDeviceId(acpSessionId?: string | null): string | undefined {
+    const sid =
+      typeof acpSessionId === "string" && acpSessionId.length > 0
+        ? acpSessionId
+        : this.getAttributionSessionId();
+    if (!sid) return undefined;
+    return this.lastDeviceBySession.get(sid);
+  }
+
   effectiveMcpTransport(): "http" | "stdio" {
     if (this.mcpTransport === "http" || this.mcpTransport === "stdio") {
       return this.mcpTransport;
@@ -1243,12 +1286,21 @@ export class AcpSessionManager {
     return this.harness.defaultMcpTransport;
   }
 
-  onChoicesPresented(choiceId?: string): void {
+  onChoicesPresented(choiceId?: string, acpSessionId?: string | null): void {
     const id =
       typeof choiceId === "string" && choiceId.trim().length > 0
         ? choiceId.trim()
         : `__legacy_choice_${++this.legacyChoiceSeq}`;
     this.openUserChoiceIds.add(id);
+    this.openUserChoiceSessionById.set(
+      id,
+      acpSessionId ?? this.activeSessionId ?? null,
+    );
+  }
+
+  private clearOpenUserChoices(): void {
+    this.openUserChoiceIds.clear();
+    this.openUserChoiceSessionById.clear();
   }
 
   onReplySent(acpSessionId?: string | null): void {
@@ -2180,12 +2232,14 @@ export class AcpSessionManager {
     title: string | null;
     recentTurns?: RecentTurnSummary[];
     requestId?: string;
+    senderDeviceId?: string;
   }): void {
     this.flushOutOfTurnBuffer();
     this.activeSessionId = params.sessionId;
     this.activeSessionCwd = params.cwd;
     this.activeSessionTitle = params.title;
-    this.openUserChoiceIds.clear();
+    this.clearOpenUserChoices();
+    this.recordSessionDevice(params.sessionId, params.senderDeviceId);
     this.touchRecentCwd(params.cwd);
     this.upsertCatalogSession({
       sessionId: params.sessionId,
@@ -2390,6 +2444,7 @@ export class AcpSessionManager {
       this.cancelActiveTurn({
         notifyWhenIdle: false,
         sessionIdFilter: requestedSessionId,
+        senderDeviceId: ws.data?.tokenHash,
       });
       return;
     }
@@ -2527,6 +2582,7 @@ export class AcpSessionManager {
           knownModelIds: new Set([confirmedModelId]),
         });
       }
+      this.recordSessionDevice(targetSessionId, ws.data?.tokenHash);
       this.broadcastModelsState(targetSessionId, requestId);
     } catch (err) {
       const isInvalidModel =
@@ -2607,7 +2663,8 @@ export class AcpSessionManager {
       this.activeSessionId = res.sessionId;
       this.activeSessionCwd = absCwd;
       this.activeSessionTitle = null;
-      this.openUserChoiceIds.clear();
+      this.clearOpenUserChoices();
+      this.recordSessionDevice(res.sessionId, ws.data?.tokenHash);
       this.touchRecentCwd(absCwd);
       this.upsertCatalogSession({
         sessionId: res.sessionId,
@@ -2826,6 +2883,7 @@ export class AcpSessionManager {
             title: capture.title ?? catalogEntry?.title ?? null,
             recentTurns: capture.turns,
             requestId,
+            senderDeviceId: ws.data?.tokenHash,
           });
           return;
         }
@@ -2874,6 +2932,7 @@ export class AcpSessionManager {
           title: capture.title ?? catalogEntry?.title ?? null,
           recentTurns: [],
           requestId,
+          senderDeviceId: ws.data?.tokenHash,
         });
         return;
       }
@@ -2932,6 +2991,7 @@ export class AcpSessionManager {
         title: capture?.title ?? catalogEntry?.title ?? null,
         ...(includeRecentTurns ? { recentTurns: capture?.turns ?? [] } : {}),
         requestId,
+        senderDeviceId: ws.data?.tokenHash,
       });
     } catch (err) {
       this.sendSessionError(ws, {
@@ -3395,7 +3455,7 @@ export class AcpSessionManager {
       list.push(pending);
       this.pendingPermissionsBySession.set(sessionId, list);
     }
-    this.unicastFrameFn(frame);
+    this.deliverChoicesFrameFn(frame);
     this.emitTurnState({
       sessionId: acpSessionId,
       ...(activeTurnId ? { turnId: activeTurnId } : {}),
@@ -3572,7 +3632,7 @@ export class AcpSessionManager {
     this.activeSessionCwd = null;
     this.activeSessionTitle = null;
     this.catalogMutationSeq++;
-    this.openUserChoiceIds.clear();
+    this.clearOpenUserChoices();
     this.replayCaptureBuffers.clear();
     this.inFlightSessionLoads.clear();
     this.loadingSessionIds.clear();
@@ -3687,10 +3747,24 @@ export class AcpSessionManager {
     return null;
   }
 
+  private extractChoiceSelectedLabel(input: InboundMessage): string | undefined {
+    if (Array.isArray(input.meta.selections)) {
+      const labels = input.meta.selections
+        .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        .map((s) => s.trim());
+      if (labels.length > 0) {
+        return labels.join(", ");
+      }
+    }
+    const trimmed = input.text.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+
   private resolvePendingPermission(
     index: number,
     perm: PendingPermission,
     matchedOpt: AcpPermissionOption,
+    senderDeviceId?: string,
   ): string | null {
     this.pendingPermissions.splice(index, 1);
     if (perm.sessionId) {
@@ -3714,6 +3788,7 @@ export class AcpSessionManager {
       : "user_approved";
     const permSessionId =
       perm.acpSessionId ?? (perm.sessionId || this.activeSessionId);
+    this.recordSessionDevice(permSessionId, senderDeviceId);
     this.emitPermissionAudit(
       perm.toolName,
       approval,
@@ -3777,7 +3852,7 @@ export class AcpSessionManager {
     if (!isChoiceResponse && !isQuestionsBatchResponse) {
       const cmd = this.parseRecognisedSlashCommand(input.text);
       if (cmd) {
-        return this.handleSlashCommand(cmd.name, cmd.argsText);
+        return this.handleSlashCommand(cmd.name, cmd.argsText, input.senderDeviceId);
       }
     }
 
@@ -3795,6 +3870,7 @@ export class AcpSessionManager {
               permIdx,
               perm,
               matchedOpt,
+              input.senderDeviceId,
             ),
           };
         }
@@ -3810,7 +3886,17 @@ export class AcpSessionManager {
       }
 
       if (this.openUserChoiceIds.has(choicesId)) {
+        const choiceSessionId =
+          this.openUserChoiceSessionById.get(choicesId) ?? this.activeSessionId;
         this.openUserChoiceIds.delete(choicesId);
+        this.openUserChoiceSessionById.delete(choicesId);
+        const selectedLabel = this.extractChoiceSelectedLabel(input);
+        this.emitChoicesSettled({
+          frameIds: [choicesId],
+          acpSessionId: choiceSessionId,
+          reason: "answered",
+          ...(selectedLabel ? { selectedLabel } : {}),
+        });
         // Fall through past Step 3 to Steps 5/6
       } else {
         this.sendStandaloneReply(
@@ -3826,7 +3912,12 @@ export class AcpSessionManager {
         const matchedOpt = this.matchPermissionOption(oldest, input);
         if (matchedOpt && !oldest.resolved) {
           return {
-            acpSessionId: this.resolvePendingPermission(0, oldest, matchedOpt),
+            acpSessionId: this.resolvePendingPermission(
+              0,
+              oldest,
+              matchedOpt,
+              input.senderDeviceId,
+            ),
           };
         }
 
@@ -3853,7 +3944,18 @@ export class AcpSessionManager {
         if (this.openUserChoiceIds.size > 0) {
           const oldestChoiceId = this.openUserChoiceIds.values().next().value;
           if (oldestChoiceId !== undefined) {
+            const choiceSessionId =
+              this.openUserChoiceSessionById.get(oldestChoiceId) ??
+              this.activeSessionId;
             this.openUserChoiceIds.delete(oldestChoiceId);
+            this.openUserChoiceSessionById.delete(oldestChoiceId);
+            const selectedLabel = this.extractChoiceSelectedLabel(input);
+            this.emitChoicesSettled({
+              frameIds: [oldestChoiceId],
+              acpSessionId: choiceSessionId,
+              reason: "answered",
+              ...(selectedLabel ? { selectedLabel } : {}),
+            });
           }
         } else {
           this.sendStandaloneReply("no pending approval", this.activeSessionId);
@@ -3905,6 +4007,7 @@ export class AcpSessionManager {
   private cancelActiveTurn(opts: {
     notifyWhenIdle: boolean;
     sessionIdFilter?: string;
+    senderDeviceId?: string;
   }): { acpSessionId: string | null } {
     const currentSessionId =
       this.runningTurn?.sessionId ?? this.activeSessionId;
@@ -3914,6 +4017,7 @@ export class AcpSessionManager {
     ) {
       return { acpSessionId: this.activeSessionId };
     }
+    this.recordSessionDevice(currentSessionId, opts.senderDeviceId);
 
     if (this.runningTurn && this.client && !this.client.isClosed) {
       this.runningTurn.cancelledByCommand = true;
@@ -3944,8 +4048,10 @@ export class AcpSessionManager {
   private async handleSlashCommand(
     cmd: string,
     argsText: string,
+    senderDeviceId?: string,
   ): Promise<{ acpSessionId?: string | null }> {
     if (cmd === "/help") {
+      this.recordSessionDevice(this.activeSessionId, senderDeviceId);
       const helpText = [
         "Available commands:",
         "- /help — show this command list",
@@ -3960,6 +4066,7 @@ export class AcpSessionManager {
     }
 
     if (cmd === "/status") {
+      this.recordSessionDevice(this.activeSessionId, senderDeviceId);
       const sessionSummary = this.activeSessionId
         ? `${this.activeSessionTitle ?? "(untitled)"} (${this.activeSessionId}) · ${this.activeSessionCwd ?? this.defaultCwd}`
         : "(none)";
@@ -3975,7 +4082,7 @@ export class AcpSessionManager {
     }
 
     if (cmd === "/cancel") {
-      return this.cancelActiveTurn({ notifyWhenIdle: true });
+      return this.cancelActiveTurn({ notifyWhenIdle: true, senderDeviceId });
     }
 
     if (cmd === "/new") {
@@ -4039,7 +4146,8 @@ export class AcpSessionManager {
         this.activeSessionId = res.sessionId;
         this.activeSessionCwd = absCwd;
         this.activeSessionTitle = null;
-        this.openUserChoiceIds.clear();
+        this.clearOpenUserChoices();
+        this.recordSessionDevice(res.sessionId, senderDeviceId);
         this.touchRecentCwd(absCwd);
         this.upsertCatalogSession({
           sessionId: res.sessionId,
@@ -4066,6 +4174,7 @@ export class AcpSessionManager {
     }
 
     if (cmd === "/sessions") {
+      this.recordSessionDevice(this.activeSessionId, senderDeviceId);
       try {
         const client = await this.ensureClient();
         const res = await client.sessionList({});
@@ -4199,7 +4308,8 @@ export class AcpSessionManager {
         this.activeSessionId = sessionId;
         this.activeSessionCwd = cwd;
         this.activeSessionTitle = resolved?.title ?? null;
-        this.openUserChoiceIds.clear();
+        this.clearOpenUserChoices();
+        this.recordSessionDevice(sessionId, senderDeviceId);
         this.touchRecentCwd(cwd);
         this.upsertCatalogSession({
           sessionId,
@@ -4230,7 +4340,7 @@ export class AcpSessionManager {
     this.turnBusy = true;
     this.cancelRequestedBeforeTurn = false;
     if (!item.isChoiceResponse) {
-      this.openUserChoiceIds.clear();
+      this.clearOpenUserChoices();
     }
     let client: AcpClient;
     let sessionId: string;
@@ -4249,7 +4359,7 @@ export class AcpSessionManager {
         this.activeSessionId = res.sessionId;
         this.activeSessionCwd = this.defaultCwd;
         this.activeSessionTitle = null;
-        this.openUserChoiceIds.clear();
+        this.clearOpenUserChoices();
         this.touchRecentCwd(this.defaultCwd);
         this.upsertCatalogSession({
           sessionId: res.sessionId,
@@ -4264,6 +4374,7 @@ export class AcpSessionManager {
         );
       }
       sessionId = this.activeSessionId;
+      this.recordSessionDevice(sessionId, item.input.senderDeviceId);
       const pendingLoad = this.inFlightSessionLoads.get(sessionId);
       if (pendingLoad) {
         await pendingLoad.catch(() => {});
@@ -5204,6 +5315,7 @@ export class AcpSessionManager {
     try {
       const { sessionId } = await this.allocateWorkerSession(frame);
       runState.acpSessionId = sessionId;
+      this.recordSessionDevice(sessionId, ws.data?.tokenHash);
       if (runState.cancelled) {
         if (!runState.terminalEmitted) {
           runState.terminalEmitted = true;
@@ -5314,6 +5426,7 @@ export class AcpSessionManager {
     }
 
     if (!acpSessionId) return;
+    this.recordSessionDevice(acpSessionId, ws.data?.tokenHash);
 
     const ctx = this.workerContextBySessionId.get(acpSessionId);
     if (ctx && typeof frame.message_hop === "number") {
