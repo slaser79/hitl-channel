@@ -105,7 +105,7 @@ Claude Code (your terminal)
 
 The channel home contains the following files.
 
-- `identity.json` — Instance ID on default channel port `8789` (non-default channel ports use `identity-port-<port>.json`; daemons use `identity-daemon-<harness>.json`; stable across restarts)
+- `identity.json` — Instance ID on default channel port `8789` (non-default channel ports generate their own `identity-port-<port>.json` and pair once rather than reusing `identity.json`; daemons use `identity-daemon-<harness>.json`; each file is stable across restarts)
 - `allowlist.json` — Paired device token hashes (SHA-256)
 - `audit/<YYYY-MM-DD>.jsonl` — Daily audit log (UTC)
 

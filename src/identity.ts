@@ -15,6 +15,15 @@ import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 
 export const DEFAULT_CHANNEL_PORT = 8789;
 
+/**
+ * Resolve the identity JSON path for this instance.
+ *
+ * Default-port (8789) and unset-port instances keep `identity.json`.
+ * Non-default ports intentionally get their own `identity-port-<port>.json`
+ * with a fresh UUID rather than copying or migrating `identity.json`, because
+ * `identity.json` carries no port metadata and may belong to a default-port
+ * instance — reusing it would cause both instances to collide on `instanceId`.
+ */
 export function getIdentityFilePath(): string {
   const override = process.env.HITL_CHANNEL_IDENTITY_FILE?.trim();
   if (override) {

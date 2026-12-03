@@ -129,6 +129,10 @@ describe("identity.ts port-scoped channel identity", () => {
   it("gives distinct identity paths and instanceIds for different non-default ports", async () => {
     const channelHome = process.env.HITL_CHANNEL_HOME!;
 
+    // Create default identity.json first to ensure non-default ports do not reuse its UUID
+    const pathDefault = getIdentityFilePath();
+    const idDefault = await getIdentity();
+
     process.env.HITL_CHANNEL_PORT = "8788";
     process.env.HITL_CHANNEL_NAME = "App Screenshot";
     const pathA = getIdentityFilePath();
@@ -138,11 +142,6 @@ describe("identity.ts port-scoped channel identity", () => {
     process.env.HITL_CHANNEL_NAME = "Beta PM";
     const pathB = getIdentityFilePath();
     const idB = await getIdentity();
-
-    delete process.env.HITL_CHANNEL_PORT;
-    delete process.env.HITL_CHANNEL_NAME;
-    const pathDefault = getIdentityFilePath();
-    const idDefault = await getIdentity();
 
     expect(pathA).toBe(join(channelHome, "identity-port-8788.json"));
     expect(pathB).toBe(join(channelHome, "identity-port-8795.json"));
