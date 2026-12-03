@@ -84,8 +84,9 @@ describe("AcpSessionManager (unit — AV3, AV4, AV5, AV8, AV9, AV10)", () => {
     onOutbound?: (msg: Record<string, unknown>, peer: FakePeerTransport, spawnIdx: number) => void;
   }) {
     const peers: FakePeerTransport[] = [];
-    const replies: Array<{ text: string; messageId?: string }> = [];
+    const replies: Array<{ id: string; text: string; messageId?: string }> = [];
     const frames: Array<Record<string, unknown>> = [];
+    const capableFrames: Array<{ feature: string; frame: Record<string, unknown> }> = [];
     const audits: AuditEvent[] = [];
 
     const manager = new AcpSessionManager({
@@ -127,7 +128,13 @@ describe("AcpSessionManager (unit — AV3, AV4, AV5, AV8, AV9, AV10)", () => {
         return peer;
       },
       broadcastReplyFn: (text, messageId) => {
-        replies.push({ text, messageId });
+        const id = `r-${replies.length + 1}`;
+        replies.push({ id, text, messageId });
+        return id;
+      },
+      broadcastToCapableFn: (feature, frame) => {
+        capableFrames.push({ feature, frame });
+        return 1;
       },
       unicastFrameFn: (frame) => {
         frames.push(frame);
@@ -138,7 +145,15 @@ describe("AcpSessionManager (unit — AV3, AV4, AV5, AV8, AV9, AV10)", () => {
       },
     });
 
-    return { manager, peers, replies, frames, audits, handlers: manager.getInboundHandlers() };
+    return {
+      manager,
+      peers,
+      replies,
+      frames,
+      capableFrames,
+      audits,
+      handlers: manager.getInboundHandlers(),
+    };
   }
 
   it("AV4: image attachment becomes ACP image block without inbox write; non-image writes to inbox", async () => {
@@ -198,14 +213,14 @@ describe("AcpSessionManager (unit — AV3, AV4, AV5, AV8, AV9, AV10)", () => {
             peer.emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-turn", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "c" } } } });
             peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
           } else if (idx === 2) {
-            // Empty turn without reply_to_hitl -> fallback reply
+            // Empty interactive end_turn without reply_to_hitl -> NO raw stopReason reply
             peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
           } else if (idx === 3) {
             // Empty end_turn with reply_to_hitl -> NO extra reply
             manager.onReplySent("s-turn");
             peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
           } else if (idx === 4) {
-            // Empty delegation turn even if reply_to_hitl called -> MUST emit fallback with message_id
+            // Empty delegation turn even if reply_to_hitl called -> MUST emit fallback with message_id (without raw stopReason)
             manager.onReplySent("s-turn");
             peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
           } else if (idx === 5) {
@@ -232,9 +247,13 @@ describe("AcpSessionManager (unit — AV3, AV4, AV5, AV8, AV9, AV10)", () => {
     await waitFor(() => replies.some((r) => r.text === "abc"));
     expect(replies.find((r) => r.text === "abc")?.messageId).toBe("cm-1");
 
-    // Turn 2: empty without reply_to_hitl
+    // Turn 2: empty interactive end_turn without reply_to_hitl -> zero replies (never raw stopReason)
+    const countBefore2 = replies.length;
     await handlers.onInbound({ text: "t2", meta: {} });
-    await waitFor(() => replies.some((r) => r.text === "(no text output — stopReason: end_turn)"));
+    await waitFor(() => promptCount === 2 && !manager.getStateSnapshot().turnBusy);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(replies.length).toBe(countBefore2);
+    expect(replies.some((r) => r.text.includes("stopReason"))).toBe(false);
 
     // Turn 3: empty end_turn with reply_to_hitl -> zero extra replies
     const countBefore3 = replies.length;
@@ -243,10 +262,12 @@ describe("AcpSessionManager (unit — AV3, AV4, AV5, AV8, AV9, AV10)", () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(replies.length).toBe(countBefore3);
 
-    // Turn 4: delegation empty even with reply_to_hitl -> resolves with message_id X-9
+    // Turn 4: delegation empty even with reply_to_hitl -> resolves with message_id X-9 without raw stopReason
     await handlers.onInbound({ text: '<workflow_delegation message_id="X-9">do it</workflow_delegation>', meta: {} });
     await waitFor(() => replies.some((r) => r.messageId === "X-9"));
-    expect(replies.find((r) => r.messageId === "X-9")?.text).toBe("(no text output — stopReason: end_turn)");
+    const x9Reply = replies.find((r) => r.messageId === "X-9");
+    expect(x9Reply?.text).toBe("Completed without text output.");
+    expect(x9Reply?.text).not.toContain("stopReason");
 
     // Out-of-turn output followed by Turn 5 -> out-of-turn flushed standalone, never mixed into Turn 5
     triggerOutOfTurn(peers[0]!);
@@ -786,5 +807,292 @@ describe("AcpSessionManager (unit — AV3, AV4, AV5, AV8, AV9, AV10)", () => {
         },
       ),
     ).toBe(false);
+  });
+
+  it("Issue #59: interactive permission denial (end_turn & cancelled) emits choices_settled + clean turn_state(idle) with zero raw stopReason reply", async () => {
+    let nextPermRpcId = 1000;
+    const promptStopReasons = new Map<string, string>();
+    const pendingByRpc = new Map<number, (outcome: Record<string, unknown>) => void>();
+
+    const { manager, replies, frames, capableFrames, audits, handlers } = createHarness({
+      onOutbound: (msg, peer) => {
+        if (msg.method === "initialize") {
+          peer.emit({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (msg.method === "session/new") {
+          peer.emit({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-deny" } });
+        } else if (msg.method === "session/prompt") {
+          const promptText = String(((msg.params as any).prompt[0] as any).text);
+          if (promptText.startsWith("deny-empty:")) {
+            const stopReason = promptText.slice("deny-empty:".length);
+            promptStopReasons.set(promptText, stopReason);
+            const rpcId = ++nextPermRpcId;
+            pendingByRpc.set(rpcId, () => {
+              peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason } });
+            });
+            peer.emit({
+              jsonrpc: "2.0",
+              id: rpcId,
+              method: "session/request_permission",
+              params: {
+                sessionId: "s-deny",
+                toolCall: { toolCallId: `tc-${rpcId}`, name: "bash", title: "Run rm" },
+                options: [
+                  { optionId: "allow", name: "Allow", kind: "allow_once" },
+                  { optionId: "deny", name: "Deny", kind: "reject_once" },
+                ],
+              },
+            });
+            return;
+          }
+          if (promptText === "deny-with-text") {
+            const rpcId = ++nextPermRpcId;
+            pendingByRpc.set(rpcId, () => {
+              peer.emit({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "s-deny",
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "Skipped running shell command." },
+                  },
+                },
+              });
+              peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+            });
+            peer.emit({
+              jsonrpc: "2.0",
+              id: rpcId,
+              method: "session/request_permission",
+              params: {
+                sessionId: "s-deny",
+                toolCall: { toolCallId: `tc-${rpcId}`, name: "bash", title: "Run ls" },
+                options: [
+                  { optionId: "allow", name: "Allow", kind: "allow_once" },
+                  { optionId: "deny", name: "Deny", kind: "reject_once" },
+                ],
+              },
+            });
+            return;
+          }
+          peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        } else if ("id" in msg && typeof msg.id === "number" && pendingByRpc.has(msg.id)) {
+          const resolve = pendingByRpc.get(msg.id)!;
+          pendingByRpc.delete(msg.id);
+          resolve((msg.result as Record<string, unknown>) ?? {});
+        }
+      },
+    });
+
+    // Warm up session so auto-create reply does not mix into turn assertions
+    await handlers.onInbound({ text: "warmup", meta: {} });
+    await waitFor(() => !manager.getStateSnapshot().turnBusy);
+
+    // Test 1: Interactive permission denial + empty text + stopReason: "end_turn"
+    const repliesBefore1 = replies.length;
+    frames.length = 0;
+    capableFrames.length = 0;
+
+    await handlers.onInbound({ text: "deny-empty:end_turn", meta: {} });
+    await waitFor(() => frames.some((f) => f.category === "permission"));
+    const permFrame1 = frames.find((f) => f.category === "permission")!;
+
+    await handlers.onInbound({
+      text: "Deny",
+      meta: { type: "choice_response", choices_id: String(permFrame1.id), option_id: "deny" },
+    });
+    await waitFor(
+      () =>
+        !manager.getStateSnapshot().turnBusy &&
+        capableFrames.some((c) => c.frame.type === "turn_state" && c.frame.state === "idle"),
+    );
+
+    const settled1 = capableFrames.find((c) => c.frame.type === "choices_settled");
+    expect(settled1?.frame).toEqual({
+      type: "choices_settled",
+      frameIds: [String(permFrame1.id)],
+      acpSessionId: "s-deny",
+      reason: "answered",
+      selectedLabel: "Deny",
+    });
+    expect(replies.slice(repliesBefore1)).toEqual([]);
+    const idle1 = capableFrames.findLast(
+      (c) => c.frame.type === "turn_state" && c.frame.state === "idle",
+    )?.frame;
+    expect(idle1).toBeDefined();
+    expect(idle1?.finalReplyId).toBeNull();
+    expect(audits.some((a) => a.kind === "permission" && a.approval === "user_denied")).toBe(true);
+
+    // Test 2: Interactive permission denial + empty text + stopReason: "cancelled"
+    const repliesBefore2 = replies.length;
+    frames.length = 0;
+    capableFrames.length = 0;
+
+    await handlers.onInbound({ text: "deny-empty:cancelled", meta: {} });
+    await waitFor(() => frames.some((f) => f.category === "permission"));
+    const permFrame2 = frames.find((f) => f.category === "permission")!;
+
+    await handlers.onInbound({
+      text: "Deny",
+      meta: { type: "choice_response", choices_id: String(permFrame2.id), option_id: "deny" },
+    });
+    await waitFor(
+      () =>
+        !manager.getStateSnapshot().turnBusy &&
+        capableFrames.some((c) => c.frame.type === "turn_state" && c.frame.state === "idle"),
+    );
+
+    expect(capableFrames.some((c) => c.frame.type === "choices_settled")).toBe(true);
+    expect(replies.slice(repliesBefore2)).toEqual([]);
+    const idle2 = capableFrames.findLast(
+      (c) => c.frame.type === "turn_state" && c.frame.state === "idle",
+    )?.frame;
+    expect(idle2).toBeDefined();
+    expect(idle2?.finalReplyId).toBeNull();
+
+    // Sanity: permission denial followed by real text still delivers the text reply normally
+    const repliesBefore3 = replies.length;
+    frames.length = 0;
+    await handlers.onInbound({ text: "deny-with-text", meta: {} });
+    await waitFor(() => frames.some((f) => f.category === "permission"));
+    const permFrame3 = frames.find((f) => f.category === "permission")!;
+    await handlers.onInbound({
+      text: "Deny",
+      meta: { type: "choice_response", choices_id: String(permFrame3.id), option_id: "deny" },
+    });
+    await waitFor(() => replies.length > repliesBefore3);
+    expect(replies.slice(repliesBefore3).map((r) => r.text)).toEqual([
+      "Skipped running shell command.",
+    ]);
+
+    await manager.shutdown();
+  });
+
+  it("Issue #59: empty non-denial turns never emit raw stopReason and delegation resolves cleanly", async () => {
+    let nextPermRpcId = 2000;
+    const pendingByRpc = new Map<number, () => void>();
+    const { manager, replies, frames, capableFrames, handlers } = createHarness({
+      onOutbound: (msg, peer) => {
+        if (msg.method === "initialize") {
+          peer.emit({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (msg.method === "session/new") {
+          peer.emit({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-empty" } });
+        } else if (msg.method === "session/prompt") {
+          const promptText = String(((msg.params as any).prompt[0] as any).text);
+          if (promptText === "empty-end-turn") {
+            peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          } else if (promptText === "empty-cancelled") {
+            peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+          } else if (promptText === "empty-max-tokens") {
+            peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "max_tokens" } });
+          } else if (promptText.includes("del-end-turn")) {
+            peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          } else if (promptText.includes("del-cancelled")) {
+            peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+          } else if (promptText.includes("del-denied")) {
+            const rpcId = ++nextPermRpcId;
+            pendingByRpc.set(rpcId, () => {
+              peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+            });
+            peer.emit({
+              jsonrpc: "2.0",
+              id: rpcId,
+              method: "session/request_permission",
+              params: {
+                sessionId: "s-empty",
+                toolCall: { toolCallId: `tc-${rpcId}`, name: "bash", title: "Run task" },
+                options: [
+                  { optionId: "allow", name: "Allow", kind: "allow_once" },
+                  { optionId: "deny", name: "Deny", kind: "reject_once" },
+                ],
+              },
+            });
+          } else {
+            peer.emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          }
+        } else if ("id" in msg && typeof msg.id === "number" && pendingByRpc.has(msg.id)) {
+          const resolve = pendingByRpc.get(msg.id)!;
+          pendingByRpc.delete(msg.id);
+          resolve();
+        }
+      },
+    });
+
+    // Warm up session
+    await handlers.onInbound({ text: "warmup", meta: {} });
+    await waitFor(() => !manager.getStateSnapshot().turnBusy);
+
+    // Test 3: Non-denial empty interactive end_turn (replyToolCalled: false) -> ZERO reply frames
+    const beforeEndTurn = replies.length;
+    capableFrames.length = 0;
+    await handlers.onInbound({ text: "empty-end-turn", meta: {} });
+    await waitFor(
+      () =>
+        !manager.getStateSnapshot().turnBusy &&
+        capableFrames.some((c) => c.frame.type === "turn_state" && c.frame.state === "idle"),
+    );
+    expect(replies.slice(beforeEndTurn)).toEqual([]);
+    const idleEndTurn = capableFrames.findLast(
+      (c) => c.frame.type === "turn_state" && c.frame.state === "idle",
+    )?.frame;
+    expect(idleEndTurn?.finalReplyId).toBeNull();
+
+    // Test 4: Empty non-denial stopReason: "cancelled" -> emits "⏹ cancelled"
+    const beforeCancelled = replies.length;
+    capableFrames.length = 0;
+    await handlers.onInbound({ text: "empty-cancelled", meta: {} });
+    await waitFor(() => replies.length > beforeCancelled);
+    expect(replies.slice(beforeCancelled).map((r) => r.text)).toEqual(["⏹ cancelled"]);
+    const idleCancelled = capableFrames.findLast(
+      (c) => c.frame.type === "turn_state" && c.frame.state === "idle",
+    )?.frame;
+    expect(idleCancelled?.finalReplyId).toBe(replies.at(-1)?.id);
+
+    // Test 5: Empty non-denial unexpected stopReason ("max_tokens") -> emits "Stopped." without raw stopReason
+    const beforeMaxTokens = replies.length;
+    capableFrames.length = 0;
+    await handlers.onInbound({ text: "empty-max-tokens", meta: {} });
+    await waitFor(() => replies.length > beforeMaxTokens);
+    const maxTokReplies = replies.slice(beforeMaxTokens);
+    expect(maxTokReplies.map((r) => r.text)).toEqual(["Stopped."]);
+    expect(maxTokReplies[0]!.text).not.toContain("stopReason");
+    expect(maxTokReplies[0]!.text).not.toContain("max_tokens");
+
+    // Test 6: Empty workflow delegation turns resolve with message_id and never expose "stopReason"
+    await handlers.onInbound({
+      text: '<workflow_delegation message_id="X-9">del-end-turn</workflow_delegation>',
+      meta: {},
+    });
+    await waitFor(() => replies.some((r) => r.messageId === "X-9"));
+    const delEndTurn = replies.find((r) => r.messageId === "X-9")!;
+    expect(delEndTurn.text).toBe("Completed without text output.");
+    expect(delEndTurn.text).not.toContain("stopReason");
+
+    await handlers.onInbound({
+      text: '<workflow_delegation message_id="X-10">del-cancelled</workflow_delegation>',
+      meta: {},
+    });
+    await waitFor(() => replies.some((r) => r.messageId === "X-10"));
+    const delCancelled = replies.find((r) => r.messageId === "X-10")!;
+    expect(delCancelled.text).toBe("Cancelled.");
+    expect(delCancelled.text).not.toContain("stopReason");
+
+    frames.length = 0;
+    await handlers.onInbound({
+      text: '<workflow_delegation message_id="X-11">del-denied</workflow_delegation>',
+      meta: {},
+    });
+    await waitFor(() => frames.some((f) => f.category === "permission"));
+    const delPermFrame = frames.find((f) => f.category === "permission")!;
+    await handlers.onInbound({
+      text: "Deny",
+      meta: { type: "choice_response", choices_id: String(delPermFrame.id), option_id: "deny" },
+    });
+    await waitFor(() => replies.some((r) => r.messageId === "X-11"));
+    const delDenied = replies.find((r) => r.messageId === "X-11")!;
+    expect(delDenied.text).toBe("Permission denied.");
+    expect(delDenied.text).not.toContain("stopReason");
+
+    await manager.shutdown();
   });
 });

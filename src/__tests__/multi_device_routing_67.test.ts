@@ -542,6 +542,18 @@ describe("Issue #67: Multi-device liveness vs interaction, per-session affinity,
               result: { sessionId: sid },
             });
           } else if (msg.method === "session/prompt") {
+            const sid = String((msg.params as { sessionId?: string })?.sessionId ?? "");
+            peer.emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "ok" },
+                },
+              },
+            });
             peer.emit({
               jsonrpc: "2.0",
               id: msg.id,

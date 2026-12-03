@@ -277,6 +277,32 @@ export function extractWorkflowDelegationMessageId(text: string): string | null 
 }
 
 /**
+ * Resolves the fallback reply text for an ACP prompt turn that finished with
+ * no text chunks (`collected.length === 0`) and was not cancelled by command.
+ * Returns `null` when no standalone reply should be emitted (interactive
+ * permission denial or empty `end_turn`, where `choices_settled` and
+ * `turn_state(idle)` settle the chat cleanly without exposing raw `stopReason`).
+ */
+export function resolveEmptyTurnFallbackText(opts: {
+  isDelegation: boolean;
+  permissionDenied: boolean;
+  stopReason: string;
+}): string | null {
+  if (opts.isDelegation) {
+    if (opts.permissionDenied) return "Permission denied.";
+    if (opts.stopReason === "cancelled") return "Cancelled.";
+    return "Completed without text output.";
+  }
+  if (opts.permissionDenied || opts.stopReason === "end_turn") {
+    return null;
+  }
+  if (opts.stopReason === "cancelled") {
+    return "⏹ cancelled";
+  }
+  return "Stopped.";
+}
+
+/**
  * Returns true when an ACP RPC error definitively indicates a missing session or
  * trajectory (as opposed to an unsupported RPC/method error that should fall
  * back to `session/resume`).
@@ -1005,6 +1031,7 @@ interface RunningTurn {
   clientMessageId: string | null;
   replyToolCalled: boolean;
   cancelledByCommand: boolean;
+  permissionDenied: boolean;
   deltaSeq: number;
   pendingDeltaText: string;
   deltaTimer: ReturnType<typeof setTimeout> | null;
@@ -3760,6 +3787,22 @@ export class AcpSessionManager {
     return trimmed.length > 0 ? trimmed : undefined;
   }
 
+  private markRunningTurnPermissionDenied(
+    sessionId: string | null | undefined,
+  ): void {
+    const activeTurn = sessionId ? this.runningTurns.get(sessionId) : undefined;
+    if (activeTurn) {
+      activeTurn.permissionDenied = true;
+      return;
+    }
+    if (
+      this.runningTurn &&
+      (!sessionId || this.runningTurn.sessionId === sessionId)
+    ) {
+      this.runningTurn.permissionDenied = true;
+    }
+  }
+
   private resolvePendingPermission(
     index: number,
     perm: PendingPermission,
@@ -3788,6 +3831,9 @@ export class AcpSessionManager {
       : "user_approved";
     const permSessionId =
       perm.acpSessionId ?? (perm.sessionId || this.activeSessionId);
+    if (approval === "user_denied") {
+      this.markRunningTurnPermissionDenied(perm.sessionId || permSessionId);
+    }
     this.recordSessionDevice(permSessionId, senderDeviceId);
     this.emitPermissionAudit(
       perm.toolName,
@@ -4426,6 +4472,7 @@ export class AcpSessionManager {
       clientMessageId,
       replyToolCalled: false,
       cancelledByCommand: this.cancelRequestedBeforeTurn,
+      permissionDenied: false,
       deltaSeq: 0,
       pendingDeltaText: "",
       deltaTimer: null,
@@ -4546,20 +4593,21 @@ export class AcpSessionManager {
           targetMsgId,
           finalReplyOpts,
         );
-      } else if (
-        turn.delegationMessageId !== null ||
-        result.stopReason !== "end_turn" ||
-        !turn.replyToolCalled
-      ) {
-        const fallbackText = `(no text output — stopReason: ${result.stopReason})`;
-        finalReplyId = this.sendStandaloneReply(
-          fallbackText,
-          turn.sessionId,
-          targetMsgId,
-          finalReplyOpts,
-        );
+      } else {
+        const fallbackText = resolveEmptyTurnFallbackText({
+          isDelegation: turn.delegationMessageId !== null,
+          permissionDenied: turn.permissionDenied,
+          stopReason: result.stopReason,
+        });
+        if (fallbackText !== null) {
+          finalReplyId = this.sendStandaloneReply(
+            fallbackText,
+            turn.sessionId,
+            targetMsgId,
+            finalReplyOpts,
+          );
+        }
       }
-      // Else: non-delegation end_turn where agent already called reply_to_hitl; emit no extra reply.
     } catch (err) {
       this.flushPendingTurnDelta(turn);
       // If client closed due to crash/shutdown, handleHarnessExit / shutdown already notified cleanly.
@@ -5212,6 +5260,7 @@ export class AcpSessionManager {
       clientMessageId: null,
       replyToolCalled: false,
       cancelledByCommand: runState.cancelled,
+      permissionDenied: false,
       deltaSeq: 0,
       pendingDeltaText: "",
       deltaTimer: null,
@@ -5499,6 +5548,9 @@ export class AcpSessionManager {
       const approval = matchedOpt.kind.startsWith("reject")
         ? "user_denied"
         : "user_approved";
+      if (approval === "user_denied") {
+        this.markRunningTurnPermissionDenied(acpSessionId);
+      }
       this.emitPermissionAudit(
         perm.toolName,
         approval,
@@ -5821,6 +5873,7 @@ export class AcpSessionManager {
         clientMessageId: null,
         replyToolCalled: false,
         cancelledByCommand: false,
+        permissionDenied: false,
         deltaSeq: 0,
         pendingDeltaText: "",
         deltaTimer: null,
@@ -5900,6 +5953,7 @@ export class AcpSessionManager {
       clientMessageId: null,
       replyToolCalled: false,
       cancelledByCommand: runState?.cancelled ?? false,
+      permissionDenied: false,
       deltaSeq: 0,
       pendingDeltaText: "",
       deltaTimer: null,
