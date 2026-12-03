@@ -1,7 +1,8 @@
 /**
  * Instance identity management.
  *
- * - Default path: identity.json in the channel home
+ * - Default path: identity.json in the channel home (or identity-port-<port>.json
+ *   when HITL_CHANNEL_PORT is set to a port other than 8789)
  * - Overridable via HITL_CHANNEL_IDENTITY_FILE
  * - Instance ID is a random UUID (stable across restarts)
  * - Used for multi-instance support
@@ -12,10 +13,24 @@ import { hostname as osHostname } from "node:os";
 import { dirname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 
+export const DEFAULT_CHANNEL_PORT = 8789;
+
 export function getIdentityFilePath(): string {
   const override = process.env.HITL_CHANNEL_IDENTITY_FILE?.trim();
   if (override) {
     return override;
+  }
+  const rawPort = process.env.HITL_CHANNEL_PORT?.trim();
+  if (rawPort) {
+    const port = Number(rawPort);
+    if (
+      Number.isInteger(port) &&
+      port > 0 &&
+      port <= 65535 &&
+      port !== DEFAULT_CHANNEL_PORT
+    ) {
+      return join(getChannelHome(), `identity-port-${port}.json`);
+    }
   }
   return join(getChannelHome(), "identity.json");
 }

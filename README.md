@@ -92,10 +92,10 @@ Claude Code (your terminal)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HITL_CHANNEL_PORT` | `8789` (`8790` `agy`, `8791` `codex`, `8792` `hermes`) | HTTP/WebSocket bridge port |
+| `HITL_CHANNEL_PORT` | `8789` (`8790` `agy`, `8791` `codex`, `8792` `hermes`) | HTTP/WebSocket bridge port (non-default channel ports use `identity-port-<port>.json` so multiple instances keep distinct `instanceId`s) |
 | `HITL_CHANNEL_NAME` | `<harness>@<hostname>` (daemon mode) | Override instance display name |
 | `HITL_CHANNEL_HOME` | `~/.hitl/channels` | Directory for paired devices, audit logs, and identity files |
-| `HITL_CHANNEL_IDENTITY_FILE` | `identity.json` in the channel home (daemon: `identity-daemon-<harness>.json`) | Override identity file path |
+| `HITL_CHANNEL_IDENTITY_FILE` | `identity.json` on default port `8789`/unset, `identity-port-<port>.json` on other channel ports (daemon: `identity-daemon-<harness>.json`) | Override identity file path |
 | `HITL_MCP_TRANSPORT` | `auto` (daemon mode) | MCP transport: `auto`, `http`, or `stdio` (`mcp-shim`) |
 | `HITL_DANGEROUSLY_SKIP_PERMISSIONS` | `false` (daemon mode) | Set to `1` / `true` to auto-approve host tool permission requests without phone confirmation (opt-in) |
 | `HITL_AGY_BIN` / `HITL_CODEX_ACP_BIN` / `HITL_HERMES_BIN` | binary on `PATH` | Override harness binary path in daemon mode |
@@ -105,7 +105,7 @@ Claude Code (your terminal)
 
 The channel home contains the following files.
 
-- `identity.json` — Instance ID (stable across restarts)
+- `identity.json` — Instance ID on default channel port `8789` (non-default channel ports use `identity-port-<port>.json`; daemons use `identity-daemon-<harness>.json`; stable across restarts)
 - `allowlist.json` — Paired device token hashes (SHA-256)
 - `audit/<YYYY-MM-DD>.jsonl` — Daily audit log (UTC)
 
