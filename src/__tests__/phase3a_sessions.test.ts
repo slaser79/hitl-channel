@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { spawnAcpTransport, type AcpTransport } from "../acp_client.js";
@@ -14,6 +13,7 @@ import {
 } from "../http_bridge.js";
 import { registerHitlTools } from "../mcp_tools.js";
 import { presentQuestionsToHitl } from "../questions_batch.js";
+import { createTestTempDir } from "./test_temp_dir.js";
 import type {
   HitlWebSocket,
   QuestionsBatchRequestFrame,
@@ -101,7 +101,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3a AV4 & AV6: sessions, caps, resume tai
   beforeEach(() => {
     prevHome = process.env.HOME;
     prevApiKey = process.env.HITL_CHANNEL_API_KEY;
-    tempHome = mkdtempSync(join(tmpdir(), "hitl-p3a-sess-"));
+    tempHome = createTestTempDir("hitl-p3a-sess-");
     process.env.HOME = tempHome;
     clients.clear();
     replyBuffer.drain();

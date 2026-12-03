@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { spawnAcpTransport, type AcpTransport } from "../acp_client.js";
@@ -23,6 +22,7 @@ import type {
   ToolStepSummary,
   TurnStateFrame,
 } from "../types.js";
+import { createTestTempDir } from "./test_temp_dir.js";
 
 const FAKE_AGENT_PATH = join(import.meta.dir, "fixtures", "fake_acp_agent.ts");
 
@@ -122,9 +122,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
   beforeEach(() => {
     prevHome = process.env.HOME;
     prevApiKey = process.env.HITL_CHANNEL_API_KEY;
-    tempHome = mkdtempSync(
-      join(process.env.HITL_CHANNEL_TEST_ROOT || tmpdir(), "hitl-p3b-stream-"),
-    );
+    tempHome = createTestTempDir("hitl-p3b-stream-");
     process.env.HOME = tempHome;
     clients.clear();
     replyBuffer.drain();

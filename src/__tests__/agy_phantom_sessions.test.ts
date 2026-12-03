@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AcpTransport } from "../acp_client.js";
 import {
@@ -9,6 +8,7 @@ import {
 } from "../acp_session_manager.js";
 import { clients, replyBuffer, sendControlToClient } from "../http_bridge.js";
 import type { HitlWebSocket } from "../types.js";
+import { createTestTempDir } from "./test_temp_dir.js";
 
 class FakePeerTransport implements AcpTransport {
   readonly pid = 88999;
@@ -78,7 +78,7 @@ describe("agy phantom session filtering & not-found guards", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   beforeEach(() => {
-    tempRoot = mkdtempSync(join(tmpdir(), "hitl-agy-phantom-"));
+    tempRoot = createTestTempDir("hitl-agy-phantom-");
     clients.clear();
     replyBuffer.drain();
   });
