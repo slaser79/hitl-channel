@@ -40,7 +40,7 @@ bun run src/cli.ts daemon --harness agy --cwd ~/lab/hitl
 - **HTTP/WS Bridge** (`src/http_bridge.ts`): REST API + WebSocket for mobile app with `client_hello` capability negotiation (`sessions`, `choices_settled`, `streaming`), `/instance` capability metadata, and `choices_id`/`option_id` approval settlement
 - **Pairing** (`src/pairing.ts`): 6-digit code generation with 5-min expiry
 - **Allowlist & Paths** (`src/allowlist.ts`, `src/channel_home.ts`): SHA-256 device token allowlist and `HITL_CHANNEL_HOME` / `HITL_CHANNEL_TEST_ROOT` path resolution + test containment guard
-- **Identity** (`src/identity.ts`): Persistent instance ID (`identity.json` for channel, `identity-daemon-<harness>.json` for daemons)
+- **Identity** (`src/identity.ts`): Persistent instance ID (`identity.json` for channel on default port `8789`, `identity-port-<port>.json` for other channel ports, `identity-daemon-<harness>.json` for daemons)
 - **mDNS** (`src/mdns.ts`): Local network discovery (`_hitl-channel._tcp`, includes `mode`/`harness`/capabilities TXT)
 - **Reply Buffer** (`src/reply_buffer.ts`): Per-instance in-memory ring buffer (cap 32/agent, 24h TTL) that queues durable frames when no WS client is connected and replays them on reconnect (ephemeral streaming frames never buffered). Peek + per-entry commit so partial-send failures don't lose data. SPEC-HITL-CC-001 AC#26.
 - **Frame Correlator & Batch Questions** (`src/correlator.ts`, `src/questions_batch.ts`): `request_id` ↔ pending-Promise map and normalized multi-question batch handling
@@ -84,9 +84,9 @@ bun run src/cli.ts daemon --harness agy --cwd ~/lab/hitl
 
 ## Environment Variables
 
-- `HITL_CHANNEL_PORT` (default: `8789` channel, `8790` `agy`, `8791` `codex`, `8792` `hermes`): Server port
+- `HITL_CHANNEL_PORT` (default: `8789` channel, `8790` `agy`, `8791` `codex`, `8792` `hermes`): Server port (non-default channel ports store identity in `identity-port-<port>.json`)
 - `HITL_CHANNEL_HOME` (default: `~/.hitl/channels`): Allowlist, identity, and audit directory
-- `HITL_CHANNEL_IDENTITY_FILE`: Override identity file path
+- `HITL_CHANNEL_IDENTITY_FILE` (default: `identity.json` on channel port `8789`/unset, `identity-port-<port>.json` on other channel ports, `identity-daemon-<harness>.json` for daemons): Override identity file path
 - `HITL_CHANNEL_NAME`: Display name (`<harness>@<hostname>` in daemon mode)
 - `HITL_MCP_TRANSPORT` (default: `auto` in daemon mode): `auto`, `http`, or `stdio` (`mcp-shim`)
 - `HITL_DANGEROUSLY_SKIP_PERMISSIONS` (default: `false` in daemon mode): Set to `1`/`true` (or pass `--dangerously-skip-permissions`) to auto-approve host tool permission requests without phone confirmation (opt-in; forwarded to `agy acp`)
