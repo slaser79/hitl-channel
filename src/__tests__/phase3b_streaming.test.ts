@@ -809,7 +809,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
       streamingWs.frames.some((f) => f.type === "reply" && String(f.text).includes("queued")),
     ).toBe(false);
     expect(
-      replyBuffer.peek().some((e) => e.payload.text.includes("queued")),
+      replyBuffer.peek().some((e) => e.payload.type === "reply" && e.payload.text.includes("queued")),
     ).toBe(false);
     const queuedState = streamingWs.frames.findLast(
       (f) => f.type === "turn_state",
@@ -828,7 +828,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
       legacyWs.frames.some((f) => f.type === "reply" && f.text === "⏳ queued (2 ahead)"),
     ).toBe(true);
     expect(
-      replyBuffer.peek().some((e) => e.payload.text === "⏳ queued (2 ahead)"),
+      replyBuffer.peek().some((e) => e.payload.type === "reply" && e.payload.text === "⏳ queued (2 ahead)"),
     ).toBe(true);
 
     releaseFirst();

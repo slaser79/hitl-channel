@@ -46,6 +46,29 @@ export interface ReplyPayload {
   toolSteps?: ToolStepSummary[];
 }
 
+export interface ChoicesOption {
+  optionId: string;
+  name: string;
+  kind: string;
+}
+
+export interface ChoicesPayload {
+  type: "choices";
+  category?: "choice" | "permission";
+  content: string;
+  choices: string[];
+  multiSelect: boolean;
+  id: string;
+  ts: string;
+  acpSessionId?: string;
+  turnId?: string;
+  toolName?: string;
+  options?: ChoicesOption[];
+  agent_id?: string;
+}
+
+export type BufferedOutboundPayload = ReplyPayload | ChoicesPayload;
+
 export interface HitlWebSocketData {
   tokenHash?: string;
   deviceKey?: string;
@@ -366,8 +389,8 @@ export interface TurnStateFrame {
 // clients are connected. Entries drain in arrival order on WS reconnect.
 
 export interface BufferedReply {
-  /** The reply frame to replay on drain. */
-  payload: ReplyPayload;
+  /** The reply or choices frame to replay on drain. */
+  payload: BufferedOutboundPayload;
   /**
    * Pre-stringified `payload` cached at push time. Sent verbatim during
    * drain so we don't re-serialize on every reconnect.

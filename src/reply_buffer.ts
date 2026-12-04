@@ -37,7 +37,11 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
-import type { BufferedReply, HostRunEventFrame, ReplyPayload } from "./types.js";
+import type {
+  BufferedOutboundPayload,
+  BufferedReply,
+  HostRunEventFrame,
+} from "./types.js";
 
 /** Per-agent_id ring cap (Issue #71). */
 const DEFAULT_CAP_PER_AGENT = 64;
@@ -107,21 +111,34 @@ type PersistedReplyOutboxRecord =
       type: "reply_entry";
       queuedAt: number;
       sequence: number;
-      payload: ReplyPayload;
+      payload: BufferedOutboundPayload;
       pendingDevices: string[] | null;
     };
 
-function isValidReplyPayload(raw: unknown): raw is ReplyPayload {
+function isValidBufferedPayload(raw: unknown): raw is BufferedOutboundPayload {
   if (!raw || typeof raw !== "object") return false;
   const p = raw as Record<string, unknown>;
-  return (
-    p.type === "reply" &&
-    typeof p.id === "string" &&
-    p.id.length > 0 &&
-    typeof p.text === "string" &&
-    typeof p.content === "string" &&
-    typeof p.ts === "string"
-  );
+  if (p.type === "reply") {
+    return (
+      typeof p.id === "string" &&
+      p.id.length > 0 &&
+      typeof p.text === "string" &&
+      typeof p.content === "string" &&
+      typeof p.ts === "string"
+    );
+  }
+  if (p.type === "choices") {
+    return (
+      typeof p.id === "string" &&
+      p.id.length > 0 &&
+      typeof p.content === "string" &&
+      Array.isArray(p.choices) &&
+      p.choices.every((c) => typeof c === "string") &&
+      typeof p.multiSelect === "boolean" &&
+      typeof p.ts === "string"
+    );
+  }
+  return false;
 }
 
 export interface ReplyBufferOptions {
@@ -219,6 +236,29 @@ export class ReplyBuffer {
   }
 
   /**
+   * Resolve an explicit device target (exact key or unique prefix) against
+   * currently active (non-expired) known devices.
+   */
+  resolveKnownDeviceKey(targetDevice: string): string | undefined {
+    const trimmed = targetDevice.trim();
+    if (!trimmed) return undefined;
+    const pruned = this.pruneExpiredDevices();
+    if (pruned && this.filePath) {
+      this.persistToDisk();
+    }
+    if (this.knownDevices.has(trimmed)) {
+      return trimmed;
+    }
+    const prefixMatches: string[] = [];
+    for (const key of this.knownDevices.keys()) {
+      if (key.startsWith(trimmed)) {
+        prefixMatches.push(key);
+      }
+    }
+    return prefixMatches.length === 1 ? prefixMatches[0] : undefined;
+  }
+
+  /**
    * Prune devices inactive past TTL and scrub expired device keys from existing
    * entries' pending sets (deleting entries that no longer owe any active device).
    */
@@ -256,21 +296,39 @@ export class ReplyBuffer {
   }
 
   /**
-   * Queue a reply for later replay. Bucketed by `payload.agent_id`. When a
-   * bucket exceeds the cap, the oldest entry in that bucket is evicted FIFO.
-   * When total buffered bytes exceed `maxTotalBytes`, oldest entries across
-   * buckets are evicted while retaining at least the newest entry.
+   * Queue an outbound reply or choices frame for later replay. Bucketed by
+   * `payload.agent_id`. When a bucket exceeds the cap, the oldest entry in
+   * that bucket is evicted FIFO. When total buffered bytes exceed
+   * `maxTotalBytes`, oldest entries across buckets are evicted while retaining
+   * at least the newest entry.
    */
   push(
-    payload: ReplyPayload,
-    opts?: { excludeDevices?: ReadonlySet<string> },
+    payload: BufferedOutboundPayload,
+    opts?: {
+      excludeDevices?: ReadonlySet<string>;
+      targetDevices?: ReadonlySet<string>;
+    },
   ): void {
     const now = this.nowFn();
     const devicesChanged = this.pruneExpiredDevices(now);
     const entriesChanged = this.evictExpired(now);
 
     let pendingDevices: Set<string> | null = null;
-    if (this.knownDevices.size > 0) {
+    if (opts?.targetDevices) {
+      const targeted = new Set<string>();
+      for (const dev of opts.targetDevices) {
+        if (dev && !opts.excludeDevices?.has(dev)) {
+          targeted.add(dev);
+        }
+      }
+      if (targeted.size === 0) {
+        if ((devicesChanged || entriesChanged) && this.filePath) {
+          this.persistToDisk();
+        }
+        return;
+      }
+      pendingDevices = targeted;
+    } else if (this.knownDevices.size > 0) {
       const snapshot = new Set(this.knownDevices.keys());
       if (opts?.excludeDevices) {
         for (const excluded of opts.excludeDevices) {
@@ -619,7 +677,7 @@ export class ReplyBuffer {
           Number.isFinite(queuedAt) &&
           typeof sequence === "number" &&
           Number.isFinite(sequence) &&
-          isValidReplyPayload(payload) &&
+          isValidBufferedPayload(payload) &&
           validPending
         ) {
           if (Array.isArray(pendingRaw) && pendingRaw.length === 0) {

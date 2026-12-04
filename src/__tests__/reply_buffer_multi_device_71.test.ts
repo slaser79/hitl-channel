@@ -212,7 +212,10 @@ describe("Issue #71: Per-device ACK tracking & durable JSONL ReplyBuffer", () =>
     // Confirm a single shared payload object is stored per entry (no per-device cloning).
     const peekAll = buf.peek();
     expect(peekAll.length).toBe(3);
-    expect(peekAll[1]!.payload.attachments?.[0]).toBe(attachment);
+    expect(
+      (peekAll[1]!.payload as Extract<(typeof peekAll)[number]["payload"], { type: "reply" }>)
+        .attachments?.[0],
+    ).toBe(attachment);
 
     // Device B ACKs all 3 replies.
     expect(buf.commitByIdForDevice("r1", "devB")).toBe(true);

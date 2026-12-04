@@ -55,7 +55,7 @@ describe("ReplyBuffer — SPEC-HITL-CC-001 AC#26", () => {
     // Simulate WS reconnect: the open handler calls drain().
     const drained = buf.drain();
     expect(drained.length).toBe(2);
-    expect(drained.map((e) => e.payload.message_id)).toEqual(["m1", "m2"]);
+    expect(drained.map((e) => (e.payload as ReplyPayload).message_id)).toEqual(["m1", "m2"]);
     expect(drained.map((e) => e.payload.content)).toEqual(["first", "second"]);
     // Arrival-order check via received_at timestamps (queuedAt):
     expect(drained[0].queuedAt).toBeLessThanOrEqual(drained[1].queuedAt);
@@ -72,8 +72,8 @@ describe("ReplyBuffer — SPEC-HITL-CC-001 AC#26", () => {
     const drained = buf.drain();
     expect(drained.length).toBe(32);
     // Oldest 3 (m1, m2, m3) must have been evicted FIFO.
-    expect(drained[0].payload.message_id).toBe("m4");
-    expect(drained[drained.length - 1].payload.message_id).toBe("m35");
+    expect((drained[0].payload as ReplyPayload).message_id).toBe("m4");
+    expect((drained[drained.length - 1].payload as ReplyPayload).message_id).toBe("m35");
   });
 
   // ─── Test 3 ───────────────────────────────────────────────────────────
@@ -99,13 +99,13 @@ describe("ReplyBuffer — SPEC-HITL-CC-001 AC#26", () => {
 
     const drainedA = instanceA.drain();
     expect(drainedA.length).toBe(1);
-    expect(drainedA[0].payload.message_id).toBe("mA");
-    expect(drainedA[0].payload.agent_id).toBe("agentA");
+    expect((drainedA[0].payload as ReplyPayload).message_id).toBe("mA");
+    expect((drainedA[0].payload as ReplyPayload).agent_id).toBe("agentA");
 
     const drainedB = instanceB.drain();
     expect(drainedB.length).toBe(1);
-    expect(drainedB[0].payload.message_id).toBe("mB");
-    expect(drainedB[0].payload.agent_id).toBe("agentB");
+    expect((drainedB[0].payload as ReplyPayload).message_id).toBe("mB");
+    expect((drainedB[0].payload as ReplyPayload).agent_id).toBe("agentB");
   });
 
   // ─── Test 5 ───────────────────────────────────────────────────────────
@@ -327,7 +327,7 @@ describe("ReplyBuffer — SPEC-HITL-CC-001 AC#26", () => {
 
     const drained = buf.drain();
     expect(drained.map((e) => e.queuedAt)).toEqual([1_000, 900, 1_100]);
-    expect(drained.map((e) => e.payload.message_id)).toEqual(["m1", "m2", "m3"]);
+    expect(drained.map((e) => (e.payload as ReplyPayload).message_id)).toEqual(["m1", "m2", "m3"]);
   });
 
   // ─── peek/commit contract ─────────────────────────────────────────────
@@ -420,7 +420,7 @@ describe("ReplyBuffer — SPEC-HITL-CC-001 AC#26", () => {
       broadcastReply("hello", "m-bp", "agentBP");
       const buffered = replyBuffer.drain();
       expect(buffered.length).toBe(1);
-      expect(buffered[0]!.payload.message_id).toBe("m-bp");
+      expect((buffered[0]!.payload as ReplyPayload).message_id).toBe("m-bp");
     } finally {
       clients.delete(dropping);
     }
@@ -435,8 +435,8 @@ describe("ReplyBuffer — SPEC-HITL-CC-001 AC#26", () => {
     broadcastReply("no clients", "m-no", "agent-no");
     const buffered = replyBuffer.drain();
     expect(buffered.length).toBe(1);
-    expect(buffered[0]!.payload.text).toBe("no clients");
-    expect(buffered[0]!.payload.message_id).toBe("m-no");
+    expect((buffered[0]!.payload as ReplyPayload).text).toBe("no clients");
+    expect((buffered[0]!.payload as ReplyPayload).message_id).toBe("m-no");
   });
 
   // ─── Issue #30 regression: broadcastReply queues when clients not OPEN ─
@@ -453,7 +453,7 @@ describe("ReplyBuffer — SPEC-HITL-CC-001 AC#26", () => {
       broadcastReply("connecting client", "m-conn", "agent-conn");
       const buffered = replyBuffer.drain();
       expect(buffered.length).toBe(1);
-      expect(buffered[0]!.payload.text).toBe("connecting client");
+      expect((buffered[0]!.payload as ReplyPayload).text).toBe("connecting client");
     } finally {
       clients.delete(connecting);
     }
