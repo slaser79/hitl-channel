@@ -313,13 +313,17 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
     const payload = buildPublishReportPayload({
       reportId: "rpt_1_abcd1234",
       title: 'Release "v2.0" \\ Audit\nFinal',
-      summary: 'Line 1 "ok"\nLine 2',
+      summary: 'Line 1 "ok" ```fence\nLine 2',
       stats: [{ label: 'Path "C:\\tmp"', value: "100%\nOK" }],
       actions: [{ label: 'Ship "now"', reply_text: 'Confirm\n"ship" \\ yes' }],
     });
 
     const uiStart = payload.indexOf("```ui\n");
     expect(uiStart).toBeGreaterThan(0);
+    // Leading summary neutralizes triple-backtick fences so ```ui always opens cleanly
+    const leadIn = payload.slice(0, uiStart);
+    expect(leadIn).not.toContain("```");
+    expect(leadIn).toContain("\\`\\`\\`fence");
     const uiBody = payload.slice(uiStart + 6, payload.lastIndexOf("\n```"));
 
     // @title must remain a single line with escaped quotes/newlines/backslashes

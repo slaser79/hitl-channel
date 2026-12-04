@@ -231,7 +231,10 @@ export function buildPublishReportPayload(params: {
     ...actionLines,
   ];
 
-  return `${params.summary}\n\n\`\`\`ui\n${uiLines.join("\n")}\n\`\`\``;
+  // Neutralize any triple-backtick fences in the leading plain-text summary so
+  // an unclosed or competing fenced block cannot swallow the ```ui report card.
+  const safeLeadIn = params.summary.replace(/```/g, "\\`\\`\\`");
+  return `${safeLeadIn}\n\n\`\`\`ui\n${uiLines.join("\n")}\n\`\`\``;
 }
 
 // Allowlist of directory prefixes a `path` attachment may resolve under.
