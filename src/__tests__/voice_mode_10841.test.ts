@@ -329,6 +329,46 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
       expect(notifications[5]!.content).toBe(
         "[INTERACTION_MODE: voice]\nVoice over HTTP",
       );
+
+      // Channel mode respects per-session text opt-out when wildcard voice mode is active
+      wsA.send(JSON.stringify({ type: "session_voice_mode", enabled: true }));
+      await waitFor(() => isVoiceModeActive("ch-sess-1", hashToken(tokenA)));
+      wsA.send(
+        JSON.stringify({
+          type: "user_message",
+          content: "Opt ch-sess-1 into text",
+          interaction_mode: "text",
+          sessionId: "ch-sess-1",
+        }),
+      );
+      await waitFor(() => notifications.length === 7);
+      expect(notifications[6]!.content).toBe("Opt ch-sess-1 into text");
+
+      // Subsequent plain message in opted-out ch-sess-1 stays plain text
+      wsA.send(
+        JSON.stringify({
+          type: "user_message",
+          content: "Still plain in ch-sess-1",
+          sessionId: "ch-sess-1",
+        }),
+      );
+      await waitFor(() => notifications.length === 8);
+      expect(notifications[7]!.meta.interaction_mode).toBeUndefined();
+      expect(notifications[7]!.content).toBe("Still plain in ch-sess-1");
+
+      // Another session (ch-sess-2) still inherits the device wildcard voice mode
+      wsA.send(
+        JSON.stringify({
+          type: "user_message",
+          content: "Voice in ch-sess-2",
+          sessionId: "ch-sess-2",
+        }),
+      );
+      await waitFor(() => notifications.length === 9);
+      expect(notifications[8]!.meta.interaction_mode).toBe("voice");
+      expect(notifications[8]!.content).toBe(
+        "[INTERACTION_MODE: voice]\nVoice in ch-sess-2",
+      );
     });
   });
 
@@ -927,6 +967,71 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
       await waitFor(() => !isVoiceModeActive("sess-2", keyA));
       expect(isVoiceModeActive("sess-1", keyA)).toBe(false);
       expect(isVoiceModeActive(undefined, keyA)).toBe(false);
+    });
+
+    it("does not let a slow text turn completion overwrite a newer session_voice_mode re-enable", async () => {
+      const tokenA = `tok-race-a-${crypto.randomUUID()}`;
+      const keyA = hashToken(tokenA);
+      await addToAllowlist(tokenA);
+      cleanups.push(async () => {
+        await removeFromAllowlist(tokenA);
+      });
+
+      let inboundStarted = false;
+      const releaseInbound: { fn?: () => void } = {};
+      const server = startHttpBridge(
+        {
+          async onInbound() {
+            inboundStarted = true;
+            await new Promise<void>((resolve) => {
+              releaseInbound.fn = resolve;
+            });
+            return { acpSessionId: "sess-1" };
+          },
+          onPairingCode() {},
+        },
+        { port: 0, mode: "daemon" },
+      );
+      cleanups.push(() => server.stop(true));
+      const port = server.port!;
+
+      const wsA = await openWs(port, tokenA);
+      cleanups.push(() => wsA.close());
+
+      // Start with voice mode active on sess-1
+      wsA.send(
+        JSON.stringify({
+          type: "session_voice_mode",
+          enabled: true,
+          sessionId: "sess-1",
+        }),
+      );
+      await waitFor(() => isVoiceModeActive("sess-1", keyA));
+
+      // Send a text turn whose onInbound stays pending
+      wsA.send(
+        JSON.stringify({
+          type: "user_message",
+          content: "Slow text turn",
+          interaction_mode: "text",
+        }),
+      );
+      await waitFor(() => inboundStarted);
+
+      // Before the slow text turn finishes, user re-enables voice mode
+      wsA.send(
+        JSON.stringify({
+          type: "session_voice_mode",
+          enabled: true,
+          sessionId: "sess-1",
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Now let the older text turn resolve; it must NOT erase the newer voice-on state
+      releaseInbound.fn?.();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(isVoiceModeActive("sess-1", keyA)).toBe(true);
     });
   });
 });

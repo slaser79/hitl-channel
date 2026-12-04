@@ -734,6 +734,17 @@ const VOICE_MODE_DEFAULT_SESSION = "*";
 // Value is `true` for active voice mode, or `false` for a per-session text opt-out
 // that overrides an active `"*"` wildcard without disabling other sessions on the device.
 const voiceModeByDevice = new Map<string, Map<string, boolean>>();
+const voiceModeEpochByDevice = new Map<string, number>();
+
+function getVoiceModeEpoch(deviceKey?: string | null): number {
+  const devKey = normalizeVoiceDeviceKey(deviceKey);
+  if (!devKey) return 0;
+  return voiceModeEpochByDevice.get(devKey) ?? 0;
+}
+
+function bumpVoiceModeEpoch(devKey: string): void {
+  voiceModeEpochByDevice.set(devKey, (voiceModeEpochByDevice.get(devKey) ?? 0) + 1);
+}
 
 function normalizeInteractionMode(raw: unknown): InteractionMode | undefined {
   if (typeof raw !== "string") return undefined;
@@ -789,6 +800,7 @@ export function setVoiceModeState(
     } else {
       sessions.set(normSid, true);
     }
+    bumpVoiceModeEpoch(devKey);
     return;
   }
 
@@ -803,7 +815,9 @@ export function clearVoiceModeForDevice(
   if (!devKey) return;
   const normSid = normalizeVoiceSessionId(sessionId);
   if (!normSid) {
-    voiceModeByDevice.delete(devKey);
+    if (voiceModeByDevice.delete(devKey)) {
+      bumpVoiceModeEpoch(devKey);
+    }
     return;
   }
   const sessions = voiceModeByDevice.get(devKey);
@@ -812,9 +826,10 @@ export function clearVoiceModeForDevice(
     // Preserve device-wide wildcard for other sessions while explicitly opting
     // this session out into text mode.
     sessions.set(normSid, false);
+    bumpVoiceModeEpoch(devKey);
     return;
   }
-  sessions.delete(normSid);
+  const deleted = sessions.delete(normSid);
   let anyActive = false;
   for (const active of sessions.values()) {
     if (active) {
@@ -824,6 +839,9 @@ export function clearVoiceModeForDevice(
   }
   if (!anyActive) {
     voiceModeByDevice.delete(devKey);
+  }
+  if (deleted || !anyActive) {
+    bumpVoiceModeEpoch(devKey);
   }
 }
 
@@ -866,6 +884,7 @@ export function isVoiceModeActive(
 
 export function resetVoiceModeStateForTests(): void {
   voiceModeByDevice.clear();
+  voiceModeEpochByDevice.clear();
 }
 
 export interface InboundMessage {
@@ -874,6 +893,7 @@ export interface InboundMessage {
   meta: Record<string, unknown>;
   senderDeviceId?: string;
   senderDeviceKey?: string;
+  sessionId?: string;
 }
 
 const INTERACTIVE_CONTROL_FRAMES = new Set([
@@ -1136,6 +1156,7 @@ export function startHttpBridge(
   } else {
     replyBuffer.resetInMemory();
     voiceModeByDevice.clear();
+    voiceModeEpochByDevice.clear();
   }
   const port =
     opts?.port !== undefined
@@ -1165,12 +1186,21 @@ export function startHttpBridge(
             input.attachments,
           );
           const deviceKey = input.senderDeviceKey ?? input.senderDeviceId;
+          const inboundSessionId =
+            normalizeVoiceSessionId(input.sessionId) ??
+            normalizeVoiceSessionId(
+              typeof input.meta.sessionId === "string"
+                ? input.meta.sessionId
+                : typeof input.meta.acpSessionId === "string"
+                  ? input.meta.acpSessionId
+                  : undefined,
+            );
           const explicitMode = normalizeInteractionMode(input.meta.interaction_mode);
           const voiceActive =
             explicitMode === "voice" ||
             (explicitMode !== "text" &&
               Boolean(deviceKey) &&
-              isVoiceModeActive(undefined, deviceKey));
+              isVoiceModeActive(inboundSessionId, deviceKey));
           const notificationMeta = voiceActive
             ? { ...input.meta, interaction_mode: "voice" }
             : input.meta;
@@ -1356,6 +1386,7 @@ export function startHttpBridge(
             ) {
               clearVoiceModeForDevice(effectiveDeviceKey, inboundSessionId);
             }
+            const voiceEpochBeforeInbound = getVoiceModeEpoch(effectiveDeviceKey);
 
             const inboundRes = await handlers.onInbound({
               text: normalized.text,
@@ -1363,6 +1394,7 @@ export function startHttpBridge(
               meta: normalized.meta,
               ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
               ...(effectiveDeviceKey ? { senderDeviceKey: effectiveDeviceKey } : {}),
+              ...(inboundSessionId ? { sessionId: inboundSessionId } : {}),
             });
             evictChannelSettledChoice(isDaemon, normalized);
             const acpSessionId = isDaemon
@@ -1371,7 +1403,8 @@ export function startHttpBridge(
             if (
               normalized.meta.interaction_mode === "text" &&
               effectiveDeviceKey &&
-              isDaemon
+              isDaemon &&
+              getVoiceModeEpoch(effectiveDeviceKey) === voiceEpochBeforeInbound
             ) {
               if (acpSessionId) {
                 clearVoiceModeForDevice(effectiveDeviceKey, acpSessionId);
@@ -1732,6 +1765,7 @@ export function startHttpBridge(
                 Boolean(effectiveDeviceKey) &&
                 isVoiceModeActive(undefined, effectiveDeviceKey);
             }
+            const voiceEpochBeforeInbound = getVoiceModeEpoch(effectiveDeviceKey);
             void handlers
               .onInbound({
                 text: normalized.text,
@@ -1739,13 +1773,18 @@ export function startHttpBridge(
                 meta: normalized.meta,
                 ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
                 ...(effectiveDeviceKey ? { senderDeviceKey: effectiveDeviceKey } : {}),
+                ...(inboundSessionId ? { sessionId: inboundSessionId } : {}),
               })
               .then((inboundRes) => {
                 evictChannelSettledChoice(isDaemon, normalized);
                 const acpSessionId = isDaemon
                   ? (inboundRes?.acpSessionId ?? null)
                   : undefined;
-                if (normalized.meta.interaction_mode === "text" && isDaemon) {
+                if (
+                  normalized.meta.interaction_mode === "text" &&
+                  isDaemon &&
+                  getVoiceModeEpoch(effectiveDeviceKey) === voiceEpochBeforeInbound
+                ) {
                   if (acpSessionId) {
                     clearVoiceModeForDevice(effectiveDeviceKey, acpSessionId);
                   } else if (!inboundSessionId) {
