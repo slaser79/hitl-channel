@@ -103,7 +103,7 @@ const PEER_TOOL_NAMES = [
 ];
 
 describe("AV1 & AV7 — Channel mode snapshot parity and daemon tool/instruction contract", () => {
-  it("AV1: channel mode original 7 tools/list output is byte-identical to pre-refactor snapshot plus 5 O(1) peer tools", async () => {
+  it("AV1: channel mode tools/list output is byte-identical to snapshot (including publish_report) plus 5 O(1) peer tools", async () => {
     const handler = (mcp as any)._requestHandlers.get("tools/list");
     expect(handler).toBeDefined();
     const res = await handler({ method: "tools/list", params: {} });
@@ -123,7 +123,7 @@ describe("AV1 & AV7 — Channel mode snapshot parity and daemon tool/instruction
     expect(STANDING_ORDERS).toBe(snapshot.standingOrders);
   });
 
-  it("AV7: daemon mode registers original 7 tools + 5 typed peer tools with matching descriptions except reply_to_hitl daemon suffix", async () => {
+  it("AV7: daemon mode registers snapshot tools (including publish_report) + 5 typed peer tools with matching descriptions except reply_to_hitl daemon suffix", async () => {
     const daemonMcp = new Server(
       { name: "hitl-channel", version: "0.1.0" },
       { capabilities: { tools: {} } },
@@ -141,6 +141,7 @@ describe("AV1 & AV7 — Channel mode snapshot parity and daemon tool/instruction
       "call_phone_tool",
       "push_file",
       "present_questions_to_hitl",
+      "publish_report",
       ...PEER_TOOL_NAMES,
     ]);
     expect(daemonTools.length).toBe(snapshot.tools.length + PEER_TOOL_NAMES.length);
@@ -221,5 +222,47 @@ describe("Issue #61 — GenUI E1 presentation sentence in reply_to_hitl descript
     expect(DAEMON_INSTRUCTIONS).toContain(PHONE_PRESENTATION_AND_VOICE_ORDERS);
     expect(MCP_INSTRUCTIONS).toContain(PHONE_PRESENTATION_AND_VOICE_ORDERS);
     expect(Math.ceil(PHONE_PRESENTATION_AND_VOICE_ORDERS.length / 4)).toBeLessThanOrEqual(250);
+  });
+
+  it("SPEC-HITL-APP-10841 AV14: publish_report exposes self-documenting schema in both daemon and channel catalogs", async () => {
+    const channelHandler = (mcp as any)._requestHandlers.get("tools/list");
+    const channelRes = await channelHandler({ method: "tools/list", params: {} });
+    const channelTool = (channelRes.tools as Array<any>).find(
+      (t) => t.name === "publish_report",
+    );
+
+    const daemonMcp = new Server(
+      { name: "hitl-channel", version: "0.1.0" },
+      { capabilities: { tools: {} } },
+    );
+    registerHitlTools(daemonMcp, { mode: "daemon" });
+    const daemonHandler = (daemonMcp as any)._requestHandlers.get("tools/list");
+    const daemonRes = await daemonHandler({ method: "tools/list", params: {} });
+    const daemonTool = (daemonRes.tools as Array<any>).find(
+      (t) => t.name === "publish_report",
+    );
+
+    expect(channelTool).toBeDefined();
+    expect(daemonTool).toBeDefined();
+    expect(daemonTool).toEqual(channelTool);
+
+    expect(channelTool.description).toContain("1 MB");
+    const props = channelTool.inputSchema.properties;
+    expect(channelTool.inputSchema.required).toEqual([
+      "title",
+      "summary",
+      "markdown",
+    ]);
+    expect(props.title.description.length).toBeGreaterThan(10);
+    expect(props.summary.description.length).toBeGreaterThan(10);
+    expect(props.markdown.description).toContain("1 MB");
+    expect(props.markdown.description).toContain("1,048,576");
+    expect(props.stats.description.length).toBeGreaterThan(10);
+    expect(props.stats.items.properties.label.description.length).toBeGreaterThan(5);
+    expect(props.stats.items.properties.value.description.length).toBeGreaterThan(5);
+    expect(props.actions.description.length).toBeGreaterThan(10);
+    expect(props.actions.items.properties.label.description.length).toBeGreaterThan(5);
+    expect(props.actions.items.properties.reply_text.description.length).toBeGreaterThan(5);
+    expect(props.filename.description.length).toBeGreaterThan(10);
   });
 });

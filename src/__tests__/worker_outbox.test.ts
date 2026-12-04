@@ -348,4 +348,50 @@ describe("SPEC-HITL-APP-10832 Phase 1a — WorkerOutbox & Handshake Drain (AV5, 
     );
     await waitFor(() => daemon.manager.getWorkerOutbox().size() === 0);
   });
+
+  it("SPEC-HITL-APP-10841 AV6d: WorkerOutbox.normalizeFrame and disk persistence preserve HostRunEventFrame.attachments untouched (even >256KB report payloads)", () => {
+    makeTempHome();
+    const now = 2_000_000;
+    const outbox1 = new WorkerOutbox({
+      instanceId: "inst-report-att",
+      now: () => now,
+    });
+
+    // ~300 KB markdown report (> 256 KB inline text cap, < 1 MB report cap)
+    const reportMarkdown = "# Large Report\n" + "a".repeat(300_000);
+    const reportAttachment = {
+      type: "file",
+      kind: "report",
+      id: "rpt_2000000_deadbeef",
+      fileName: "large-report.md",
+      media_type: "text/markdown",
+      data: Buffer.from(reportMarkdown, "utf8").toString("base64"),
+    };
+
+    const stored = outbox1.push(
+      makeWorkerEvent({
+        event_id: "ev-report-done",
+        run_id: "run-report",
+        kind: "completed",
+        output: "Executive summary.\n\n```ui\n@title \"Large Report\"\n```",
+        attachments: [reportAttachment],
+      }),
+    );
+
+    expect(stored.pinned).toBe(true);
+    expect(stored.output_truncated).toBeUndefined();
+    expect(stored.attachments).toEqual([reportAttachment]);
+
+    // Reload from disk to verify attachments survive JSONL persistence verbatim
+    const outbox2 = new WorkerOutbox({
+      instanceId: "inst-report-att",
+      now: () => now + 500,
+    });
+    const peeked = outbox2.peek();
+    expect(peeked.length).toBe(1);
+    expect(peeked[0]!.payload.attachments).toEqual([reportAttachment]);
+    expect(
+      Buffer.from(peeked[0]!.payload.attachments![0]!.data, "base64").toString("utf8"),
+    ).toBe(reportMarkdown);
+  });
 });

@@ -128,6 +128,115 @@ const MIME_BY_EXT: Record<string, string> = {
 // stat time, before any base64 encoding.
 export const kMaxFileReadBytes = 5 * 1024 * 1024;
 
+// SPEC-HITL-APP-10841 Phase 2 — strict 1 MB UTF-8 ceiling on `publish_report`
+// markdown payloads (checked BEFORE base64 encoding or queueing; fails closed).
+export const kMaxReportMarkdownBytes = 1_048_576;
+
+export interface ReportStatInput {
+  label: string;
+  value: string;
+}
+
+export interface ReportActionInput {
+  label: string;
+  reply_text?: string;
+}
+
+export function generateReportId(): string {
+  const rand = globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+  return `rpt_${Date.now()}_${rand}`;
+}
+
+export function escapeDslString(raw: string): string {
+  return raw
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")
+    .replace(/\t/g, "\\t")
+    .replace(/```/g, "``\\`");
+}
+
+export function resolveReportFilename(
+  title: string,
+  explicitFilename?: string,
+): string {
+  const raw =
+    typeof explicitFilename === "string" && explicitFilename.trim().length > 0
+      ? basename(explicitFilename.trim().replace(/\\/g, "/"))
+      : "";
+  if (raw.length > 0) {
+    const cleaned = raw
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^[-.]+|[-.]+$/g, "")
+      .slice(0, 80);
+    if (cleaned.length > 0) {
+      return cleaned.toLowerCase().endsWith(".md") ? cleaned : `${cleaned}.md`;
+    }
+  }
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return `${slug || "report"}.md`;
+}
+
+export function buildPublishReportPayload(params: {
+  reportId: string;
+  title: string;
+  summary: string;
+  stats?: ReportStatInput[];
+  actions?: ReportActionInput[];
+}): string {
+  const safeTitle = escapeDslString(params.title);
+  const safeSummary = escapeDslString(params.summary);
+  const stats = params.stats ?? [];
+  const actions = params.actions ?? [];
+
+  const cardChildren = ["heading", "summary_text"];
+  const statLines: string[] = [];
+  for (let i = 0; i < stats.length; i++) {
+    const id = `stat_${i}`;
+    const stat = stats[i]!;
+    cardChildren.push(id);
+    statLines.push(
+      `${id} = Embed(widget="widget-stat", data={label: "${escapeDslString(stat.label)}", value: "${escapeDslString(stat.value)}"})`,
+    );
+  }
+
+  const actionChildren = ["open_report"];
+  const actionLines: string[] = [
+    `open_report = Button(label="Open report", variant="primary", onTap=openUrl("hitl-report://${params.reportId}"))`,
+  ];
+  for (let i = 0; i < actions.length; i++) {
+    const id = `action_${i}`;
+    const action = actions[i]!;
+    const replyText = action.reply_text ?? action.label;
+    actionChildren.push(id);
+    actionLines.push(
+      `${id} = Button(label="${escapeDslString(action.label)}", variant="secondary", onTap=reply("${escapeDslString(replyText)}"))`,
+    );
+  }
+
+  const uiLines = [
+    `@title "${safeTitle}"`,
+    "root = Column(children=[card, divider, actions])",
+    `card = Card(children=[${cardChildren.join(", ")}])`,
+    `heading = Text(text="${safeTitle}", variant="h3")`,
+    `summary_text = Text(text="${safeSummary}", variant="body")`,
+    ...statLines,
+    "divider = Divider()",
+    `actions = Row(children=[${actionChildren.join(", ")}])`,
+    ...actionLines,
+  ];
+
+  // Neutralize any triple-backtick fences in the leading plain-text summary so
+  // an unclosed or competing fenced block cannot swallow the ```ui report card.
+  const safeLeadIn = params.summary.replace(/```/g, "\\`\\`\\`");
+  return `${safeLeadIn}\n\n\`\`\`ui\n${uiLines.join("\n")}\n\`\`\``;
+}
+
 // Allowlist of directory prefixes a `path` attachment may resolve under.
 // Defaults to the user's home directory + tmpdir; an operator can widen
 // or narrow via HITL_CHANNEL_ATTACHMENT_ROOTS (colon-separated absolute
@@ -489,6 +598,82 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
     },
     // ─── SPEC-HC-004 ─────────────────────────────────────────────────────
     PRESENT_QUESTIONS_TOOL_DEFINITION,
+    // ─── SPEC-HITL-APP-10841 Phase 2 — Zero-confirm inline report cards ──
+    {
+      name: "publish_report",
+      description:
+        "Publish a zero-confirm full-screen Markdown report to the HITL phone " +
+        "as a compact summary card with a one-tap 'Open report' button and an " +
+        "inline report attachment (max 1 MB UTF-8; larger payloads fail closed). " +
+        "Works in both 1:1 chats and Team Channel worker sessions without file-write " +
+        "confirmation sheets. End your turn silently after calling publish_report " +
+        "unless a brief follow-up is needed.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: {
+            type: "string",
+            description:
+              "Short report title displayed in the summary card header.",
+          },
+          summary: {
+            type: "string",
+            description:
+              "1–2 concise plain-text sentences shown above the card and spoken aloud in voice mode.",
+          },
+          markdown: {
+            type: "string",
+            description:
+              "Full report body in Markdown (max 1 MB / 1,048,576 UTF-8 bytes; larger payloads fail closed without truncation).",
+          },
+          stats: {
+            type: "array",
+            description:
+              "Optional key metrics rendered as native widget-stat embeds inside the summary card.",
+            items: {
+              type: "object",
+              properties: {
+                label: {
+                  type: "string",
+                  description: "Metric label (e.g. 'Tests Passed').",
+                },
+                value: {
+                  type: "string",
+                  description: "Metric value (e.g. '42/42').",
+                },
+              },
+              required: ["label", "value"],
+            },
+          },
+          actions: {
+            type: "array",
+            description:
+              "Optional follow-up tappable reply(...) buttons rendered alongside the primary 'Open report' button.",
+            items: {
+              type: "object",
+              properties: {
+                label: {
+                  type: "string",
+                  description: "Short button label shown on the card.",
+                },
+                reply_text: {
+                  type: "string",
+                  description:
+                    "Optional text sent as the user's reply when tapped (defaults to `label`).",
+                },
+              },
+              required: ["label"],
+            },
+          },
+          filename: {
+            type: "string",
+            description:
+              "Optional .md filename override for the inline report attachment (defaults to slugified `<title>.md`).",
+          },
+        },
+        required: ["title", "summary", "markdown"],
+      },
+    },
     // ─── SPEC-HITL-APP-10832 Phase 1a (O(1) typed peer MCP tools) ───────
     {
       name: "list_phone_agents",
@@ -713,6 +898,193 @@ export function registerHitlTools(
           {
             type: "text" as const,
             text: responseText,
+          },
+        ],
+      };
+    }
+
+    if (req.params.name === "publish_report") {
+      const failReport = (error: string, message: string, extra?: Record<string, unknown>) => ({
+        isError: true,
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ error, message, ...(extra ?? {}) }),
+          },
+        ],
+      });
+
+      const title = typeof args.title === "string" ? args.title.trim() : "";
+      const summary = typeof args.summary === "string" ? args.summary.trim() : "";
+      const markdown = typeof args.markdown === "string" ? args.markdown : "";
+
+      if (!title) {
+        return failReport(
+          "invalid_report_input",
+          "publish_report requires a non-empty `title` string.",
+        );
+      }
+      if (!summary) {
+        return failReport(
+          "invalid_report_input",
+          "publish_report requires a non-empty `summary` string.",
+        );
+      }
+      if (markdown.trim().length === 0) {
+        return failReport(
+          "invalid_report_input",
+          "publish_report requires a non-empty `markdown` string.",
+        );
+      }
+      if (args.filename !== undefined && typeof args.filename !== "string") {
+        return failReport(
+          "invalid_report_input",
+          "publish_report `filename` must be a string when provided.",
+        );
+      }
+
+      const parsedStats: ReportStatInput[] = [];
+      if (args.stats !== undefined) {
+        if (!Array.isArray(args.stats)) {
+          return failReport(
+            "invalid_report_input",
+            "publish_report `stats` must be an array of {label, value} objects.",
+          );
+        }
+        for (const item of args.stats) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            return failReport(
+              "invalid_report_input",
+              "Each entry in `stats` must be an object with non-empty `label` and `value` strings.",
+            );
+          }
+          const rec = item as Record<string, unknown>;
+          const label = typeof rec.label === "string" ? rec.label.trim() : "";
+          const value = typeof rec.value === "string" ? rec.value.trim() : "";
+          if (!label || !value) {
+            return failReport(
+              "invalid_report_input",
+              "Each entry in `stats` requires non-empty `label` and `value` strings.",
+            );
+          }
+          parsedStats.push({ label, value });
+        }
+      }
+
+      const parsedActions: ReportActionInput[] = [];
+      if (args.actions !== undefined) {
+        if (!Array.isArray(args.actions)) {
+          return failReport(
+            "invalid_report_input",
+            "publish_report `actions` must be an array of {label, reply_text?} objects.",
+          );
+        }
+        for (const item of args.actions) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            return failReport(
+              "invalid_report_input",
+              "Each entry in `actions` must be an object with a non-empty `label` string.",
+            );
+          }
+          const rec = item as Record<string, unknown>;
+          const label = typeof rec.label === "string" ? rec.label.trim() : "";
+          if (!label) {
+            return failReport(
+              "invalid_report_input",
+              "Each entry in `actions` requires a non-empty `label` string.",
+            );
+          }
+          if (rec.reply_text !== undefined) {
+            if (typeof rec.reply_text !== "string" || rec.reply_text.trim().length === 0) {
+              return failReport(
+                "invalid_report_input",
+                "Each action's `reply_text` must be a non-empty string when provided.",
+              );
+            }
+            parsedActions.push({ label, reply_text: rec.reply_text.trim() });
+          } else {
+            parsedActions.push({ label });
+          }
+        }
+      }
+
+      // Fail-closed UTF-8 byte ceiling check BEFORE base64 encoding or queueing.
+      const markdownBytes = Buffer.byteLength(markdown, "utf8");
+      if (markdownBytes > kMaxReportMarkdownBytes) {
+        return failReport(
+          "report_too_large",
+          `Report markdown exceeds the ${kMaxReportMarkdownBytes}-byte (1 MB) UTF-8 limit (got ${markdownBytes} bytes).`,
+          { bytes: markdownBytes, max_bytes: kMaxReportMarkdownBytes },
+        );
+      }
+
+      const reportId = generateReportId();
+      const safeFilename = resolveReportFilename(
+        title,
+        typeof args.filename === "string" ? args.filename : undefined,
+      );
+      const payloadText = buildPublishReportPayload({
+        reportId,
+        title,
+        summary,
+        stats: parsedStats,
+        actions: parsedActions,
+      });
+      const reportAttachment: HitlAttachment = {
+        type: "file",
+        kind: "report",
+        id: reportId,
+        fileName: safeFilename,
+        media_type: "text/markdown",
+        data: Buffer.from(markdown, "utf8").toString("base64"),
+      };
+
+      process.stderr.write(
+        `[hitl-channel] publish_report: id=${reportId} file=${safeFilename} bytes=${markdownBytes}\n`,
+      );
+
+      const handledByWorker =
+        options.mode === "daemon" &&
+        typeof acpSessionId === "string" &&
+        acpSessionId.length > 0 &&
+        options.onWorkerReply?.(acpSessionId, payloadText, [reportAttachment]) === true;
+
+      if (!handledByWorker) {
+        broadcastReply(payloadText, undefined, undefined, [reportAttachment], {
+          acpSessionId: options.mode === "daemon" ? acpSessionId : undefined,
+          ...(options.mode === "daemon" && turnId ? { turnId } : {}),
+        });
+      }
+      options.onReplySent?.(acpSessionId);
+
+      const identity = await getIdentity();
+      appendAudit({
+        ts: new Date().toISOString(),
+        instance_id: identity.instanceId,
+        direction: "cc_to_phone",
+        kind: "reply",
+        tool_name: null,
+        approval: null,
+        prompt_hash: sha256Hex(payloadText),
+        duration_ms: null,
+        attachment_count: 1,
+        attachment_bytes: markdownBytes,
+        ...acpAuditField,
+      }).catch((err) =>
+        process.stderr.write(
+          `[hitl-channel] audit failed: ${err instanceof Error ? err.message : err}\n`,
+        ),
+      );
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({
+              report_id: reportId,
+              status: "delivered",
+              note: "Report card delivered; end your turn with no additional text unless brief follow-up is needed.",
+            }),
           },
         ],
       };

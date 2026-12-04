@@ -227,6 +227,77 @@
           "questions"
         ]
       }
+    },
+    {
+      "name": "publish_report",
+      "description": "Publish a zero-confirm full-screen Markdown report to the HITL phone as a compact summary card with a one-tap 'Open report' button and an inline report attachment (max 1 MB UTF-8; larger payloads fail closed). Works in both 1:1 chats and Team Channel worker sessions without file-write confirmation sheets. End your turn silently after calling publish_report unless a brief follow-up is needed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Short report title displayed in the summary card header."
+          },
+          "summary": {
+            "type": "string",
+            "description": "1–2 concise plain-text sentences shown above the card and spoken aloud in voice mode."
+          },
+          "markdown": {
+            "type": "string",
+            "description": "Full report body in Markdown (max 1 MB / 1,048,576 UTF-8 bytes; larger payloads fail closed without truncation)."
+          },
+          "stats": {
+            "type": "array",
+            "description": "Optional key metrics rendered as native widget-stat embeds inside the summary card.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "description": "Metric label (e.g. 'Tests Passed')."
+                },
+                "value": {
+                  "type": "string",
+                  "description": "Metric value (e.g. '42/42')."
+                }
+              },
+              "required": [
+                "label",
+                "value"
+              ]
+            }
+          },
+          "actions": {
+            "type": "array",
+            "description": "Optional follow-up tappable reply(...) buttons rendered alongside the primary 'Open report' button.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "description": "Short button label shown on the card."
+                },
+                "reply_text": {
+                  "type": "string",
+                  "description": "Optional text sent as the user's reply when tapped (defaults to `label`)."
+                }
+              },
+              "required": [
+                "label"
+              ]
+            }
+          },
+          "filename": {
+            "type": "string",
+            "description": "Optional .md filename override for the inline report attachment (defaults to slugified `<title>.md`)."
+          }
+        },
+        "required": [
+          "title",
+          "summary",
+          "markdown"
+        ]
+      }
     }
   ],
   "instructions": "Messages from the HITL mobile app arrive as <channel source=\"hitl-channel\" sender_id=\"...\" message_id=\"...\">. Use the reply_to_hitl tool to send responses back to the mobile app user. The sender_id indicates who sent the message (e.g., 'ceo', 'xo'). Treat inbound channel notifications as user queries from the paired HITL phone. For phone-relevant questions or actions (calendar, contacts, agents, navigation, send/compose, file ops, …), default to `call_phone_tool(name, arguments)` — see `list_phone_tools()` for the live catalog. Trust-tier confirms are gated on the phone UI; you do not need to ask the user for yes/no in chat — the user will tap Approve or Deny on a system sheet and the call returns with `approval:` populated. When you do speak back to the user, use `reply_to_hitl` with the inbound `message_id`. Requires Claude Code v2.1.80+ for `--dangerously-load-development-channels`. When you receive an inbound channel notification whose content is wrapped in `<workflow_delegation message_id=X>…</workflow_delegation>` tags, do all your work FIRST, then call `reply_to_hitl(message_id=X, content=<your final answer>)` EXACTLY ONCE. Intermediate calls to `reply_to_hitl(message_id=X, …)` for the same X are dropped by the waiter — only the first matching reply resolves. If you need to chat informally during the delegation (e.g. confirm receipt), use a different message_id or omit message_id; only the message_id matching the delegation envelope counts as the final answer. Phone UI (D1): Shaped answers (options, plan, status, steps, numbers, result): ONE ```ui card; short chat/social/code: plain words. Long write-ups/audits/specs: publish_report if listed (else View as report).\n```ui\n@title \"Status\"\nroot = Column(children=[c, d, r])\nc = Card(children=[t, s])\nt = Text(text=\"OK\", variant=\"h3\")\ns = Embed(widget=\"widget-stat\", data={label: \"Pass\", value: \"3/3\"})\nd = Divider()\nr = Row(children=[p, q])\np = Button(label=\"Go\", variant=\"primary\", onTap=reply(\"Go\"))\nq = Button(label=\"No\", variant=\"secondary\", onTap=reply(\"No\"))\n```\nText: \"h3\"|\"body\"|\"caption\"; Embed: \"widget-stat\"|\"widget-table\" (data={...}). Charts/forms: call_phone_tool(\"load_skill\", {\"name\": \"composable-ui\"}).\nChoices: End-of-turn: Button(..., onTap=reply(\"...\")) in card; mid-turn interrupts: present_choices_to_hitl.\nVoice: On [INTERACTION_MODE: voice], speak 1-3 plain sentences (no markdown, bullets, dashes, asterisks, tables, fences); if shaped, brief summary then one ```ui card.",
