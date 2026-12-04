@@ -9,6 +9,7 @@ import { getHitlToolDefinitions, registerHitlTools } from "../mcp_tools.js";
 import {
   DAEMON_INSTRUCTIONS,
   MCP_INSTRUCTIONS,
+  PHONE_PRESENTATION_AND_VOICE_ORDERS,
   STANDING_ORDERS,
 } from "../mcp_instructions.js";
 
@@ -214,5 +215,11 @@ describe("Issue #61 — GenUI E1 presentation sentence in reply_to_hitl descript
     expect(replyTool).toBeDefined();
     expect(replyTool!.description).toContain(E1_PRESENTATION_SENTENCE);
     expect(replyTool!.description).toContain("message_id is ignored");
+  });
+
+  it("SPEC-HITL-APP-10841 AV11: both DAEMON_INSTRUCTIONS and MCP_INSTRUCTIONS share PHONE_PRESENTATION_AND_VOICE_ORDERS within budget", () => {
+    expect(DAEMON_INSTRUCTIONS).toContain(PHONE_PRESENTATION_AND_VOICE_ORDERS);
+    expect(MCP_INSTRUCTIONS).toContain(PHONE_PRESENTATION_AND_VOICE_ORDERS);
+    expect(Math.ceil(PHONE_PRESENTATION_AND_VOICE_ORDERS.length / 4)).toBeLessThanOrEqual(250);
   });
 });
