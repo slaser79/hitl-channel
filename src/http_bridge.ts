@@ -858,6 +858,9 @@ export function startHttpBridge(
     commands: opts?.capabilities?.commands ?? false,
     peerOrchestration: opts?.capabilities?.peerOrchestration ?? (mode === "daemon"),
     concurrentSessions: opts?.capabilities?.concurrentSessions ?? false,
+    ...(opts?.capabilities?.midTurnSteering !== undefined
+      ? { midTurnSteering: opts.capabilities.midTurnSteering }
+      : {}),
   };
   const handlers: InboundHandlers = isDaemon
     ? target

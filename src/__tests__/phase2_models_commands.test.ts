@@ -265,6 +265,7 @@ describe("SPEC-HITL-APP-10831 Phase 2 AV5 & AV6: models, session_set_model, comm
       commands: true,
       peerOrchestration: true,
       concurrentSessions: true,
+      midTurnSteering: true,
     });
   });
 

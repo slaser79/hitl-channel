@@ -145,6 +145,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
   });
 
   function createHarness(opts: {
+    harness?: "agy" | "codex" | "hermes";
     streamCoalesceMs?: number;
     onOutbound: (msg: Record<string, unknown>, peer: FakePeerTransport, idx: number) => void;
   }) {
@@ -162,7 +163,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
     const unicastFrames: Array<Record<string, unknown>> = [];
 
     const manager = new AcpSessionManager({
-      harness: "agy",
+      harness: opts.harness ?? "agy",
       defaultCwd: tempHome,
       mcpUrl: "http://127.0.0.1:45601/mcp",
       mcpToken: "tok-3b",
@@ -768,6 +769,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
     const promptOrder: string[] = [];
 
     const { handlers } = createHarness({
+      harness: "codex",
       streamCoalesceMs: 10,
       onOutbound: (msg, peer) => {
         if (msg.method === "initialize") {
@@ -1052,6 +1054,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
         commands?: boolean;
         peerOrchestration?: boolean;
         concurrentSessions?: boolean;
+        midTurnSteering?: boolean;
       };
     };
     expect(instJson.capabilities).toEqual({
@@ -1062,6 +1065,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
       commands: true,
       peerOrchestration: true,
       concurrentSessions: true,
+      midTurnSteering: true,
     });
 
     // 2. Connect streaming WS and legacy WS

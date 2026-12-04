@@ -75,6 +75,7 @@ export interface InstanceCapabilities {
   commands?: boolean;
   peerOrchestration?: boolean;
   concurrentSessions?: boolean;
+  midTurnSteering?: boolean;
 }
 
 export interface ToolCallOrigin {

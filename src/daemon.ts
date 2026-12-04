@@ -17,7 +17,11 @@ import { getHostname, getIdentity } from "./identity.js";
 import { registerHitlTools } from "./mcp_tools.js";
 import { startMDNS, stopMDNS } from "./mdns.js";
 import { cleanupExpiredPairings } from "./pairing.js";
-import type { HitlAttachment, WorkerSessionContext } from "./types.js";
+import type {
+  HitlAttachment,
+  InstanceCapabilities,
+  WorkerSessionContext,
+} from "./types.js";
 
 export interface DaemonCliArgs {
   harness: string;
@@ -447,7 +451,7 @@ export async function startDaemon(
     },
   });
 
-  const daemonCapabilities = {
+  const daemonCapabilities: InstanceCapabilities = {
     sessions: true,
     streaming: true,
     choicesId: true,
@@ -455,6 +459,7 @@ export async function startDaemon(
     commands: true,
     peerOrchestration: true,
     concurrentSessions,
+    midTurnSteering: harnessDef.midTurnSteerStrategy === "concurrent_prompt",
   };
 
   const httpServer = startHttpBridge(manager.getInboundHandlers(), {
