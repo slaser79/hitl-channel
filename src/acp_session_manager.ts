@@ -4450,7 +4450,6 @@ export class AcpSessionManager {
     turn: RunningTurn | null,
     input: InboundMessage,
     isChoiceResponse: boolean,
-    opts?: { allowNonEmptyQueue?: boolean },
   ): turn is RunningTurn {
     if (isChoiceResponse) return false;
     if (this.harness.midTurnSteerStrategy !== "concurrent_prompt") return false;
@@ -4460,7 +4459,7 @@ export class AcpSessionManager {
     if (turn.cancelledByCommand || this.cancelRequestedBeforeTurn) return false;
     if (this.sessionOpInFlight) return false;
     if (this.pendingPermissions.length > 0) return false;
-    if (!opts?.allowNonEmptyQueue && this.queue.length > 0) return false;
+    if (this.queue.length > 0) return false;
     if (turn.delegationMessageId !== null) return false;
     if (extractWorkflowDelegationMessageId(input.text) !== null) return false;
     return true;
@@ -4550,11 +4549,7 @@ export class AcpSessionManager {
     }
 
     const prevTurn = this.runningTurn;
-    if (
-      !this.isTurnSteerable(prevTurn, input, isChoiceResponse, {
-        allowNonEmptyQueue: nonImages.length > 0,
-      })
-    ) {
+    if (!this.isTurnSteerable(prevTurn, input, isChoiceResponse)) {
       return this.enqueueInbound(input, isChoiceResponse, promptBlocks);
     }
 

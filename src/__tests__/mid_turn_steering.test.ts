@@ -1566,7 +1566,7 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
         } else if (msg.method === "session/prompt") {
           const text = String((msg.params as any).prompt[0].text);
           prompts.push(text);
-          if (text === "long-1" || text === "long-2") {
+          if (text === "long-1" || text === "long-2" || text === "long-3") {
             releaseTurn1 = () =>
               peer.emit({
                 jsonrpc: "2.0",
@@ -1653,5 +1653,35 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
     await newOpPromise;
     await waitFor(() => prompts.includes("queued-during-new"));
     await waitFor(() => !h.manager.getStateSnapshot().turnBusy);
+
+    // Case 4: Another message queued while steerPrepInFlight=true -> attachment steer falls back behind queue (no queue jumping)
+    await h.handlers.onInbound({ text: "long-3", meta: {} });
+    await waitFor(() => prompts.includes("long-3"));
+
+    const steerPromise3 = h.handlers.onInbound({
+      text: "third file",
+      attachments: [
+        { type: "file", media_type: "text/plain", data: "Yw==", fileName: "c.txt" },
+      ],
+      meta: {},
+    });
+    await waitFor(() => attachCalls === 3);
+
+    await h.handlers.onInbound({ text: "queued-during-attach", meta: {} });
+    expect(h.manager.getStateSnapshot().queueDepth).toBe(1);
+    expect(prompts.includes("queued-during-attach")).toBe(false);
+
+    releaseAttach("third file\n\n[File: /tmp/c.txt]");
+    await steerPromise3;
+    expect(h.manager.getStateSnapshot().queueDepth).toBe(2);
+    expect(prompts.includes("third file\n\n[File: /tmp/c.txt]")).toBe(false);
+
+    releaseTurn1();
+    await waitFor(() => !h.manager.getStateSnapshot().turnBusy);
+    const idxQueued = prompts.indexOf("queued-during-attach");
+    const idxThird = prompts.indexOf("third file\n\n[File: /tmp/c.txt]");
+    expect(idxQueued).toBeGreaterThan(-1);
+    expect(idxThird).toBeGreaterThan(idxQueued);
+    expect(attachCalls).toBe(3);
   });
 });
