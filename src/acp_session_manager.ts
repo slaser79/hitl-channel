@@ -5779,6 +5779,7 @@ export class AcpSessionManager {
     this.workerSessions.delete(oldSid);
     this.workerContextBySessionId.delete(oldSid);
     this.runningTurns.delete(oldSid);
+    this.releaseWorkerProcessTurn(oldEntry.client, oldSid);
     const queued = this.sessionQueues.get(oldSid);
     if (queued) {
       this.sessionQueues.delete(oldSid);
