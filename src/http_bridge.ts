@@ -736,7 +736,7 @@ const VOICE_MODE_DEFAULT_SESSION = "*";
 const voiceModeByDevice = new Map<string, Map<string, boolean>>();
 const voiceModeEpochByDevice = new Map<string, number>();
 
-function getVoiceModeEpoch(deviceKey?: string | null): number {
+export function getVoiceModeEpoch(deviceKey?: string | null): number {
   const devKey = normalizeVoiceDeviceKey(deviceKey);
   if (!devKey) return 0;
   return voiceModeEpochByDevice.get(devKey) ?? 0;
@@ -894,6 +894,7 @@ export interface InboundMessage {
   senderDeviceId?: string;
   senderDeviceKey?: string;
   sessionId?: string;
+  voiceModeEpoch?: number;
 }
 
 const INTERACTIVE_CONTROL_FRAMES = new Set([
@@ -1393,7 +1394,12 @@ export function startHttpBridge(
               attachments: normalized.attachments,
               meta: normalized.meta,
               ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
-              ...(effectiveDeviceKey ? { senderDeviceKey: effectiveDeviceKey } : {}),
+              ...(effectiveDeviceKey
+                ? {
+                    senderDeviceKey: effectiveDeviceKey,
+                    voiceModeEpoch: voiceEpochBeforeInbound,
+                  }
+                : {}),
               ...(inboundSessionId ? { sessionId: inboundSessionId } : {}),
             });
             evictChannelSettledChoice(isDaemon, normalized);
@@ -1772,7 +1778,12 @@ export function startHttpBridge(
                 attachments: normalized.attachments,
                 meta: normalized.meta,
                 ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
-                ...(effectiveDeviceKey ? { senderDeviceKey: effectiveDeviceKey } : {}),
+                ...(effectiveDeviceKey
+                  ? {
+                      senderDeviceKey: effectiveDeviceKey,
+                      voiceModeEpoch: voiceEpochBeforeInbound,
+                    }
+                  : {}),
                 ...(inboundSessionId ? { sessionId: inboundSessionId } : {}),
               })
               .then((inboundRes) => {
@@ -1780,15 +1791,16 @@ export function startHttpBridge(
                 const acpSessionId = isDaemon
                   ? (inboundRes?.acpSessionId ?? null)
                   : undefined;
-                if (
-                  normalized.meta.interaction_mode === "text" &&
-                  isDaemon &&
-                  getVoiceModeEpoch(effectiveDeviceKey) === voiceEpochBeforeInbound
-                ) {
-                  if (acpSessionId) {
-                    clearVoiceModeForDevice(effectiveDeviceKey, acpSessionId);
-                  } else if (!inboundSessionId) {
-                    clearVoiceModeForDevice(effectiveDeviceKey);
+                if (normalized.meta.interaction_mode === "text" && isDaemon) {
+                  if (
+                    getVoiceModeEpoch(effectiveDeviceKey) ===
+                    voiceEpochBeforeInbound
+                  ) {
+                    if (acpSessionId) {
+                      clearVoiceModeForDevice(effectiveDeviceKey, acpSessionId);
+                    } else if (!inboundSessionId) {
+                      clearVoiceModeForDevice(effectiveDeviceKey);
+                    }
                   }
                   if (typedWs.data) {
                     typedWs.data.voiceModeSet =

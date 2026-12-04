@@ -757,6 +757,93 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
       );
       releaseHolder.fn?.();
     });
+
+    it("guards applyInteractiveVoiceMode clear against delayed attachment text turns overwriting newer voice enable", async () => {
+      const dir = makeTempDir();
+      const prompts: Array<{ sessionId: string; text: string }> = [];
+      let attachmentStarted = false;
+      const releaseAttachment: { fn?: () => void } = {};
+
+      const manager = new AcpSessionManager({
+        harness: "agy",
+        defaultCwd: dir,
+        mcpUrl: "http://127.0.0.1:41997/mcp",
+        mcpToken: "tok",
+        instanceId: "inst-voice-att-race",
+        processAttachmentsFn: async (text) => {
+          attachmentStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseAttachment.fn = resolve;
+          });
+          return `${text}\n\n[File: /tmp/doc.txt]`;
+        },
+        transportFactory: () =>
+          new MockAcpTransport((msg, peer) => {
+            if (msg.method === "initialize") {
+              peer.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { protocolVersion: 1, agentCapabilities: {} },
+              });
+            } else if (msg.method === "session/new") {
+              peer.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { sessionId: "sess-att-1" },
+              });
+            } else if (msg.method === "session/prompt") {
+              const params = msg.params as {
+                sessionId: string;
+                prompt: Array<{ type: string; text?: string }>;
+              };
+              const text = params.prompt
+                .filter((b) => b.type === "text")
+                .map((b) => b.text ?? "")
+                .join("\n");
+              prompts.push({ sessionId: params.sessionId, text });
+              peer.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { stopReason: "end_turn" },
+              });
+            }
+          }),
+        broadcastToCapableFn: () => 1,
+      });
+      cleanups.push(() => manager.shutdown());
+
+      const handlers = manager.getInboundHandlers();
+      // Start with voice mode active on sess-att-1
+      setVoiceModeState("dev-A", true, "sess-att-1");
+
+      // Send a text turn with a non-image attachment (blocks in processAttachmentsFn)
+      const delayedTurnP = handlers.onInbound({
+        text: "Delayed text with attachment",
+        attachments: [
+          {
+            type: "file",
+            media_type: "text/plain",
+            data: Buffer.from("hello").toString("base64"),
+            fileName: "doc.txt",
+          },
+        ],
+        meta: { interaction_mode: "text" },
+        senderDeviceId: "dev-A",
+        senderDeviceKey: "dev-A",
+      });
+      await waitFor(() => attachmentStarted);
+
+      // User re-enables voice mode while attachment processing is still pending
+      setVoiceModeState("dev-A", true, "sess-att-1");
+
+      // Let attachment processing finish; turn stays text, but newer voice mode stays ON
+      releaseAttachment.fn?.();
+      await delayedTurnP;
+      await waitFor(() => prompts.length === 1);
+      expect(prompts[0]!.text).toContain("Delayed text with attachment");
+      expect(prompts[0]!.text).not.toContain("[INTERACTION_MODE: voice]");
+      expect(isVoiceModeActive("sess-att-1", "dev-A")).toBe(true);
+    });
   });
 
   describe("multi-device isolation over live WebSockets", () => {

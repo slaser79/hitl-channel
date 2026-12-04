@@ -28,6 +28,7 @@ import {
   clearVoiceModeForDevice,
   deliverChoicesFrame,
   getClientDeviceKey,
+  getVoiceModeEpoch,
   isVoiceModeActive,
   processAttachments,
   replyBuffer,
@@ -3999,8 +4000,17 @@ export class AcpSessionManager {
    * 6. Dispatch as `session/prompt` (auto-creating a session if none exists).
    */
   async handleInbound(
-    input: InboundMessage,
+    rawInput: InboundMessage,
   ): Promise<{ acpSessionId?: string | null }> {
+    const arrivalDeviceKey =
+      rawInput.senderDeviceKey ?? rawInput.senderDeviceId;
+    const input: InboundMessage =
+      rawInput.voiceModeEpoch === undefined && arrivalDeviceKey
+        ? {
+            ...rawInput,
+            voiceModeEpoch: getVoiceModeEpoch(arrivalDeviceKey),
+          }
+        : rawInput;
     const metaType =
       typeof input.meta.type === "string" ? input.meta.type : undefined;
     const isChoiceResponse = metaType === "choice_response";
@@ -5205,7 +5215,10 @@ export class AcpSessionManager {
       typeof input.meta.interaction_mode === "string"
         ? input.meta.interaction_mode.trim().toLowerCase()
         : undefined;
-    if (rawMode === "text" && deviceKey) {
+    const epochUnchanged =
+      input.voiceModeEpoch === undefined ||
+      getVoiceModeEpoch(deviceKey) === input.voiceModeEpoch;
+    if (rawMode === "text" && deviceKey && epochUnchanged) {
       clearVoiceModeForDevice(deviceKey, effectiveSessionId);
     }
     const isPhoneWake = input.meta.type === "phone_run_wake";
@@ -6327,13 +6340,7 @@ export class AcpSessionManager {
         : "";
     const wakeDeviceKey =
       getClientDeviceKey(ws) ?? this.getSessionDeviceId(acpSessionId);
-    const rawWakeEnvelope = `<phone_agent_event event_id="${eventId}" run_id="${frame.run_id}" status="${frame.status}"${senderAttr}${nameAttr}${hopAttr}>\n${bodyText}\n</phone_agent_event>`;
-    const wakeEnvelope =
-      !this.isWorkerSession(acpSessionId) &&
-      acpSessionId === this.activeSessionId &&
-      isVoiceModeActive(acpSessionId, wakeDeviceKey)
-        ? prependVoiceModePrefix(rawWakeEnvelope)
-        : rawWakeEnvelope;
+    const wakeEnvelope = `<phone_agent_event event_id="${eventId}" run_id="${frame.run_id}" status="${frame.status}"${senderAttr}${nameAttr}${hopAttr}>\n${bodyText}\n</phone_agent_event>`;
 
     await this.queueTurnForSession(acpSessionId, wakeEnvelope, {
       runId: ctx?.runId,
