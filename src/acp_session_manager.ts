@@ -293,13 +293,18 @@ export function resolveEmptyTurnFallbackText(opts: {
   isDelegation: boolean;
   permissionDenied: boolean;
   stopReason: string;
+  replyToolCalled?: boolean;
 }): string | null {
   if (opts.isDelegation) {
     if (opts.permissionDenied) return "Permission denied.";
     if (opts.stopReason === "cancelled") return "Cancelled.";
     return "Completed without text output.";
   }
-  if (opts.permissionDenied || opts.stopReason === "end_turn") {
+  if (
+    opts.replyToolCalled ||
+    opts.permissionDenied ||
+    opts.stopReason === "end_turn"
+  ) {
     return null;
   }
   if (opts.stopReason === "cancelled") {
@@ -986,6 +991,8 @@ interface WorkerRunState {
   cancelReason?: string;
   terminalEmitted: boolean;
   ws?: HitlWebSocket;
+  accumulatedReplyTexts: string[];
+  accumulatedAttachments: HitlAttachment[];
 }
 
 interface WorkerSessionEntry {
@@ -1354,6 +1361,12 @@ export class AcpSessionManager {
     ) {
       this.runningTurn.replyToolCalled = true;
     }
+    if (acpSessionId) {
+      const turn = this.runningTurns.get(acpSessionId);
+      if (turn) {
+        turn.replyToolCalled = true;
+      }
+    }
   }
 
   getStateSnapshot() {
@@ -1436,10 +1449,36 @@ export class AcpSessionManager {
   ): boolean {
     const ctx = this.workerContextBySessionId.get(acpSessionId);
     if (!ctx) return false;
-    const attSuffix =
-      attachments && attachments.length > 0
-        ? ` (${attachments.length} attachment${attachments.length === 1 ? "" : "s"}: ${attachments.map((a) => a.fileName ?? a.type).join(", ")})`
-        : "";
+    const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+    const hasReportAttachment =
+      hasAttachments && attachments.some((a) => a.kind === "report");
+    const runState = this.workerRunsById.get(ctx.runId);
+
+    if (hasReportAttachment) {
+      if (runState && !runState.terminalEmitted) {
+        if (text.trim().length > 0) {
+          runState.accumulatedReplyTexts.push(text);
+        }
+        runState.accumulatedAttachments.push(...attachments);
+        return true;
+      }
+      this.emitWorkerEvent({
+        type: "host_run_event",
+        event_id: globalThis.crypto.randomUUID(),
+        run_id: ctx.runId,
+        acp_session_id: acpSessionId,
+        kind: "agent_message",
+        pinned: false,
+        text,
+        attachments: [...attachments],
+        ts: new Date(this.nowMs()).toISOString(),
+      });
+      return true;
+    }
+
+    const attSuffix = hasAttachments
+      ? ` (${attachments.length} attachment${attachments.length === 1 ? "" : "s"}: ${attachments.map((a) => a.fileName ?? a.type).join(", ")})`
+      : "";
     this.emitWorkerEvent({
       type: "host_run_event",
       event_id: globalThis.crypto.randomUUID(),
@@ -1448,6 +1487,7 @@ export class AcpSessionManager {
       kind: "agent_message",
       pinned: false,
       text: `${text}${attSuffix}`,
+      ...(hasAttachments ? { attachments: [...attachments] } : {}),
       ts: new Date(this.nowMs()).toISOString(),
     });
     return true;
@@ -4994,6 +5034,7 @@ export class AcpSessionManager {
           isDelegation: turn.delegationMessageId !== null,
           permissionDenied: turn.permissionDenied,
           stopReason: result.stopReason,
+          replyToolCalled: turn.replyToolCalled,
         });
         if (fallbackText !== null) {
           finalReplyId = this.sendStandaloneReply(
@@ -5777,6 +5818,8 @@ export class AcpSessionManager {
       cancelled: false,
       terminalEmitted: false,
       ws,
+      accumulatedReplyTexts: [],
+      accumulatedAttachments: [],
     };
     this.workerRunsById.set(runId, runState);
 
@@ -6448,16 +6491,40 @@ export class AcpSessionManager {
         this.flushPendingTurnDelta(turn);
       }
 
-      const output = collectedChunks.join("");
+      const rawOutput = collectedChunks.join("");
       const isCancelled =
         turn.cancelledByCommand ||
         Boolean(runState?.cancelled) ||
         stopReason === "cancelled";
 
       if (runState) {
+        const composeTerminalPayload = (): {
+          output: string;
+          attachments?: HitlAttachment[];
+        } => {
+          const parts: string[] = [];
+          if (runState.accumulatedReplyTexts.length > 0) {
+            parts.push(...runState.accumulatedReplyTexts);
+          }
+          if (rawOutput.trim().length > 0) {
+            parts.push(rawOutput);
+          }
+          const combinedOutput =
+            parts.length > 0 ? parts.join("\n\n") : rawOutput;
+          const attachments =
+            runState.accumulatedAttachments.length > 0
+              ? [...runState.accumulatedAttachments]
+              : undefined;
+          runState.accumulatedReplyTexts = [];
+          runState.accumulatedAttachments = [];
+          return { output: combinedOutput, attachments };
+        };
+
         if (isCancelled) {
           if (!runState.terminalEmitted) {
             runState.terminalEmitted = true;
+            runState.accumulatedReplyTexts = [];
+            runState.accumulatedAttachments = [];
             this.emitWorkerEvent({
               type: "host_run_event",
               event_id: globalThis.crypto.randomUUID(),
@@ -6474,6 +6541,7 @@ export class AcpSessionManager {
             (this.sessionQueues.get(activeSessionIdForEvent)?.length ?? 0) > 0;
           if (!runState.terminalEmitted && !hasQueuedMore) {
             runState.terminalEmitted = true;
+            const { output, attachments } = composeTerminalPayload();
             this.emitWorkerEvent({
               type: "host_run_event",
               event_id: globalThis.crypto.randomUUID(),
@@ -6482,25 +6550,19 @@ export class AcpSessionManager {
               kind: "completed",
               pinned: true,
               output,
+              ...(attachments ? { attachments } : {}),
               ts: new Date(this.nowMs()).toISOString(),
             });
-          } else if (output.length > 0) {
-            this.emitWorkerEvent({
-              type: "host_run_event",
-              event_id: globalThis.crypto.randomUUID(),
-              run_id: runState.runId,
-              acp_session_id: activeSessionIdForEvent,
-              kind: "agent_message",
-              pinned: false,
-              text: output,
-              ts: new Date(this.nowMs()).toISOString(),
-            });
-          }
-        } else {
-          const hasQueuedMore =
-            (this.sessionQueues.get(activeSessionIdForEvent)?.length ?? 0) > 0;
-          if (hasQueuedMore) {
-            if (output.length > 0) {
+          } else if (
+            rawOutput.length > 0 ||
+            (runState.terminalEmitted &&
+              (runState.accumulatedReplyTexts.length > 0 ||
+                runState.accumulatedAttachments.length > 0))
+          ) {
+            const payload = runState.terminalEmitted
+              ? composeTerminalPayload()
+              : { output: rawOutput, attachments: undefined };
+            if (payload.output.length > 0 || payload.attachments) {
               this.emitWorkerEvent({
                 type: "host_run_event",
                 event_id: globalThis.crypto.randomUUID(),
@@ -6508,12 +6570,31 @@ export class AcpSessionManager {
                 acp_session_id: activeSessionIdForEvent,
                 kind: "agent_message",
                 pinned: false,
-                text: output,
+                text: payload.output,
+                ...(payload.attachments ? { attachments: payload.attachments } : {}),
+                ts: new Date(this.nowMs()).toISOString(),
+              });
+            }
+          }
+        } else {
+          const hasQueuedMore =
+            (this.sessionQueues.get(activeSessionIdForEvent)?.length ?? 0) > 0;
+          if (hasQueuedMore) {
+            if (rawOutput.length > 0) {
+              this.emitWorkerEvent({
+                type: "host_run_event",
+                event_id: globalThis.crypto.randomUUID(),
+                run_id: runState.runId,
+                acp_session_id: activeSessionIdForEvent,
+                kind: "agent_message",
+                pinned: false,
+                text: rawOutput,
                 ts: new Date(this.nowMs()).toISOString(),
               });
             }
           } else {
             runState.terminalEmitted = true;
+            const { output, attachments } = composeTerminalPayload();
             this.emitWorkerEvent({
               type: "host_run_event",
               event_id: globalThis.crypto.randomUUID(),
@@ -6522,6 +6603,7 @@ export class AcpSessionManager {
               kind: "completed",
               pinned: true,
               output,
+              ...(attachments ? { attachments } : {}),
               ts: new Date(this.nowMs()).toISOString(),
             });
           }
@@ -6533,6 +6615,8 @@ export class AcpSessionManager {
       }
       if (!clientForTurn.isClosed && !this.shuttingDown && runState && !runState.terminalEmitted) {
         runState.terminalEmitted = true;
+        runState.accumulatedReplyTexts = [];
+        runState.accumulatedAttachments = [];
         this.emitWorkerEvent({
           type: "host_run_event",
           event_id: globalThis.crypto.randomUUID(),

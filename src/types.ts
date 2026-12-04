@@ -3,6 +3,8 @@ export interface HitlAttachment {
   media_type: string;
   data: string;
   fileName?: string;
+  id?: string;
+  kind?: string;
 }
 
 export interface HitlMessage {
@@ -500,6 +502,7 @@ export interface HostRunEventFrame {
   tool_name?: string;
   prompt?: string;
   options?: HostRunEventOption[];
+  attachments?: HitlAttachment[];
   ts: string;
 }
 
