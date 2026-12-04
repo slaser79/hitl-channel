@@ -12,7 +12,7 @@ import {
 } from "./acp_session_manager.js";
 import { pruneOldAuditFiles } from "./audit.js";
 import { getChannelHome } from "./channel_home.js";
-import { startHttpBridge } from "./http_bridge.js";
+import { replyBuffer, startHttpBridge } from "./http_bridge.js";
 import { getHostname, getIdentity } from "./identity.js";
 import { registerHitlTools } from "./mcp_tools.js";
 import { startMDNS, stopMDNS } from "./mdns.js";
@@ -462,6 +462,7 @@ export async function startDaemon(
     mode: "daemon",
     harness,
     capabilities: daemonCapabilities,
+    replyOutboxInstanceId: identity.instanceId,
   });
   const actualPort = httpServer.port ?? requestedPort;
 
@@ -505,6 +506,7 @@ export async function startDaemon(
     } catch {
       // ignore
     }
+    replyBuffer.resetInMemory();
     try {
       mcpHandle.stop();
     } catch {

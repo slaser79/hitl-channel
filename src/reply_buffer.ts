@@ -1,19 +1,26 @@
 /**
- * Per-instance in-memory ring buffer for WS replies queued while no clients
- * are connected. SPEC-HITL-CC-001 Phase 4 AC#26.
+ * Per-instance ring buffer for WS replies queued while clients are
+ * disconnected or offline. SPEC-HITL-CC-001 Phase 4 AC#26 + Issue #71.
  *
  * - Keyed on `agent_id` (empty string when unset).
- * - Bucket cap = 32 (R2). FIFO eviction once a bucket exceeds the cap.
- * - Entry TTL = 24h (R2). Expired entries are dropped at peek/drain time,
+ * - Per-bucket cap = 64 (overrideable via `capPerAgent`). FIFO eviction once a bucket exceeds the cap.
+ * - Total buffered byte budget = 32 MB (overrideable via `maxTotalBytes`).
+ *   Evicts oldest entries across buckets first while retaining at least the newest reply.
+ * - Entry TTL = 24h. Expired entries are dropped at peek/push/load time,
  *   never replayed.
- * - In-memory only — daemon restart clears the buffer (acceptable since
- *   hitl-channel runs alongside CC on the user's desktop; restart is rare
- *   and explicit per umbrella issue hitl-app#4043).
+ * - Per-device ACK tracking (`knownDevices` + `pendingDevices` per entry):
+ *   stores a single shared ReplyPayload copy per entry and tracks which known
+ *   devices still owe an ACK; deletes the entry only once every pending
+ *   device has ACKed (or immediately on wildcard entries when no devices were
+ *   registered at push time).
+ * - Optional durable atomic JSONL persistence (`reply-outbox-<instanceId>.jsonl`)
+ *   with `0o600` atomic write + fsync + rename and corrupt-line quarantine.
  * - Cross-instance isolation: each ReplyBuffer holds its own buckets, so
  *   two daemons (or two test fixtures) never share state.
  *
- * Production delivery via WS uses peek() + per-entry commit() so a WS that
- * drops mid-loop leaves un-sent entries in the buffer for the next reconnect.
+ * Production delivery via WS uses peekForDevice() + ack-gated
+ * commitByIdForDevice() so a WS that drops mid-loop or another connected device
+ * ACKing does not lose replies for an offline device.
  * Tests and shutdown paths can use drain() as a convenience (peek + commit-all).
  */
 
@@ -32,77 +39,327 @@ import { dirname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 import type { BufferedReply, HostRunEventFrame, ReplyPayload } from "./types.js";
 
-/** SPEC-HITL-CC-001 R2: per-agent cap. */
-const DEFAULT_CAP_PER_AGENT = 32;
+/** Per-agent_id ring cap (Issue #71). */
+const DEFAULT_CAP_PER_AGENT = 64;
 /** SPEC-HITL-CC-001 R2: 24h TTL. */
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+/** Default total buffered byte budget across all buckets (32 MB). */
+export const REPLY_BUFFER_DEFAULT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+
+function sanitizeOutboxId(instanceId: string): string {
+  return instanceId.replace(/[^a-zA-Z0-9._-]/g, "_") || "unknown";
+}
+
+function atomicWriteFile0600(filePath: string, content: string): void {
+  assertTestStatePath(filePath);
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+  assertTestStatePath(tmpPath);
+  const fd = openSync(tmpPath, "w", 0o600);
+  try {
+    if (content.length > 0) {
+      writeSync(fd, content, 0, "utf8");
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmpPath, filePath);
+}
+
+function quarantineCorruptLines(
+  filePath: string,
+  corruptLines: string[],
+  nowMs: number,
+): void {
+  const quarantinePath = `${filePath}.corrupt-${nowMs}.jsonl`;
+  assertTestStatePath(quarantinePath);
+  process.stderr.write(
+    `[hitl-channel] ERROR: Quarantining ${corruptLines.length} corrupt line(s) from ${filePath} -> ${quarantinePath}\n`,
+  );
+  try {
+    mkdirSync(dirname(quarantinePath), { recursive: true });
+    writeFileSync(quarantinePath, corruptLines.join("\n") + "\n", "utf8");
+  } catch (err) {
+    process.stderr.write(
+      `[hitl-channel] ERROR: Failed to write quarantine file ${quarantinePath}: ${
+        err instanceof Error ? err.message : err
+      }\n`,
+    );
+  }
+}
 
 interface BufferedReplyEntry extends BufferedReply {
   sequence: number;
+  rawBytes: number;
+  pendingDevices: Set<string> | null;
+}
+
+type PersistedReplyOutboxRecord =
+  | {
+      type: "known_device";
+      deviceKey: string;
+      lastActiveAt: number;
+    }
+  | {
+      type: "reply_entry";
+      queuedAt: number;
+      sequence: number;
+      payload: ReplyPayload;
+      pendingDevices: string[] | null;
+    };
+
+function isValidReplyPayload(raw: unknown): raw is ReplyPayload {
+  if (!raw || typeof raw !== "object") return false;
+  const p = raw as Record<string, unknown>;
+  return (
+    p.type === "reply" &&
+    typeof p.id === "string" &&
+    p.id.length > 0 &&
+    typeof p.text === "string" &&
+    typeof p.content === "string" &&
+    typeof p.ts === "string"
+  );
 }
 
 export interface ReplyBufferOptions {
-  /** Override the per-agent_id ring cap (default 32). */
+  /** Override the per-agent_id ring cap (default 64). */
   capPerAgent?: number;
   /** Override the entry TTL in ms (default 24h). */
   ttlMs?: number;
+  /** Override the total buffered byte budget across all buckets (default 32 MB). */
+  maxTotalBytes?: number;
+  /** Optional instance ID to enable `<getChannelHome()>/reply-outbox-<safeId>.jsonl` persistence. */
+  instanceId?: string;
+  /** Explicit persistence JSONL file path (overrides instanceId). */
+  filePath?: string;
   /** Test-only: override the time source (default Date.now). */
   now?: () => number;
 }
 
 export class ReplyBuffer {
   private readonly buckets = new Map<string, BufferedReplyEntry[]>();
+  private readonly knownDevices = new Map<string, number>();
   private readonly cap: number;
   private readonly ttlMs: number;
+  private readonly maxTotalBytes: number;
   private readonly nowFn: () => number;
+  private filePath?: string;
   private nextSequence = 0;
 
   constructor(opts: ReplyBufferOptions = {}) {
     this.cap = opts.capPerAgent ?? DEFAULT_CAP_PER_AGENT;
     this.ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
+    this.maxTotalBytes = opts.maxTotalBytes ?? REPLY_BUFFER_DEFAULT_MAX_TOTAL_BYTES;
     this.nowFn = opts.now ?? (() => Date.now());
+    if (opts.filePath || opts.instanceId) {
+      this.configurePersistence({
+        filePath: opts.filePath,
+        instanceId: opts.instanceId,
+      });
+    }
+  }
+
+  /**
+   * Configure or detach durable JSONL persistence. Clears current in-memory state
+   * and, when a target path is provided, loads persisted devices and entries.
+   */
+  configurePersistence(
+    opts: { instanceId?: string; filePath?: string } | null,
+  ): void {
+    this.buckets.clear();
+    this.knownDevices.clear();
+    this.nextSequence = 0;
+    if (!opts) {
+      this.filePath = undefined;
+      return;
+    }
+    this.filePath =
+      opts.filePath ??
+      (opts.instanceId
+        ? join(getChannelHome(), `reply-outbox-${sanitizeOutboxId(opts.instanceId)}.jsonl`)
+        : undefined);
+    if (this.filePath) {
+      this.loadFromDisk();
+    }
+  }
+
+  /** Clear in-memory buffer and known devices and detach any disk file without deleting disk state. */
+  resetInMemory(): void {
+    this.configurePersistence(null);
+  }
+
+  /** Current configured persistence file path, if any. */
+  getFilePath(): string | undefined {
+    return this.filePath;
+  }
+
+  /** Record or refresh activity for an authenticated device key. */
+  touchDevice(deviceKey: string): void {
+    if (!deviceKey) return;
+    const now = this.nowFn();
+    const pruned = this.pruneExpiredDevices(now);
+    const prev = this.knownDevices.get(deviceKey);
+    this.knownDevices.set(deviceKey, now);
+    const persistThreshold = Math.min(60_000, Math.max(1, Math.floor(this.ttlMs / 10)));
+    if (this.filePath && (pruned || prev === undefined || now - prev >= persistThreshold)) {
+      this.persistToDisk();
+    }
+  }
+
+  /** Snapshot of currently active (non-expired) known device keys and timestamps. */
+  getKnownDevices(): Map<string, number> {
+    const pruned = this.pruneExpiredDevices();
+    if (pruned && this.filePath) {
+      this.persistToDisk();
+    }
+    return new Map(this.knownDevices);
+  }
+
+  /**
+   * Prune devices inactive past TTL and scrub expired device keys from existing
+   * entries' pending sets (deleting entries that no longer owe any active device).
+   */
+  pruneExpiredDevices(now = this.nowFn()): boolean {
+    const cutoff = now - this.ttlMs;
+    const expiredKeys: string[] = [];
+    for (const [deviceKey, lastActiveAt] of this.knownDevices.entries()) {
+      if (lastActiveAt < cutoff) {
+        this.knownDevices.delete(deviceKey);
+        expiredKeys.push(deviceKey);
+      }
+    }
+    if (expiredKeys.length === 0) return false;
+
+    for (const [bucketKey, bucket] of this.buckets.entries()) {
+      const remaining: BufferedReplyEntry[] = [];
+      for (const entry of bucket) {
+        if (entry.pendingDevices !== null) {
+          for (const expired of expiredKeys) {
+            entry.pendingDevices.delete(expired);
+          }
+          if (entry.pendingDevices.size === 0) {
+            continue;
+          }
+        }
+        remaining.push(entry);
+      }
+      if (remaining.length === 0) {
+        this.buckets.delete(bucketKey);
+      } else if (remaining.length !== bucket.length) {
+        this.buckets.set(bucketKey, remaining);
+      }
+    }
+    return true;
   }
 
   /**
    * Queue a reply for later replay. Bucketed by `payload.agent_id`. When a
    * bucket exceeds the cap, the oldest entry in that bucket is evicted FIFO.
+   * When total buffered bytes exceed `maxTotalBytes`, oldest entries across
+   * buckets are evicted while retaining at least the newest entry.
    */
-  push(payload: ReplyPayload): void {
+  push(
+    payload: ReplyPayload,
+    opts?: { excludeDevices?: ReadonlySet<string> },
+  ): void {
+    const now = this.nowFn();
+    const devicesChanged = this.pruneExpiredDevices(now);
+    const entriesChanged = this.evictExpired(now);
+
+    let pendingDevices: Set<string> | null = null;
+    if (this.knownDevices.size > 0) {
+      const snapshot = new Set(this.knownDevices.keys());
+      if (opts?.excludeDevices) {
+        for (const excluded of opts.excludeDevices) {
+          snapshot.delete(excluded);
+        }
+      }
+      if (snapshot.size === 0) {
+        if ((devicesChanged || entriesChanged) && this.filePath) {
+          this.persistToDisk();
+        }
+        return;
+      }
+      pendingDevices = snapshot;
+    }
+
     const key = payload.agent_id ?? "";
     let bucket = this.buckets.get(key);
     if (!bucket) {
       bucket = [];
       this.buckets.set(key, bucket);
     }
-    bucket.push({
+
+    const raw = JSON.stringify(payload);
+    const rawBytes = Buffer.byteLength(raw, "utf8");
+
+    const entry: BufferedReplyEntry = {
       payload,
-      raw: JSON.stringify(payload),
-      queuedAt: this.nowFn(),
+      raw,
+      rawBytes,
+      queuedAt: now,
       sequence: this.nextSequence++,
-    });
+      pendingDevices,
+    };
+
+    bucket.push(entry);
     while (bucket.length > this.cap) {
       bucket.shift();
+    }
+    this.evictOverByteBudget(entry);
+    if (this.filePath) {
+      this.persistToDisk();
     }
   }
 
   /**
    * Snapshot of live (non-expired) entries in arrival order. Expired entries
-   * are pruned as a side effect. Buffer state is otherwise NOT modified —
-   * callers MUST invoke commit(entry) for each successfully delivered entry
-   * to remove it from the buffer.
-   *
-   * This is the contract that protects against partial-send failure: a WS
-   * that drops mid-loop leaves uncommitted entries in the buffer for the
-   * next reconnect.
+   * are pruned as a side effect. Buffer state is otherwise NOT modified.
    */
   peek(): BufferedReply[] {
-    this.evictExpired();
+    const now = this.nowFn();
+    const devicesChanged = this.pruneExpiredDevices(now);
+    const entriesChanged = this.evictExpired(now);
+    if ((devicesChanged || entriesChanged) && this.filePath) {
+      this.persistToDisk();
+    }
     const all: BufferedReplyEntry[] = [];
     for (const bucket of this.buckets.values()) {
       all.push(...bucket);
     }
     all.sort((a, b) => a.sequence - b.sequence);
     return all;
+  }
+
+  /**
+   * Snapshot of live entries still pending ACK for `deviceKey` (including
+   * wildcard `pendingDevices === null` entries) in arrival order.
+   */
+  peekForDevice(deviceKey?: string): BufferedReply[] {
+    const now = this.nowFn();
+    const devicesChanged = this.pruneExpiredDevices(now);
+    const entriesChanged = this.evictExpired(now);
+    if ((devicesChanged || entriesChanged) && this.filePath) {
+      this.persistToDisk();
+    }
+    const matching: BufferedReplyEntry[] = [];
+    for (const bucket of this.buckets.values()) {
+      for (const entry of bucket) {
+        if (
+          entry.pendingDevices === null ||
+          (typeof deviceKey === "string" &&
+            deviceKey.length > 0 &&
+            entry.pendingDevices.has(deviceKey))
+        ) {
+          matching.push(entry);
+        }
+      }
+    }
+    matching.sort((a, b) => a.sequence - b.sequence);
+    return matching;
   }
 
   /**
@@ -119,15 +376,15 @@ export class ReplyBuffer {
     if (idx === -1) return false;
     bucket.splice(idx, 1);
     if (bucket.length === 0) this.buckets.delete(key);
+    if (this.filePath) {
+      this.persistToDisk();
+    }
     return true;
   }
 
   /**
-   * Remove a reply from the buffer by its unique ID.
-   * This is invoked when the client successfully receives and acknowledges
-   * a message via an "ack" control frame, implementing the application-level
-   * ACK protocol to prevent message drops on reconnect.
-   * Returns true if found and removed; false if already absent.
+   * Globally remove a reply from the buffer by its unique ID regardless of
+   * remaining pendingDevices. Returns true if found and removed; false if absent.
    */
   commitById(id: string): boolean {
     for (const [key, bucket] of this.buckets.entries()) {
@@ -137,6 +394,9 @@ export class ReplyBuffer {
         if (bucket.length === 0) {
           this.buckets.delete(key);
         }
+        if (this.filePath) {
+          this.persistToDisk();
+        }
         return true;
       }
     }
@@ -144,18 +404,58 @@ export class ReplyBuffer {
   }
 
   /**
+   * Acknowledge receipt of reply `id` for `deviceKey`.
+   * - Wildcard entries (`pendingDevices === null`) are deleted immediately.
+   * - Device-targeted entries remove `deviceKey` from `pendingDevices` and are
+   *   deleted once `pendingDevices` becomes empty.
+   * Returns true if this call acknowledged an outstanding entry/device; false
+   * if unknown or already acknowledged by `deviceKey`.
+   */
+  commitByIdForDevice(id: string, deviceKey?: string): boolean {
+    for (const [key, bucket] of this.buckets.entries()) {
+      const idx = bucket.findIndex((e) => e.payload.id === id);
+      if (idx === -1) continue;
+      const entry = bucket[idx]!;
+      if (entry.pendingDevices === null) {
+        bucket.splice(idx, 1);
+        if (bucket.length === 0) {
+          this.buckets.delete(key);
+        }
+        if (this.filePath) {
+          this.persistToDisk();
+        }
+        return true;
+      }
+      if (!deviceKey || !entry.pendingDevices.has(deviceKey)) {
+        return false;
+      }
+      entry.pendingDevices.delete(deviceKey);
+      if (entry.pendingDevices.size === 0) {
+        bucket.splice(idx, 1);
+        if (bucket.length === 0) {
+          this.buckets.delete(key);
+        }
+      }
+      if (this.filePath) {
+        this.persistToDisk();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Convenience: peek + commit-all in one call. Returns live entries in
    * arrival order and removes them from the buffer. Expired entries are
-   * dropped silently.
-   *
-   * Production WS delivery MUST use peek + per-entry commit so partial-send
-   * failures (ws.readyState != OPEN mid-loop) don't lose data. This helper
-   * is for tests, shutdown, and any path that has already confirmed receipt
-   * for the entire batch.
+   * dropped silently. Preserves registered `knownDevices`.
    */
   drain(): BufferedReply[] {
     const live = this.peek();
-    for (const entry of live) this.commit(entry);
+    if (live.length === 0) return live;
+    this.buckets.clear();
+    if (this.filePath) {
+      this.persistToDisk();
+    }
     return live;
   }
 
@@ -166,17 +466,242 @@ export class ReplyBuffer {
     return n;
   }
 
-  /** Drop expired entries from every bucket. Pure pruning — no replay. */
-  private evictExpired(): void {
-    const cutoff = this.nowFn() - this.ttlMs;
-    for (const [key, bucket] of this.buckets) {
-      const live = bucket.filter((e) => e.queuedAt >= cutoff);
-      if (live.length === 0) {
-        this.buckets.delete(key);
-      } else if (live.length !== bucket.length) {
-        this.buckets.set(key, live);
+  /** Total serialized payload bytes currently buffered across all buckets. */
+  byteSize(): number {
+    let total = 0;
+    for (const bucket of this.buckets.values()) {
+      for (const entry of bucket) {
+        total += entry.rawBytes;
       }
     }
+    return total;
+  }
+
+  /** Drop expired entries from every bucket. Returns true if any were removed. */
+  private evictExpired(now = this.nowFn()): boolean {
+    const cutoff = now - this.ttlMs;
+    let changed = false;
+    for (const [key, bucket] of this.buckets) {
+      const live = bucket.filter((e) => e.queuedAt >= cutoff);
+      if (live.length !== bucket.length) {
+        changed = true;
+        if (live.length === 0) {
+          this.buckets.delete(key);
+        } else {
+          this.buckets.set(key, live);
+        }
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Evict oldest entries across all buckets (by sequence) until total bytes
+   * fit within `maxTotalBytes`, always retaining at least `keepEntry` (or the
+   * single newest entry).
+   */
+  private evictOverByteBudget(keepEntry?: BufferedReplyEntry): boolean {
+    let totalBytes = 0;
+    let totalCount = 0;
+    let newestEntry: BufferedReplyEntry | undefined = keepEntry;
+    for (const bucket of this.buckets.values()) {
+      for (const entry of bucket) {
+        totalBytes += entry.rawBytes;
+        totalCount++;
+        if (!newestEntry || entry.sequence > newestEntry.sequence) {
+          newestEntry = entry;
+        }
+      }
+    }
+    let evicted = false;
+    while (totalBytes > this.maxTotalBytes && totalCount > 1) {
+      let oldestKey: string | null = null;
+      let oldestIdx = -1;
+      let oldestSeq = Infinity;
+      for (const [bKey, bucket] of this.buckets.entries()) {
+        for (let i = 0; i < bucket.length; i++) {
+          const candidate = bucket[i]!;
+          if (candidate === newestEntry) continue;
+          if (candidate.sequence < oldestSeq) {
+            oldestSeq = candidate.sequence;
+            oldestKey = bKey;
+            oldestIdx = i;
+          }
+        }
+      }
+      if (oldestKey === null || oldestIdx === -1) break;
+      const bucket = this.buckets.get(oldestKey)!;
+      const [removed] = bucket.splice(oldestIdx, 1);
+      if (bucket.length === 0) {
+        this.buckets.delete(oldestKey);
+      }
+      if (removed) {
+        totalBytes -= removed.rawBytes;
+        totalCount--;
+        evicted = true;
+      }
+    }
+    return evicted;
+  }
+
+  private loadFromDisk(): void {
+    const filePath = this.filePath;
+    if (!filePath) return;
+    assertTestStatePath(filePath);
+    if (!existsSync(filePath)) {
+      return;
+    }
+
+    let rawContent = "";
+    try {
+      rawContent = readFileSync(filePath, "utf8");
+    } catch (err) {
+      process.stderr.write(
+        `[hitl-channel] ERROR: Failed to read reply outbox ${filePath}: ${
+          err instanceof Error ? err.message : err
+        }\n`,
+      );
+      return;
+    }
+
+    const lines = rawContent.split(/\r?\n/);
+    const corruptLines: string[] = [];
+    let maxSeq = -1;
+    let needsRewrite = false;
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        corruptLines.push(rawLine);
+        continue;
+      }
+
+      if (!parsed || typeof parsed !== "object") {
+        corruptLines.push(rawLine);
+        continue;
+      }
+
+      const rec = parsed as Record<string, unknown>;
+      if (rec.type === "known_device") {
+        if (
+          typeof rec.deviceKey === "string" &&
+          rec.deviceKey.length > 0 &&
+          typeof rec.lastActiveAt === "number" &&
+          Number.isFinite(rec.lastActiveAt)
+        ) {
+          const prev = this.knownDevices.get(rec.deviceKey);
+          if (prev === undefined || rec.lastActiveAt > prev) {
+            this.knownDevices.set(rec.deviceKey, rec.lastActiveAt);
+          }
+        } else {
+          corruptLines.push(rawLine);
+        }
+        continue;
+      }
+
+      if (rec.type === "reply_entry") {
+        const queuedAt = rec.queuedAt;
+        const sequence = rec.sequence;
+        const payload = rec.payload;
+        const pendingRaw = rec.pendingDevices;
+
+        const validPending =
+          pendingRaw === null ||
+          (Array.isArray(pendingRaw) &&
+            pendingRaw.every((d) => typeof d === "string" && d.length > 0));
+
+        if (
+          typeof queuedAt === "number" &&
+          Number.isFinite(queuedAt) &&
+          typeof sequence === "number" &&
+          Number.isFinite(sequence) &&
+          isValidReplyPayload(payload) &&
+          validPending
+        ) {
+          if (Array.isArray(pendingRaw) && pendingRaw.length === 0) {
+            needsRewrite = true;
+            continue;
+          }
+          if (sequence > maxSeq) maxSeq = sequence;
+          const raw = JSON.stringify(payload);
+          const rawBytes = Buffer.byteLength(raw, "utf8");
+          const bucketKey = payload.agent_id ?? "";
+          const bucket = this.buckets.get(bucketKey) ?? [];
+          bucket.push({
+            payload,
+            raw,
+            rawBytes,
+            queuedAt,
+            sequence,
+            pendingDevices: pendingRaw === null ? null : new Set(pendingRaw as string[]),
+          });
+          this.buckets.set(bucketKey, bucket);
+        } else {
+          corruptLines.push(rawLine);
+        }
+        continue;
+      }
+
+      corruptLines.push(rawLine);
+    }
+
+    for (const bucket of this.buckets.values()) {
+      bucket.sort((a, b) => a.sequence - b.sequence);
+    }
+
+    this.nextSequence = maxSeq + 1;
+
+    const now = this.nowFn();
+    const prunedDevices = this.pruneExpiredDevices(now);
+    const evictedEntries = this.evictExpired(now);
+    const evictedBytes = this.evictOverByteBudget();
+
+    if (corruptLines.length > 0) {
+      quarantineCorruptLines(filePath, corruptLines, now);
+      needsRewrite = true;
+    }
+
+    if (needsRewrite || prunedDevices || evictedEntries || evictedBytes) {
+      this.persistToDisk();
+    }
+  }
+
+  private persistToDisk(): void {
+    const filePath = this.filePath;
+    if (!filePath) return;
+
+    const records: PersistedReplyOutboxRecord[] = [];
+    for (const [deviceKey, lastActiveAt] of this.knownDevices.entries()) {
+      records.push({
+        type: "known_device",
+        deviceKey,
+        lastActiveAt,
+      });
+    }
+
+    const allEntries: BufferedReplyEntry[] = [];
+    for (const bucket of this.buckets.values()) {
+      allEntries.push(...bucket);
+    }
+    allEntries.sort((a, b) => a.sequence - b.sequence);
+    for (const entry of allEntries) {
+      records.push({
+        type: "reply_entry",
+        queuedAt: entry.queuedAt,
+        sequence: entry.sequence,
+        payload: entry.payload,
+        pendingDevices:
+          entry.pendingDevices === null ? null : Array.from(entry.pendingDevices),
+      });
+    }
+
+    const lines = records.map((r) => JSON.stringify(r)).join("\n");
+    const content = lines.length > 0 ? `${lines}\n` : "";
+    atomicWriteFile0600(filePath, content);
   }
 }
 
@@ -291,7 +816,7 @@ export class WorkerOutbox {
   private nextSequence = 0;
 
   constructor(opts: WorkerOutboxOptions) {
-    const safeId = opts.instanceId.replace(/[^a-zA-Z0-9._-]/g, "_") || "unknown";
+    const safeId = sanitizeOutboxId(opts.instanceId);
     this.filePath =
       opts.filePath ?? join(getChannelHome(), `worker-outbox-${safeId}.jsonl`);
     this.capPerRun = opts.capPerRun ?? WORKER_OUTBOX_CAP_PER_RUN;
@@ -413,27 +938,12 @@ export class WorkerOutbox {
     this.nextSequence = maxSeq + 1;
 
     if (corruptLines.length > 0) {
-      const quarantinePath = `${this.filePath}.corrupt-${this.nowFn()}.jsonl`;
-      assertTestStatePath(quarantinePath);
-      process.stderr.write(
-        `[hitl-channel] ERROR: Quarantining ${corruptLines.length} corrupt line(s) from ${this.filePath} -> ${quarantinePath}\n`,
-      );
-      try {
-        mkdirSync(dirname(quarantinePath), { recursive: true });
-        writeFileSync(quarantinePath, corruptLines.join("\n") + "\n", "utf8");
-      } catch (err) {
-        process.stderr.write(
-          `[hitl-channel] ERROR: Failed to write quarantine file ${quarantinePath}: ${
-            err instanceof Error ? err.message : String(err)
-          }\n`,
-        );
-      }
+      quarantineCorruptLines(this.filePath, corruptLines, this.nowFn());
       this.persistToDisk();
     }
   }
 
   private persistToDisk(): void {
-    assertTestStatePath(this.filePath);
     const all: BufferedWorkerEvent[] = [];
     for (const bucket of this.buckets.values()) {
       all.push(...bucket);
@@ -450,22 +960,7 @@ export class WorkerOutbox {
       )
       .join("\n");
     const content = lines.length > 0 ? `${lines}\n` : "";
-
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
-    assertTestStatePath(tmpPath);
-    const fd = openSync(tmpPath, "w", 0o600);
-    try {
-      if (content.length > 0) {
-        writeSync(fd, content, 0, "utf8");
-      }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmpPath, this.filePath);
+    atomicWriteFile0600(this.filePath, content);
   }
 
   push(frame: HostRunEventFrame): HostRunEventFrame {

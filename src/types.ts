@@ -48,6 +48,7 @@ export interface ReplyPayload {
 
 export interface HitlWebSocketData {
   tokenHash?: string;
+  deviceKey?: string;
   connectedAt?: string;
   lastSeen?: string;
   lastInteractionAt?: string;
@@ -373,6 +374,11 @@ export interface BufferedReply {
   raw: string;
   /** Wall-clock ms epoch when push() was called. Used for TTL + drain age. */
   queuedAt: number;
+  /**
+   * Device keys still owing an ACK for this entry, or `null` for wildcard
+   * (cold start with zero known devices / legacy unit tests).
+   */
+  pendingDevices?: Set<string> | null;
 }
 
 // ─── SPEC-HITL-APP-10832 Phase 1a — Two-Way Peer Orchestration frames ─────
