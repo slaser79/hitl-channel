@@ -266,8 +266,25 @@ export class ReplyBuffer {
     opts?: { excludeDevices?: ReadonlySet<string> },
   ): void {
     const now = this.nowFn();
-    this.pruneExpiredDevices(now);
-    this.evictExpired(now);
+    const devicesChanged = this.pruneExpiredDevices(now);
+    const entriesChanged = this.evictExpired(now);
+
+    let pendingDevices: Set<string> | null = null;
+    if (this.knownDevices.size > 0) {
+      const snapshot = new Set(this.knownDevices.keys());
+      if (opts?.excludeDevices) {
+        for (const excluded of opts.excludeDevices) {
+          snapshot.delete(excluded);
+        }
+      }
+      if (snapshot.size === 0) {
+        if ((devicesChanged || entriesChanged) && this.filePath) {
+          this.persistToDisk();
+        }
+        return;
+      }
+      pendingDevices = snapshot;
+    }
 
     const key = payload.agent_id ?? "";
     let bucket = this.buckets.get(key);
@@ -278,17 +295,6 @@ export class ReplyBuffer {
 
     const raw = JSON.stringify(payload);
     const rawBytes = Buffer.byteLength(raw, "utf8");
-
-    let pendingDevices: Set<string> | null = null;
-    if (this.knownDevices.size > 0) {
-      const snapshot = new Set(this.knownDevices.keys());
-      if (opts?.excludeDevices) {
-        for (const excluded of opts.excludeDevices) {
-          snapshot.delete(excluded);
-        }
-      }
-      pendingDevices = snapshot.size > 0 ? snapshot : null;
-    }
 
     const entry: BufferedReplyEntry = {
       payload,

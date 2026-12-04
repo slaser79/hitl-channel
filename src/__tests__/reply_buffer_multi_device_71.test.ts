@@ -372,6 +372,49 @@ describe("Issue #71: Per-device ACK tracking & durable JSONL ReplyBuffer", () =>
     expect(replyBuffer.size()).toBe(0);
   });
 
+  it("AV2 (P2): push(..., { excludeDevices }) excluding all known devices does not fall back to wildcard or replay on reconnect", () => {
+    let now = 1_000_000;
+    const buf = new ReplyBuffer({
+      instanceId: "inst-p2-exclude-all",
+      ttlMs: 10_000,
+      now: () => now,
+    });
+    buf.touchDevice("devA");
+    buf.touchDevice("devB");
+
+    // Push while both known, excluding all known devices -> must NOT buffer a wildcard entry
+    buf.push(makeReply("excluded-all", "r-excl-1", { agentId: "ag-excl" }), {
+      excludeDevices: new Set(["devA", "devB"]),
+    });
+    expect(buf.size()).toBe(0);
+    expect(buf.peek()).toEqual([]);
+    expect(buf.peekForDevice("devA")).toEqual([]);
+    expect(buf.peekForDevice("devB")).toEqual([]);
+    expect(drainBufferToClientSync(makeMockDeviceWs("devA"), buf).sent).toBe(0);
+    expect(drainBufferToClientSync(makeMockDeviceWs("devB"), buf).sent).toBe(0);
+
+    // Push one real entry that will expire, then advance past TTL so only devA stays active;
+    // early-return push excluding devA must still persist the TTL-pruned disk state.
+    buf.push(makeReply("will-expire", "r-exp"));
+    expect(buf.size()).toBe(1);
+    now += 6_000;
+    buf.touchDevice("devA");
+    now += 5_000; // r-exp (queued at 1_000_000) and devB (touched at 1_000_000) are >10s expired
+    buf.push(makeReply("excluded-after-prune", "r-excl-2"), {
+      excludeDevices: new Set(["devA"]),
+    });
+    expect(buf.size()).toBe(0);
+
+    const reloaded = new ReplyBuffer({
+      instanceId: "inst-p2-exclude-all",
+      ttlMs: 10_000,
+      now: () => now,
+    });
+    expect(reloaded.size()).toBe(0);
+    expect(reloaded.getKnownDevices().has("devA")).toBe(true);
+    expect(reloaded.getKnownDevices().has("devB")).toBe(false);
+  });
+
   it("AV3: dormant device TTL pruning, heartbeat non-refresh, default cap 64, and 32MB byte cap retaining newest", async () => {
     // 1. Default capPerAgent = 64
     const capBuf = new ReplyBuffer();
