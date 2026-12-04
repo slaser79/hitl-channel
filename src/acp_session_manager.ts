@@ -1059,6 +1059,7 @@ interface RunningTurn {
   deltaTruncated: boolean;
   toolSteps: Map<string, ToolStepSummary>;
   supersededByTurnId: string | null;
+  workerSteeredWithinRun?: boolean;
   settled: boolean;
 }
 
@@ -3708,9 +3709,8 @@ export class AcpSessionManager {
         this.runningTurns.delete(sid);
       }
       this.sessionQueues.delete(sid);
-      const ctx = this.workerContextBySessionId.get(sid);
-      const runState = ctx ? this.workerRunsById.get(ctx.runId) : undefined;
-      if (runState && !runState.terminalEmitted) {
+      for (const runState of this.workerRunsById.values()) {
+        if (runState.acpSessionId !== sid || runState.terminalEmitted) continue;
         runState.terminalEmitted = true;
         this.emitWorkerEvent({
           type: "host_run_event",
@@ -5588,7 +5588,7 @@ export class AcpSessionManager {
       const existing = this.workerSessions.get(requestedSessionId);
       if (existing && !existing.client.isClosed) {
         const proc = this.getWorkerProcessForClient(existing.client);
-        if (proc && proc.busySessionIds.size > 0) {
+        if (proc?.busySessionIds.size && !proc.busySessionIds.has(requestedSessionId)) {
           await this.acquireSecondaryWorkerProcess(requestedSessionId);
         }
         if (externalKey && !existing.externalSessionKey) {
@@ -5611,7 +5611,7 @@ export class AcpSessionManager {
           !existing.client.isClosed
         ) {
           const proc = this.getWorkerProcessForClient(existing.client);
-          if (proc && proc.busySessionIds.size > 0) {
+          if (proc?.busySessionIds.size && !proc.busySessionIds.has(existing.sessionId)) {
             await this.acquireSecondaryWorkerProcess(existing.sessionId);
           }
           existing.lastActiveAt = this.nowMs();
@@ -5741,10 +5741,27 @@ export class AcpSessionManager {
     return { client, capabilities, sessionId: res.sessionId, cwd: absCwd };
   }
 
+  private bindWorkerRun(entry: WorkerSessionEntry, runState: WorkerRunState): void {
+    entry.activeRunId = runState.runId;
+    entry.lastActiveAt = this.nowMs();
+    this.workerContextBySessionId.set(entry.sessionId, {
+      runId: runState.runId,
+      acpSessionId: entry.sessionId,
+      parentRunId: runState.parentRunId,
+      episodeRootRunId: runState.episodeRootRunId,
+      dispatchDepth: runState.dispatchDepth,
+      messageHop: runState.messageHop,
+      ...(runState.externalSessionKey
+        ? { externalSessionKey: runState.externalSessionKey }
+        : {}),
+      cwd: runState.cwd,
+    });
+  }
+
   private async spillWorkerTurnToSecondary(
+    oldEntry: WorkerSessionEntry,
     runState: WorkerRunState,
-    promptBlocks: AcpContentBlock[],
-  ): Promise<{ stopReason: string; chunks: string[]; newSessionId: string }> {
+  ): Promise<WorkerSessionEntry> {
     this.primarySerializesTurns = true;
     const proc = await this.acquireSecondaryWorkerProcess();
     const mcpBindingId = this.preMintMcpBindingId();
@@ -5758,81 +5775,41 @@ export class AcpSessionManager {
     this.workerCreatedSessionIds.add(newSid);
     proc.sessionIds.add(newSid);
 
-    const oldSid = runState.acpSessionId;
-    const oldEntry = this.workerSessions.get(oldSid);
-    if (oldEntry) {
-      this.workerSessions.delete(oldSid);
-    }
-    const oldCtx = this.workerContextBySessionId.get(oldSid);
-    if (oldCtx) {
-      this.workerContextBySessionId.delete(oldSid);
+    const oldSid = oldEntry.sessionId;
+    this.workerSessions.delete(oldSid);
+    this.workerContextBySessionId.delete(oldSid);
+    this.runningTurns.delete(oldSid);
+    const queued = this.sessionQueues.get(oldSid);
+    if (queued) {
+      this.sessionQueues.delete(oldSid);
+      this.sessionQueues.set(newSid, queued);
+      for (const item of queued) {
+        const queuedRun = item.runId ? this.workerRunsById.get(item.runId) : undefined;
+        if (queuedRun && queuedRun.acpSessionId === oldSid) {
+          queuedRun.acpSessionId = newSid;
+          this.sendHostRunAck(queuedRun.ws, { run_id: queuedRun.runId, acp_session_id: newSid });
+        }
+      }
     }
 
     runState.acpSessionId = newSid;
-    this.workerContextBySessionId.set(newSid, {
-      runId: runState.runId,
-      acpSessionId: newSid,
-      parentRunId: runState.parentRunId,
-      episodeRootRunId: runState.episodeRootRunId,
-      dispatchDepth: runState.dispatchDepth,
-      messageHop: runState.messageHop,
-      ...(runState.externalSessionKey
-        ? { externalSessionKey: runState.externalSessionKey }
-        : {}),
-      cwd: runState.cwd,
-    });
-    this.workerSessions.set(newSid, {
+    const entry: WorkerSessionEntry = {
       sessionId: newSid,
       client: proc.client,
       capabilities: proc.capabilities,
-      cwd: runState.cwd,
-      ...(runState.externalSessionKey
-        ? { externalSessionKey: runState.externalSessionKey }
-        : {}),
-      createdAt: this.nowMs(),
+      cwd: oldEntry.cwd,
+      externalSessionKey: oldEntry.externalSessionKey,
+      createdAt: oldEntry.createdAt,
       lastActiveAt: this.nowMs(),
-      activeRunId: runState.runId,
-      ...(oldEntry?.closeAfterTurn ? { closeAfterTurn: true } : {}),
-    });
+      activeRunId: null,
+      closeAfterTurn: oldEntry.closeAfterTurn,
+    };
+    this.workerSessions.set(newSid, entry);
     this.sendHostRunAck(runState.ws, {
       run_id: runState.runId,
       acp_session_id: newSid,
     });
-
-    const spilledTurn = this.createRunningTurn({
-      turnId: `wturn-${this.nowMs()}-${++this.turnSeq}`,
-      sessionId: newSid,
-      isWorker: true,
-      workerRunId: runState.runId,
-      streamDeltas: Boolean(runState.streamDeltas),
-      cancelledByCommand: runState.cancelled,
-    });
-    this.runningTurns.set(newSid, spilledTurn);
-    proc.busySessionIds.add(newSid);
-    try {
-      const promptRes = await proc.client.sessionPrompt({
-        sessionId: newSid,
-        prompt: promptBlocks,
-      });
-      this.instructionsDeliveredSessions.add(newSid);
-      if (spilledTurn.streamDeltas) {
-        this.flushPendingTurnDelta(spilledTurn);
-      }
-      return {
-        stopReason: promptRes.stopReason,
-        chunks: spilledTurn.chunks,
-        newSessionId: newSid,
-      };
-    } catch (err) {
-      if (spilledTurn.streamDeltas) {
-        this.flushPendingTurnDelta(spilledTurn);
-      }
-      throw err;
-    } finally {
-      this.clearTurnDeltaTimer(spilledTurn);
-      this.runningTurns.delete(newSid);
-      this.releaseWorkerProcessTurn(proc.client, newSid);
-    }
+    return entry;
   }
 
   private async handleHostRunStart(
@@ -5921,28 +5898,15 @@ export class AcpSessionManager {
           });
         }
         if (runState.closeAfterCancel) {
-          await this.evictWorkerSession(sessionId);
+          const entry = this.workerSessions.get(sessionId);
+          if (entry && !this.isWorkerSessionIdle(sessionId)) {
+            entry.closeAfterTurn = true;
+          } else {
+            await this.evictWorkerSession(sessionId);
+          }
         }
         return;
       }
-
-      const sessEntry = this.workerSessions.get(sessionId);
-      if (sessEntry) {
-        sessEntry.activeRunId = runId;
-        sessEntry.lastActiveAt = this.nowMs();
-      }
-      this.workerContextBySessionId.set(sessionId, {
-        runId,
-        acpSessionId: sessionId,
-        parentRunId: runState.parentRunId,
-        episodeRootRunId: runState.episodeRootRunId,
-        dispatchDepth: runState.dispatchDepth,
-        messageHop: runState.messageHop,
-        ...(runState.externalSessionKey
-          ? { externalSessionKey: runState.externalSessionKey }
-          : {}),
-        cwd: runState.cwd,
-      });
 
       this.sendHostRunAck(ws, {
         ...(eventId ? { event_id: eventId } : {}),
@@ -5961,7 +5925,7 @@ export class AcpSessionManager {
 
       void this.queueTurnForSession(sessionId, prompt, {
         runId,
-        isFollowUp: false,
+        allowSteer: true,
       });
     } catch (err) {
       if (!runState.terminalEmitted) {
@@ -6019,7 +5983,7 @@ export class AcpSessionManager {
     this.recordSessionDevice(acpSessionId, ws.data?.tokenHash);
 
     const ctx = this.workerContextBySessionId.get(acpSessionId);
-    if (ctx && typeof frame.message_hop === "number") {
+    if (ctx && (!runState || ctx.runId === runState.runId) && typeof frame.message_hop === "number") {
       ctx.messageHop = Math.max(ctx.messageHop, frame.message_hop);
     }
     if (runState && typeof frame.message_hop === "number") {
@@ -6119,6 +6083,7 @@ export class AcpSessionManager {
       await this.queueTurnForSession(acpSessionId, envelope, {
         runId: frame.run_id,
         isFollowUp: true,
+        allowSteer: true,
       });
       sendAck();
     }
@@ -6242,7 +6207,6 @@ export class AcpSessionManager {
       return;
     }
 
-    this.cancelWorkerPendingPermissions(sid, true);
     const q = this.sessionQueues.get(sid);
     if (q) {
       const filtered = q.filter((item) => item.runId !== runState!.runId);
@@ -6256,6 +6220,7 @@ export class AcpSessionManager {
     const activeTurn = this.runningTurns.get(sid);
     const sessEntry = this.workerSessions.get(sid);
     if (activeTurn && activeTurn.isWorker && activeTurn.workerRunId === runState.runId) {
+      this.cancelWorkerPendingPermissions(sid, true);
       if (closeSession && sessEntry) {
         sessEntry.closeAfterTurn = true;
       }
@@ -6268,11 +6233,8 @@ export class AcpSessionManager {
     }
 
     if (!runState.terminalEmitted) {
+      this.flushAccumulatedWorkerReports(runState, sid);
       runState.terminalEmitted = true;
-      if (sessEntry) {
-        sessEntry.activeRunId = null;
-        sessEntry.lastActiveAt = this.nowMs();
-      }
       this.emitWorkerEvent({
         type: "host_run_event",
         event_id: globalThis.crypto.randomUUID(),
@@ -6325,6 +6287,8 @@ export class AcpSessionManager {
     const ctx = this.workerContextBySessionId.get(acpSessionId);
     if (ctx && typeof frame.message_hop === "number") {
       ctx.messageHop = Math.max(ctx.messageHop, frame.message_hop);
+      const runState = this.workerRunsById.get(ctx.runId);
+      if (runState) runState.messageHop = ctx.messageHop;
     }
 
     const bodyText =
@@ -6361,7 +6325,7 @@ export class AcpSessionManager {
   async queueTurnForSession(
     acpSessionId: string,
     promptText: string,
-    opts?: { runId?: string; isFollowUp?: boolean; deviceKey?: string },
+    opts?: { runId?: string; isFollowUp?: boolean; deviceKey?: string; allowSteer?: boolean },
   ): Promise<void> {
     if (this.shuttingDown) return;
 
@@ -6390,16 +6354,49 @@ export class AcpSessionManager {
     }
 
     const q = this.sessionQueues.get(acpSessionId) ?? [];
-    q.push({
+    const item: QueuedSessionTurn = {
       prompt: promptText,
       runId: opts?.runId,
       isFollowUp: opts?.isFollowUp,
-    });
-    this.sessionQueues.set(acpSessionId, q);
+    };
+    const entry = this.workerSessions.get(acpSessionId);
+    const prevTurn = this.runningTurns.get(acpSessionId);
+    const runState = item.runId ? this.workerRunsById.get(item.runId) : undefined;
+    if (
+      opts?.allowSteer && entry && runState && q.length === 0 &&
+      (!item.isFollowUp || runState.runId === prevTurn?.workerRunId) &&
+      this.isWorkerTurnSteerable(entry, prevTurn, runState)
+    ) {
+      void this.executeWorkerTurn(entry, item, runState, prevTurn);
+      return;
+    }
 
-    if (!this.runningTurns.has(acpSessionId)) {
+    q.push(item);
+    this.sessionQueues.set(acpSessionId, q);
+    if (!prevTurn) {
       await this.drainWorkerSessionQueue(acpSessionId);
     }
+  }
+
+  private isWorkerTurnSteerable(
+    entry: WorkerSessionEntry,
+    turn: RunningTurn | undefined,
+    runState: WorkerRunState,
+  ): turn is RunningTurn {
+    if (this.harness.midTurnSteerStrategy !== "concurrent_prompt") return false;
+    if (!turn?.isWorker || turn.settled || entry.client.isClosed || this.shuttingDown) return false;
+    if (turn.cancelledByCommand || runState.cancelled || runState.acpSessionId !== entry.sessionId) {
+      return false;
+    }
+    const activeRun = turn.workerRunId
+      ? this.workerRunsById.get(turn.workerRunId)
+      : undefined;
+    if (!activeRun || activeRun.cancelled) return false;
+    if (this.pendingPermissionsBySession.get(entry.sessionId)?.length) return false;
+    for (const choice of this.pendingWorkerMcpChoices.values()) {
+      if (choice.acpSessionId === entry.sessionId) return false;
+    }
+    return true;
   }
 
   private async drainInteractiveSessionQueue(acpSessionId: string): Promise<void> {
@@ -6468,17 +6465,7 @@ export class AcpSessionManager {
     const runId =
       next.runId ?? this.workerContextBySessionId.get(acpSessionId)?.runId ?? "";
     const runState = runId ? this.workerRunsById.get(runId) : undefined;
-    if (runState?.cancelled && !next.isFollowUp) {
-      return;
-    }
-
-    await this.executeWorkerTurn(entry, acpSessionId, next.prompt, runState, Boolean(next.isFollowUp));
-
-    // Continue draining if more queued items arrived during the turn (use latest sessionId in case of spill)
-    const activeSid = runState?.acpSessionId || acpSessionId;
-    if (!this.shuttingDown && (this.sessionQueues.get(activeSid)?.length ?? 0) > 0) {
-      void this.drainWorkerSessionQueue(activeSid);
-    }
+    await this.executeWorkerTurn(entry, next, runState);
   }
 
   private flushAccumulatedWorkerReports(
@@ -6513,11 +6500,11 @@ export class AcpSessionManager {
 
   private async executeWorkerTurn(
     entry: WorkerSessionEntry,
-    sessionId: string,
-    promptText: string,
+    item: QueuedSessionTurn,
     runState: WorkerRunState | undefined,
-    isFollowUp: boolean,
+    prevTurn?: RunningTurn,
   ): Promise<void> {
+    const { sessionId, client } = entry;
     const turn = this.createRunningTurn({
       turnId: `wturn-${this.nowMs()}-${++this.turnSeq}`,
       sessionId,
@@ -6527,210 +6514,92 @@ export class AcpSessionManager {
       cancelledByCommand: runState?.cancelled ?? false,
     });
 
-    this.runningTurns.set(sessionId, turn);
-    entry.activeRunId = runState?.runId ?? null;
-    entry.lastActiveAt = this.nowMs();
-    const proc = this.getWorkerProcessForClient(entry.client);
-    proc?.busySessionIds.add(sessionId);
+    if (prevTurn) {
+      this.flushPendingTurnDelta(prevTurn);
+      for (const [id, step] of prevTurn.toolSteps) {
+        if (step.status === "in_progress") turn.toolSteps.set(id, step);
+      }
+      prevTurn.workerSteeredWithinRun = prevTurn.workerRunId === turn.workerRunId;
+      if (prevTurn.workerSteeredWithinRun) {
+        // Both prompts contribute to the same terminal output, even on rollback.
+        turn.chunks = prevTurn.chunks;
+      }
+      prevTurn.supersededByTurnId = turn.turnId;
+    }
 
-    let activeSessionIdForEvent = sessionId;
-    let clientForTurn = entry.client;
+    this.runningTurns.set(sessionId, turn);
+    if (runState) this.bindWorkerRun(entry, runState);
+    this.getWorkerProcessForClient(client)?.busySessionIds.add(sessionId);
+    if (turn.streamDeltas) this.emitToolProgressSnapshot(turn);
 
     try {
-      let promptBlocks: AcpContentBlock[] = [{ type: "text", text: promptText }];
-      if (this.needsFirstPromptInstructions(sessionId)) {
-        promptBlocks = [
-          {
-            type: "text",
-            text: `<system_instructions>\n${DAEMON_INSTRUCTIONS}\n</system_instructions>`,
-          },
-          ...promptBlocks,
-        ];
-      }
-
       if (turn.cancelledByCommand) {
-        if (runState && !runState.terminalEmitted) {
-          this.flushAccumulatedWorkerReports(runState, activeSessionIdForEvent);
-          runState.terminalEmitted = true;
-          this.emitWorkerEvent({
-            type: "host_run_event",
-            event_id: globalThis.crypto.randomUUID(),
-            run_id: runState.runId,
-            acp_session_id: activeSessionIdForEvent,
-            kind: "cancelled",
-            pinned: true,
-            reason: runState.cancelReason ?? "cancelled",
-            ts: new Date(this.nowMs()).toISOString(),
-          });
-        }
+        if (runState) this.settleWorkerTurn(runState, turn, "cancelled");
         return;
       }
 
-      let stopReason: string;
-      let collectedChunks: string[];
-
-      try {
-        const res = await clientForTurn.sessionPrompt({
-          sessionId,
-          prompt: promptBlocks,
+      const prompt: AcpContentBlock[] = [{ type: "text", text: item.prompt }];
+      if (!prevTurn && this.needsFirstPromptInstructions(sessionId)) {
+        prompt.unshift({
+          type: "text",
+          text: `<system_instructions>\n${DAEMON_INSTRUCTIONS}\n</system_instructions>`,
         });
-        this.instructionsDeliveredSessions.add(sessionId);
-        stopReason = res.stopReason;
-        collectedChunks = turn.chunks;
-      } catch (err) {
-        if (
-          clientForTurn === this.client &&
-          !clientForTurn.isClosed &&
-          runState &&
-          isConcurrencyBusyError(err)
-        ) {
-          this.runningTurns.delete(sessionId);
-          this.releaseWorkerProcessTurn(clientForTurn, sessionId);
-          const spilled = await this.spillWorkerTurnToSecondary(
-            runState,
-            promptBlocks,
-          );
-          activeSessionIdForEvent = spilled.newSessionId;
-          stopReason = spilled.stopReason;
-          collectedChunks = spilled.chunks;
-        } else {
-          throw err;
-        }
       }
-
-      if (turn.streamDeltas) {
-        this.flushPendingTurnDelta(turn);
-      }
-
-      const rawOutput = collectedChunks.join("");
-      const isCancelled =
-        turn.cancelledByCommand ||
-        Boolean(runState?.cancelled) ||
-        stopReason === "cancelled";
-
-      if (runState) {
-        const composeTerminalPayload = (): {
-          output: string;
-          attachments?: HitlAttachment[];
-        } => {
-          const parts: string[] = [];
-          if (runState.accumulatedReplyTexts.length > 0) {
-            parts.push(...runState.accumulatedReplyTexts);
-          }
-          if (rawOutput.trim().length > 0) {
-            parts.push(rawOutput);
-          }
-          const combinedOutput =
-            parts.length > 0 ? parts.join("\n\n") : rawOutput;
-          const attachments =
-            runState.accumulatedAttachments.length > 0
-              ? [...runState.accumulatedAttachments]
-              : undefined;
-          runState.accumulatedReplyTexts = [];
-          runState.accumulatedAttachments = [];
-          return { output: combinedOutput, attachments };
-        };
-
-        if (isCancelled) {
-          if (!runState.terminalEmitted) {
-            this.flushAccumulatedWorkerReports(runState, activeSessionIdForEvent);
-            runState.terminalEmitted = true;
-            this.emitWorkerEvent({
-              type: "host_run_event",
-              event_id: globalThis.crypto.randomUUID(),
-              run_id: runState.runId,
-              acp_session_id: activeSessionIdForEvent,
-              kind: "cancelled",
-              pinned: true,
-              reason: runState.cancelReason ?? "cancelled",
-              ts: new Date(this.nowMs()).toISOString(),
-            });
-          }
-        } else if (runState.terminalEmitted || isFollowUp) {
-          const hasQueuedMore =
-            (this.sessionQueues.get(activeSessionIdForEvent)?.length ?? 0) > 0;
-          if (!runState.terminalEmitted && !hasQueuedMore) {
-            runState.terminalEmitted = true;
-            const { output, attachments } = composeTerminalPayload();
-            this.emitWorkerEvent({
-              type: "host_run_event",
-              event_id: globalThis.crypto.randomUUID(),
-              run_id: runState.runId,
-              acp_session_id: activeSessionIdForEvent,
-              kind: "completed",
-              pinned: true,
-              output,
-              ...(attachments ? { attachments } : {}),
-              ts: new Date(this.nowMs()).toISOString(),
-            });
-          } else if (
-            rawOutput.length > 0 ||
-            (runState.terminalEmitted &&
-              (runState.accumulatedReplyTexts.length > 0 ||
-                runState.accumulatedAttachments.length > 0))
-          ) {
-            const payload = runState.terminalEmitted
-              ? composeTerminalPayload()
-              : { output: rawOutput, attachments: undefined };
-            if (payload.output.length > 0 || payload.attachments) {
-              this.emitWorkerEvent({
-                type: "host_run_event",
-                event_id: globalThis.crypto.randomUUID(),
-                run_id: runState.runId,
-                acp_session_id: activeSessionIdForEvent,
-                kind: "agent_message",
-                pinned: false,
-                text: payload.output,
-                ...(payload.attachments ? { attachments: payload.attachments } : {}),
-                ts: new Date(this.nowMs()).toISOString(),
-              });
-            }
-          }
-        } else {
-          const hasQueuedMore =
-            (this.sessionQueues.get(activeSessionIdForEvent)?.length ?? 0) > 0;
-          if (hasQueuedMore) {
-            if (rawOutput.length > 0) {
-              this.emitWorkerEvent({
-                type: "host_run_event",
-                event_id: globalThis.crypto.randomUUID(),
-                run_id: runState.runId,
-                acp_session_id: activeSessionIdForEvent,
-                kind: "agent_message",
-                pinned: false,
-                text: rawOutput,
-                ts: new Date(this.nowMs()).toISOString(),
-              });
-            }
-          } else {
-            runState.terminalEmitted = true;
-            const { output, attachments } = composeTerminalPayload();
-            this.emitWorkerEvent({
-              type: "host_run_event",
-              event_id: globalThis.crypto.randomUUID(),
-              run_id: runState.runId,
-              acp_session_id: activeSessionIdForEvent,
-              kind: "completed",
-              pinned: true,
-              output,
-              ...(attachments ? { attachments } : {}),
-              ts: new Date(this.nowMs()).toISOString(),
-            });
-          }
-        }
-      }
+      const result = await client.sessionPrompt({ sessionId, prompt });
+      turn.settled = true;
+      this.instructionsDeliveredSessions.add(sessionId);
+      this.flushPendingTurnDelta(turn);
+      if (runState) this.settleWorkerTurn(runState, turn, result.stopReason);
     } catch (err) {
-      if (turn.streamDeltas) {
-        this.flushPendingTurnDelta(turn);
+      turn.settled = true;
+      if (client.isClosed || this.shuttingDown || !runState) return;
+      if (turn.supersededByTurnId === null && !turn.cancelledByCommand && !runState.cancelled) {
+        const prevRun = prevTurn?.workerRunId
+          ? this.workerRunsById.get(prevTurn.workerRunId)
+          : undefined;
+        if (
+          prevTurn && prevRun && !prevRun.cancelled &&
+          !prevTurn.settled && !prevTurn.cancelledByCommand &&
+          this.runningTurns.get(sessionId) === turn &&
+          (err instanceof AcpRpcError || isConcurrencyBusyError(err))
+        ) {
+          if (prevTurn.workerSteeredWithinRun) this.flushPendingTurnDelta(turn);
+          for (const id of prevTurn.toolSteps.keys()) {
+            const updated = turn.toolSteps.get(id);
+            if (updated) prevTurn.toolSteps.set(id, updated);
+          }
+          prevTurn.supersededByTurnId = null;
+          this.runningTurns.set(sessionId, prevTurn);
+          this.bindWorkerRun(entry, prevRun);
+          const queued = this.sessionQueues.get(sessionId) ?? [];
+          queued.unshift(item);
+          this.sessionQueues.set(sessionId, queued);
+          this.emitToolProgressSnapshot(prevTurn);
+          return;
+        }
+
+        if (!prevTurn && client === this.client && isConcurrencyBusyError(err)) {
+          try {
+            const secondary = await this.spillWorkerTurnToSecondary(entry, runState);
+            await this.executeWorkerTurn(secondary, item, runState);
+            return;
+          } catch (spillError) {
+            err = spillError;
+          }
+        }
       }
-      if (!clientForTurn.isClosed && !this.shuttingDown && runState && !runState.terminalEmitted) {
-        this.flushAccumulatedWorkerReports(runState, activeSessionIdForEvent);
+
+      this.flushPendingTurnDelta(turn);
+      if (turn.cancelledByCommand || runState.cancelled) {
+        this.settleWorkerTurn(runState, turn, "cancelled");
+      } else if (!runState.terminalEmitted && !this.isSupersededWithinWorkerRun(turn)) {
+        this.flushAccumulatedWorkerReports(runState, sessionId);
         runState.terminalEmitted = true;
         this.emitWorkerEvent({
           type: "host_run_event",
           event_id: globalThis.crypto.randomUUID(),
           run_id: runState.runId,
-          acp_session_id: activeSessionIdForEvent,
+          acp_session_id: sessionId,
           kind: "failed",
           pinned: true,
           reason: "turn_error",
@@ -6740,22 +6609,89 @@ export class AcpSessionManager {
       }
     } finally {
       this.clearTurnDeltaTimer(turn);
-      this.runningTurns.delete(sessionId);
-      this.runningTurns.delete(activeSessionIdForEvent);
-      this.releaseWorkerProcessTurn(clientForTurn, sessionId);
-      const latestEntry = this.workerSessions.get(activeSessionIdForEvent);
-      if (latestEntry) {
-        const hasPendingMore =
-          (this.sessionQueues.get(activeSessionIdForEvent)?.length ?? 0) > 0;
-        if (!hasPendingMore) {
-          latestEntry.activeRunId = null;
+      // Superseded and rolled-back prompts no longer own the session or its lock.
+      if (this.runningTurns.get(sessionId) === turn) {
+        this.runningTurns.delete(sessionId);
+        this.releaseWorkerProcessTurn(client, sessionId);
+        entry.activeRunId = null;
+        entry.lastActiveAt = this.nowMs();
+        if ((this.sessionQueues.get(sessionId)?.length ?? 0) > 0) {
+          void this.drainWorkerSessionQueue(sessionId);
+        } else if (entry.closeAfterTurn) {
+          await this.evictWorkerSession(sessionId);
         }
-        latestEntry.lastActiveAt = this.nowMs();
       }
-      const entryNow = this.workerSessions.get(activeSessionIdForEvent);
-      if (entryNow?.closeAfterTurn && entryNow.activeRunId === null) {
-        await this.evictWorkerSession(activeSessionIdForEvent);
-      }
+    }
+  }
+
+  private isSupersededWithinWorkerRun(turn: RunningTurn): boolean {
+    return turn.supersededByTurnId !== null && turn.workerSteeredWithinRun === true;
+  }
+
+  private settleWorkerTurn(runState: WorkerRunState, turn: RunningTurn, stopReason: string): void {
+    if (this.isSupersededWithinWorkerRun(turn)) return;
+
+    const sessionId = turn.sessionId;
+    if (turn.cancelledByCommand || runState.cancelled || stopReason === "cancelled") {
+      if (runState.terminalEmitted) return;
+      this.flushAccumulatedWorkerReports(runState, sessionId);
+      runState.terminalEmitted = true;
+      this.emitWorkerEvent({
+        type: "host_run_event",
+        event_id: globalThis.crypto.randomUUID(),
+        run_id: runState.runId,
+        acp_session_id: sessionId,
+        kind: "cancelled",
+        pinned: true,
+        reason: runState.cancelReason ?? "cancelled",
+        ts: new Date(this.nowMs()).toISOString(),
+      });
+      return;
+    }
+
+    const rawOutput = turn.chunks.join("");
+    const superseded = turn.supersededByTurnId !== null;
+    const hasQueuedFollowUp = this.sessionQueues.get(sessionId)?.some((item) =>
+      (item.runId ?? this.workerContextBySessionId.get(sessionId)?.runId) === runState.runId,
+    );
+    const completed = !runState.terminalEmitted && (superseded || !hasQueuedFollowUp);
+    const includeReports = completed || runState.terminalEmitted;
+    const parts = includeReports ? runState.accumulatedReplyTexts : [];
+    if (rawOutput.trim()) parts.push(rawOutput);
+    const attachments = includeReports ? runState.accumulatedAttachments : [];
+    const output = parts.length > 0 ? parts.join("\n\n") : rawOutput;
+    if (includeReports) {
+      runState.accumulatedReplyTexts = [];
+      runState.accumulatedAttachments = [];
+    }
+
+    if (completed) {
+      runState.terminalEmitted = true;
+      this.emitWorkerEvent({
+        type: "host_run_event",
+        event_id: globalThis.crypto.randomUUID(),
+        run_id: runState.runId,
+        acp_session_id: sessionId,
+        kind: "completed",
+        pinned: true,
+        output: superseded && !output.trim() && !attachments.length
+          ? "Steered by follow-up message."
+          : output,
+        ...(attachments.length ? { attachments } : {}),
+        ts: new Date(this.nowMs()).toISOString(),
+      });
+    } else if (output || attachments.length) {
+      this.emitWorkerEvent({
+        type: "host_run_event",
+        event_id: globalThis.crypto.randomUUID(),
+        run_id: runState.runId,
+        acp_session_id: sessionId,
+        kind: "agent_message",
+        pinned: false,
+        text: output,
+        ...(attachments.length ? { attachments } : {}),
+        ts: new Date(this.nowMs()).toISOString(),
+      });
     }
   }
 }
