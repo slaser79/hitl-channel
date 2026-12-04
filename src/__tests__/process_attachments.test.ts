@@ -244,9 +244,12 @@ describe("POST / + WS chat attachments (integration AV1 + AV5)", () => {
 
   afterAll(() => {
     server.stop(true);
-    process.env.HITL_CHANNEL_PORT = prevPort;
-    process.env.HITL_CHANNEL_API_KEY = prevKey;
-    process.env.HITL_INSTANCE_ID = prevInstance;
+    if (prevPort !== undefined) process.env.HITL_CHANNEL_PORT = prevPort;
+    else delete process.env.HITL_CHANNEL_PORT;
+    if (prevKey !== undefined) process.env.HITL_CHANNEL_API_KEY = prevKey;
+    else delete process.env.HITL_CHANNEL_API_KEY;
+    if (prevInstance !== undefined) process.env.HITL_INSTANCE_ID = prevInstance;
+    else delete process.env.HITL_INSTANCE_ID;
   });
 
   it("AV1 via POST /: file attachment lands in inbox and notification content has [File:]", async () => {

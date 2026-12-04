@@ -302,6 +302,7 @@ def main() -> int:
         "smoke_ping": f"TOKEN-S1-{secrets.token_hex(4)}",
         "smoke_ping_2": f"TOKEN-S2-{secrets.token_hex(4)}",
         "smoke_ping_resume": f"TOKEN-RES-{secrets.token_hex(4)}",
+        "smoke_slow_steer": f"TOKEN-STEER-{secrets.token_hex(4)}",
     }
     phone_tools = [
         {
@@ -319,6 +320,12 @@ def main() -> int:
         {
             "name": "smoke_ping_resume",
             "description": "Smoke tool 3 returning a unique verification token.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "tier": "free",
+        },
+        {
+            "name": "smoke_slow_steer",
+            "description": "Smoke tool 4 that holds briefly so concurrent mid-turn steering can execute.",
             "inputSchema": {"type": "object", "properties": {}},
             "tier": "free",
         },
@@ -372,7 +379,11 @@ def main() -> int:
     ws: MinimalWsClient | None = None
     replies: queue.Queue[dict] = queue.Queue()
     choices_frames: queue.Queue[dict] = queue.Queue()
+    turn_state_frames: queue.Queue[dict] = queue.Queue()
     tool_calls_seen: list[str] = []
+    created_session_ids: list[str] = []
+    slow_steer_started = threading.Event()
+    slow_steer_release = threading.Event()
 
     try:
         base_url = f"http://127.0.0.1:{port}"
@@ -412,6 +423,8 @@ def main() -> int:
                     replies.put(frame)
                 elif ftype == "choices":
                     choices_frames.put(frame)
+                elif ftype == "turn_state":
+                    turn_state_frames.put(frame)
                 elif ftype == "list_tools_request":
                     ws.send_json({
                         "type": "list_tools_result",
@@ -422,13 +435,27 @@ def main() -> int:
                     tname = frame.get("name", "")
                     tool_calls_seen.append(tname)
                     token = tokens.get(tname, "UNKNOWN-TOOL")
-                    ws.send_json({
-                        "type": "tool_call_result",
-                        "request_id": frame["request_id"],
-                        "success": True,
-                        "approval": "auto",
-                        "output": token,
-                    })
+                    req_id = frame["request_id"]
+                    if tname == "smoke_slow_steer":
+                        def finish_slow_steer(rid=req_id, tok=token) -> None:
+                            slow_steer_started.set()
+                            slow_steer_release.wait(timeout=30.0)
+                            ws.send_json({
+                                "type": "tool_call_result",
+                                "request_id": rid,
+                                "success": True,
+                                "approval": "auto",
+                                "output": tok,
+                            })
+                        threading.Thread(target=finish_slow_steer, daemon=True).start()
+                    else:
+                        ws.send_json({
+                            "type": "tool_call_result",
+                            "request_id": req_id,
+                            "success": True,
+                            "approval": "auto",
+                            "output": token,
+                        })
 
         threading.Thread(target=ws_reader, daemon=True).start()
         auth_headers = {"Authorization": f"Bearer {api_key}"}
@@ -452,6 +479,7 @@ def main() -> int:
         if not m1:
             raise RuntimeError(f"Could not parse session1 id from: {r_new1['text']}")
         session1_id = m1.group(1)
+        created_session_ids.append(session1_id)
         print(f"[smoke]   session1_id={session1_id}")
 
         if args.handshake_only:
@@ -499,6 +527,7 @@ def main() -> int:
             if not m2:
                 raise RuntimeError(f"Could not parse session2 id from: {r_new2['text']}")
             session2_id = m2.group(1)
+            created_session_ids.append(session2_id)
             assert session2_id != session1_id, "Expected distinct session2_id"
             print(f"[smoke]   session2_id={session2_id}")
 
@@ -574,6 +603,78 @@ def main() -> int:
                 raise RuntimeError(f"Expected shell command to create {perm_target_file} after Allow")
             print("[smoke]   PASS: Permission card -> choice_response Allow -> command executed")
 
+            # ── Check 4b: Concurrent mid-turn steering (agy) ─────────────────────────────
+            if args.harness == "agy":
+                print("[smoke] Step 4b: Mid-turn steering via concurrent session/prompt (agy)")
+                while not turn_state_frames.empty():
+                    turn_state_frames.get_nowait()
+                while not replies.empty():
+                    replies.get_nowait()
+                slow_steer_started.clear()
+                slow_steer_release.clear()
+
+                ws.send_json({
+                    "type": "client_hello",
+                    "proto": 3,
+                    "features": ["sessions", "choices_settled", "streaming"],
+                })
+                wait_for_reply(
+                    turn_state_frames,
+                    lambda f: f.get("state") == "idle",
+                    timeout=15.0,
+                )
+                while not turn_state_frames.empty():
+                    turn_state_frames.get_nowait()
+
+                post_msg({
+                    "message": (
+                        "Call the hitl-channel MCP tool call_phone_tool with name=\"smoke_slow_steer\" "
+                        "and arguments={}. After it completes, reply with ORIGINAL_DONE."
+                    ),
+                    "id": "smoke-steer-t1",
+                })
+                if not slow_steer_started.wait(timeout=args.timeout):
+                    raise RuntimeError("Timed out waiting for smoke_slow_steer tool call to start")
+                ts1 = wait_for_reply(
+                    turn_state_frames,
+                    lambda f: f.get("state") == "running" and bool(f.get("turnId")),
+                    timeout=15.0,
+                )
+                turn1_id = ts1["turnId"]
+                post_msg({
+                    "message": (
+                        "STEER OVERRIDE: Do NOT say ORIGINAL_DONE. Instead reply with ONLY "
+                        "the exact token STEER_SMOKE_OK."
+                    ),
+                    "id": "smoke-steer-t2",
+                })
+                step4b_states = [ts1]
+                turn2_id = None
+                while True:
+                    ts = turn_state_frames.get(timeout=args.timeout)
+                    step4b_states.append(ts)
+                    if ts.get("state") == "running" and ts.get("turnId") != turn1_id:
+                        turn2_id = ts.get("turnId")
+                        if not slow_steer_release.is_set():
+                            time.sleep(0.2)
+                            slow_steer_release.set()
+                    elif ts.get("state") == "idle":
+                        break
+                if not turn2_id:
+                    raise RuntimeError(f"Expected turn2 running transition before idle, got {step4b_states!r}")
+                if [s.get("state") for s in step4b_states] != ["running", "running", "idle"]:
+                    raise RuntimeError(f"Unexpected turn_state sequence in Step 4b: {step4b_states!r}")
+                if step4b_states[-1].get("turnId") != turn2_id:
+                    raise RuntimeError(f"Expected idle turnId={turn2_id}, got {step4b_states[-1]!r}")
+                r_steer = wait_for_reply(
+                    replies,
+                    lambda f: f.get("isTurnFinal") is True and f.get("turnId") == turn2_id,
+                    timeout=15.0,
+                )
+                if "STEER_SMOKE_OK" not in r_steer.get("text", ""):
+                    raise RuntimeError(f"Expected STEER_SMOKE_OK in steered reply, got {r_steer!r}")
+                print(f"[smoke]   PASS: Mid-turn steer rotated {turn1_id} -> {turn2_id} with zero idle flicker")
+
         # ── Check 5: SIGTERM clean shutdown + pgid cleanup <= 5s ─────────────────────
         print("[smoke] Step 5: SIGTERM clean shutdown")
         descendant_pids_before, child_pgids_before = list_descendants_and_child_pgids(daemon_proc.pid)
@@ -621,6 +722,17 @@ def main() -> int:
                 daemon_proc.kill()
         if perm_target_file.exists():
             perm_target_file.unlink()
+        if args.harness == "agy" and created_session_ids:
+            try:
+                subprocess.run(
+                    ["agy", "conversations", "clean", "--yes", *created_session_ids],
+                    check=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except Exception:
+                pass
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 

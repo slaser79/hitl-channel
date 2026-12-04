@@ -171,6 +171,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3a AV1: /instance, mDNS, client_hello fe
       commands: true,
       peerOrchestration: true,
       concurrentSessions: true,
+      midTurnSteering: false,
     });
     expect("defaultCwd" in daemonInst).toBe(false);
     expect(JSON.stringify(daemonInst)).not.toContain(dir);

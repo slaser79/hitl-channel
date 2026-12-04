@@ -68,6 +68,7 @@ export type SystemPromptStrategy =
   | "agy_meta"
   | "acp_system_prompt"
   | "first_prompt_prefix";
+export type MidTurnSteerStrategy = "concurrent_prompt" | "queue_only";
 
 export interface HarnessDefinition {
   name: string;
@@ -83,6 +84,7 @@ export interface HarnessDefinition {
   autoAllowPrefixes: string[];
   matchBareTitlePrefix: boolean;
   concurrentSessions: boolean;
+  midTurnSteerStrategy: MidTurnSteerStrategy;
   systemPromptStrategy: SystemPromptStrategy;
   buildSystemPromptMeta?: (instructions: string) => Record<string, unknown>;
 }
@@ -100,6 +102,7 @@ export const HARNESS_REGISTRY: Record<string, HarnessDefinition> = {
     autoAllowPrefixes: ["mcp_hitl-channel_"],
     matchBareTitlePrefix: false,
     concurrentSessions: true,
+    midTurnSteerStrategy: "concurrent_prompt",
     systemPromptStrategy: "agy_meta",
     buildSystemPromptMeta(instructions: string) {
       return {
@@ -124,6 +127,7 @@ export const HARNESS_REGISTRY: Record<string, HarnessDefinition> = {
     autoAllowPrefixes: ["mcp.hitl-channel."],
     matchBareTitlePrefix: true,
     concurrentSessions: true,
+    midTurnSteerStrategy: "queue_only",
     systemPromptStrategy: "acp_system_prompt",
   },
   hermes: {
@@ -137,6 +141,7 @@ export const HARNESS_REGISTRY: Record<string, HarnessDefinition> = {
     autoAllowPrefixes: ["mcp__hitl_channel__"],
     matchBareTitlePrefix: true,
     concurrentSessions: false,
+    midTurnSteerStrategy: "queue_only",
     systemPromptStrategy: "first_prompt_prefix",
   },
 };
@@ -956,6 +961,7 @@ interface PendingWorkerMcpChoice {
 interface QueuedTurn {
   input: InboundMessage;
   isChoiceResponse: boolean;
+  prebuiltPromptBlocks?: AcpContentBlock[];
 }
 
 interface QueuedSessionTurn {
@@ -1038,6 +1044,8 @@ interface RunningTurn {
   emittedDeltaBytes: number;
   deltaTruncated: boolean;
   toolSteps: Map<string, ToolStepSummary>;
+  supersededByTurnId: string | null;
+  settled: boolean;
 }
 
 export type BroadcastReplyFn = (
@@ -1128,6 +1136,7 @@ export class AcpSessionManager {
 
   private turnBusy = false;
   private sessionOpInFlight = false;
+  private steerPrepInFlight = false;
   private runningTurn: RunningTurn | null = null;
   private readonly runningTurns = new Map<string, RunningTurn>();
   private cancelRequestedBeforeTurn = false;
@@ -1918,22 +1927,84 @@ export class AcpSessionManager {
     }
     turn.toolSteps.set(toolCallId, durableStep);
 
-    const frame: ToolProgressFrame = {
-      type: "tool_progress",
-      sessionId: turn.sessionId,
-      turnId: turn.turnId,
-      ...(turn.workerRunId ? { runId: turn.workerRunId } : {}),
-      toolCallId,
-      name,
-      title,
-      ...(kind ? { kind } : {}),
-      status,
-      ...(ephemeralSummary ? { summary: ephemeralSummary } : {}),
-    };
+    const frame = this.buildToolProgressFrame(
+      turn,
+      durableStep,
+      ephemeralSummary,
+    );
     this.broadcastToCapableFn(
       "streaming",
       frame as unknown as Record<string, unknown>,
     );
+  }
+
+  private buildToolProgressFrame(
+    turn: RunningTurn,
+    step: ToolStepSummary,
+    summaryOverride?: string,
+  ): ToolProgressFrame {
+    const summary =
+      summaryOverride !== undefined ? summaryOverride : step.summary;
+    return {
+      type: "tool_progress",
+      sessionId: turn.sessionId,
+      turnId: turn.turnId,
+      ...(turn.workerRunId ? { runId: turn.workerRunId } : {}),
+      toolCallId: step.toolCallId,
+      name: step.name,
+      title: step.title,
+      ...(step.kind ? { kind: step.kind } : {}),
+      status: step.status,
+      ...(summary ? { summary } : {}),
+    };
+  }
+
+  private emitToolProgressSnapshot(turn: RunningTurn): void {
+    for (const step of turn.toolSteps.values()) {
+      const frame = this.buildToolProgressFrame(turn, step);
+      this.broadcastToCapableFn(
+        "streaming",
+        frame as unknown as Record<string, unknown>,
+      );
+    }
+  }
+
+  private createRunningTurn(params: {
+    turnId: string;
+    sessionId: string;
+    isWorker?: boolean;
+    workerRunId?: string;
+    streamDeltas?: boolean;
+    delegationMessageId?: string | null;
+    clientMessageId?: string | null;
+    cancelledByCommand?: boolean;
+    toolSteps?: Map<string, ToolStepSummary>;
+  }): RunningTurn {
+    return {
+      turnId: params.turnId,
+      sessionId: params.sessionId,
+      ...(params.isWorker !== undefined ? { isWorker: params.isWorker } : {}),
+      ...(params.workerRunId !== undefined
+        ? { workerRunId: params.workerRunId }
+        : {}),
+      ...(params.streamDeltas !== undefined
+        ? { streamDeltas: params.streamDeltas }
+        : {}),
+      chunks: [],
+      delegationMessageId: params.delegationMessageId ?? null,
+      clientMessageId: params.clientMessageId ?? null,
+      replyToolCalled: false,
+      cancelledByCommand: params.cancelledByCommand ?? false,
+      permissionDenied: false,
+      deltaSeq: 0,
+      pendingDeltaText: "",
+      deltaTimer: null,
+      emittedDeltaBytes: 0,
+      deltaTruncated: false,
+      toolSteps: params.toolSteps ?? new Map(),
+      supersededByTurnId: null,
+      settled: false,
+    };
   }
 
   private finalizeToolSteps(
@@ -2377,17 +2448,7 @@ export class AcpSessionManager {
         );
 
         for (const step of turn.toolSteps.values()) {
-          const progressFrame: ToolProgressFrame = {
-            type: "tool_progress",
-            sessionId: turn.sessionId,
-            turnId: turn.turnId,
-            toolCallId: step.toolCallId,
-            name: step.name,
-            title: step.title,
-            ...(step.kind ? { kind: step.kind } : {}),
-            status: step.status,
-            ...(step.summary ? { summary: step.summary } : {}),
-          };
+          const progressFrame = this.buildToolProgressFrame(turn, step);
           this.sendControlToClientFn(
             ws,
             progressFrame as unknown as Record<string, unknown>,
@@ -4010,21 +4071,17 @@ export class AcpSessionManager {
       }
     }
 
-    // Step 5: Turn running, session switch in flight, or pending permission? Queue FIFO
+    // Step 5: Turn running, session switch in flight, or pending permission?
+    // Steer mid-turn when eligible for this harness; otherwise queue FIFO.
     if (
       this.turnBusy ||
       this.sessionOpInFlight ||
       this.pendingPermissions.length > 0
     ) {
-      this.queue.push({ input, isChoiceResponse });
-      this.sendStandaloneReply(
-        `⏳ queued (${this.queue.length} ahead)`,
-        this.activeSessionId,
-        undefined,
-        { excludeFeature: "streaming" },
-      );
-      this.emitTurnState();
-      return { acpSessionId: this.activeSessionId };
+      if (this.isTurnSteerable(this.runningTurn, input, isChoiceResponse)) {
+        return this.steerActiveTurn(input, isChoiceResponse);
+      }
+      return this.enqueueInbound(input, isChoiceResponse);
     }
 
     // Step 6: Start prompt turn
@@ -4382,6 +4439,232 @@ export class AcpSessionManager {
     return { acpSessionId: this.activeSessionId };
   }
 
+  private extractClientMessageId(input: InboundMessage): string | null {
+    return typeof input.meta.client_message_id === "string" &&
+      input.meta.client_message_id.length > 0
+      ? input.meta.client_message_id
+      : null;
+  }
+
+  private isTurnSteerable(
+    turn: RunningTurn | null,
+    input: InboundMessage,
+    isChoiceResponse: boolean,
+  ): turn is RunningTurn {
+    if (isChoiceResponse) return false;
+    if (this.harness.midTurnSteerStrategy !== "concurrent_prompt") return false;
+    if (this.steerPrepInFlight) return false;
+    if (!turn || turn.isWorker) return false;
+    if (!this.client || this.client.isClosed || this.shuttingDown) return false;
+    if (turn.cancelledByCommand || this.cancelRequestedBeforeTurn) return false;
+    if (this.sessionOpInFlight) return false;
+    if (this.pendingPermissions.length > 0) return false;
+    if (this.queue.length > 0) return false;
+    if (turn.delegationMessageId !== null) return false;
+    if (extractWorkflowDelegationMessageId(input.text) !== null) return false;
+    return true;
+  }
+
+  private enqueueInbound(
+    input: InboundMessage,
+    isChoiceResponse: boolean,
+    prebuiltPromptBlocks?: AcpContentBlock[],
+  ): { acpSessionId: string | null } {
+    this.queue.push({
+      input,
+      isChoiceResponse,
+      ...(prebuiltPromptBlocks ? { prebuiltPromptBlocks } : {}),
+    });
+    if (this.pendingPermissions.length > 0) {
+      this.sendStandaloneReply(
+        "⚠ waiting for your approval above (queued)",
+        this.activeSessionId,
+      );
+    } else {
+      this.sendStandaloneReply(
+        `⏳ queued (${this.queue.length} ahead)`,
+        this.activeSessionId,
+        undefined,
+        { excludeFeature: "streaming" },
+      );
+    }
+    this.emitTurnState();
+    return { acpSessionId: this.activeSessionId };
+  }
+
+  private async steerActiveTurn(
+    input: InboundMessage,
+    isChoiceResponse: boolean,
+  ): Promise<{ acpSessionId?: string | null }> {
+    const initialTurn = this.runningTurn;
+    if (initialTurn) {
+      this.recordSessionDevice(initialTurn.sessionId, input.senderDeviceId);
+    }
+
+    const { images, nonImages } = this.partitionAttachments(input.attachments);
+    let promptBlocks: AcpContentBlock[];
+    if (nonImages.length === 0) {
+      promptBlocks = this.composePromptBlocks(input.text, images);
+    } else {
+      this.steerPrepInFlight = true;
+      try {
+        const promptText = await this.processAttachmentsFn(
+          input.text,
+          nonImages,
+        );
+        promptBlocks = this.composePromptBlocks(promptText, images);
+      } catch (err) {
+        this.sendStandaloneReply(
+          `Failed to prepare prompt for ${this.harness.name}: ${
+            err instanceof Error ? err.message : err
+          }`,
+          this.runningTurn?.sessionId ?? this.activeSessionId,
+        );
+        return {
+          acpSessionId: this.runningTurn?.sessionId ?? this.activeSessionId,
+        };
+      } finally {
+        this.steerPrepInFlight = false;
+      }
+
+      if (this.shuttingDown) {
+        return { acpSessionId: this.activeSessionId };
+      }
+      if (!this.client || this.client.isClosed) {
+        return this.enqueueInbound(input, isChoiceResponse, promptBlocks);
+      }
+      if (
+        !this.turnBusy &&
+        !this.sessionOpInFlight &&
+        this.pendingPermissions.length === 0 &&
+        this.runningTurn === null &&
+        this.queue.length === 0
+      ) {
+        return this.startTurn({
+          input,
+          isChoiceResponse,
+          prebuiltPromptBlocks: promptBlocks,
+        });
+      }
+    }
+
+    const prevTurn = this.runningTurn;
+    if (!this.isTurnSteerable(prevTurn, input, isChoiceResponse)) {
+      return this.enqueueInbound(input, isChoiceResponse, promptBlocks);
+    }
+
+    const client = this.client!;
+    this.recordSessionDevice(prevTurn.sessionId, input.senderDeviceId);
+    this.flushPendingTurnDelta(prevTurn);
+
+    const prevText = prevTurn.chunks.join("");
+    const carriedToolSteps = new Map<string, ToolStepSummary>();
+
+    if (prevText.length > 0) {
+      const completedToolSteps: ToolStepSummary[] = [];
+      for (const [toolCallId, step] of prevTurn.toolSteps.entries()) {
+        if (step.status === "completed" || step.status === "failed") {
+          completedToolSteps.push({ ...step });
+        } else {
+          carriedToolSteps.set(toolCallId, { ...step });
+        }
+      }
+      const prevTargetMsgId =
+        prevTurn.delegationMessageId ?? prevTurn.clientMessageId ?? undefined;
+      this.sendStandaloneReply(prevText, prevTurn.sessionId, prevTargetMsgId, {
+        turnId: prevTurn.turnId,
+        isTurnFinal: true,
+        ...(completedToolSteps.length > 0
+          ? { toolSteps: completedToolSteps }
+          : {}),
+      });
+      // Reset already-emitted text & completed tools on prevTurn so an eventual
+      // AcpRpcError rollback of nextTurn cannot emit duplicates later.
+      prevTurn.chunks.length = 0;
+      prevTurn.toolSteps = new Map(
+        Array.from(carriedToolSteps.entries()).map(([k, v]) => [k, { ...v }]),
+      );
+    } else {
+      for (const [toolCallId, step] of prevTurn.toolSteps.entries()) {
+        carriedToolSteps.set(toolCallId, { ...step });
+      }
+    }
+
+    const nextTurn = this.createRunningTurn({
+      turnId: `turn-${this.nowMs()}-${++this.turnSeq}`,
+      sessionId: prevTurn.sessionId,
+      delegationMessageId: null,
+      clientMessageId: this.extractClientMessageId(input),
+      toolSteps: carriedToolSteps,
+    });
+
+    prevTurn.supersededByTurnId = nextTurn.turnId;
+    this.runningTurn = nextTurn;
+    this.runningTurns.set(nextTurn.sessionId, nextTurn);
+
+    this.emitTurnState({
+      sessionId: nextTurn.sessionId,
+      turnId: nextTurn.turnId,
+      state: "running",
+    });
+    this.emitToolProgressSnapshot(nextTurn);
+
+    void this.executeTurn(client, nextTurn, promptBlocks, {
+      input,
+      isChoiceResponse,
+      steeredFromTurn: prevTurn,
+    });
+    return { acpSessionId: nextTurn.sessionId };
+  }
+
+  private rollbackSteeredTurn(
+    prevTurn: RunningTurn,
+    failedTurn: RunningTurn,
+    requeueItem: QueuedTurn,
+  ): void {
+    if (failedTurn.pendingDeltaText.length > 0) {
+      prevTurn.pendingDeltaText += failedTurn.pendingDeltaText;
+      failedTurn.pendingDeltaText = "";
+    }
+    if (failedTurn.chunks.length > 0) {
+      prevTurn.chunks.push(...failedTurn.chunks);
+    }
+    for (const [toolCallId, step] of failedTurn.toolSteps.entries()) {
+      if (
+        !prevTurn.toolSteps.has(toolCallId) &&
+        prevTurn.toolSteps.size >= MAX_TOOL_STEPS
+      ) {
+        const oldestKey = prevTurn.toolSteps.keys().next().value;
+        if (oldestKey !== undefined) {
+          prevTurn.toolSteps.delete(oldestKey);
+        }
+      }
+      prevTurn.toolSteps.set(toolCallId, { ...step });
+    }
+    if (failedTurn.replyToolCalled) {
+      prevTurn.replyToolCalled = true;
+    }
+    if (failedTurn.permissionDenied) {
+      prevTurn.permissionDenied = true;
+    }
+
+    prevTurn.supersededByTurnId = null;
+    this.runningTurn = prevTurn;
+    this.runningTurns.set(prevTurn.sessionId, prevTurn);
+    this.turnBusy = true;
+
+    this.queue.unshift(requeueItem);
+    this.emitTurnState({
+      sessionId: prevTurn.sessionId,
+      turnId: prevTurn.turnId,
+      state: this.computeTurnStateValue(),
+    });
+    this.emitToolProgressSnapshot(prevTurn);
+    if (prevTurn.pendingDeltaText.length > 0) {
+      this.flushPendingTurnDelta(prevTurn);
+    }
+  }
+
   private async startTurn(item: QueuedTurn): Promise<{ acpSessionId?: string | null }> {
     this.turnBusy = true;
     this.cancelRequestedBeforeTurn = false;
@@ -4455,36 +4738,123 @@ export class AcpSessionManager {
       return { acpSessionId: this.activeSessionId };
     }
 
+    let promptBlocks: AcpContentBlock[];
+    try {
+      promptBlocks =
+        item.prebuiltPromptBlocks ?? (await this.buildPromptBlocks(item.input));
+    } catch (err) {
+      this.turnBusy = false;
+      this.cancelRequestedBeforeTurn = false;
+      this.sendStandaloneReply(
+        `Failed to prepare prompt for ${this.harness.name}: ${
+          err instanceof Error ? err.message : err
+        }`,
+        sessionId,
+      );
+      this.emitTurnState({
+        sessionId,
+        state: "idle",
+        finalReplyId: null,
+      });
+      void this.drainQueue();
+      return { acpSessionId: sessionId };
+    }
+
+    if (
+      this.shuttingDown ||
+      client.isClosed ||
+      this.activeSessionId !== sessionId
+    ) {
+      const cancelledWhilePreparing = this.cancelRequestedBeforeTurn;
+      this.turnBusy = false;
+      this.cancelRequestedBeforeTurn = false;
+      if (this.shuttingDown) {
+        return { acpSessionId: this.activeSessionId };
+      }
+      if (cancelledWhilePreparing) {
+        const targetMsgId =
+          extractWorkflowDelegationMessageId(item.input.text) ??
+          this.extractClientMessageId(item.input) ??
+          undefined;
+        const cancelReplyId = this.sendStandaloneReply(
+          "⏹ cancelled",
+          this.activeSessionId ?? sessionId,
+          targetMsgId,
+        );
+        this.emitTurnState({
+          sessionId: this.activeSessionId,
+          state: "idle",
+          finalReplyId: cancelReplyId,
+        });
+        if (this.client && !this.client.isClosed) {
+          void this.drainQueue();
+        }
+        return { acpSessionId: this.activeSessionId };
+      }
+      if (!client.isClosed && this.activeSessionId !== sessionId) {
+        // Active session changed while preparing prompt blocks; preserve the
+        // prepared payload and re-queue for the new active session cleanly.
+        this.queue.unshift({
+          ...item,
+          prebuiltPromptBlocks: promptBlocks,
+        });
+        if (!this.sessionOpInFlight && this.pendingPermissions.length === 0) {
+          void this.drainQueue();
+        } else {
+          this.emitTurnState({
+            sessionId: this.activeSessionId,
+            state: this.computeTurnStateValue(),
+            finalReplyId: null,
+          });
+        }
+        return { acpSessionId: this.activeSessionId };
+      }
+      if (!this.restartStopped) {
+        this.queue.unshift({
+          ...item,
+          prebuiltPromptBlocks: promptBlocks,
+        });
+        if (
+          this.client &&
+          !this.client.isClosed &&
+          !this.sessionOpInFlight &&
+          this.pendingPermissions.length === 0
+        ) {
+          void this.drainQueue();
+        }
+      } else {
+        this.sendStandaloneReply(
+          `Failed to prepare prompt for ${this.harness.name}: harness closed.`,
+          sessionId,
+          this.extractClientMessageId(item.input) ?? undefined,
+        );
+        this.emitTurnState({
+          sessionId: this.activeSessionId,
+          state: "idle",
+          finalReplyId: null,
+        });
+      }
+      return { acpSessionId: this.activeSessionId };
+    }
+
     this.flushOutOfTurnBuffer();
 
     const delegationMessageId = extractWorkflowDelegationMessageId(item.input.text);
-    const clientMessageId =
-      typeof item.input.meta.client_message_id === "string" &&
-      item.input.meta.client_message_id.length > 0
-        ? item.input.meta.client_message_id
-        : null;
+    const clientMessageId = this.extractClientMessageId(item.input);
 
-    const turn: RunningTurn = {
+    const turn = this.createRunningTurn({
       turnId: `turn-${this.nowMs()}-${++this.turnSeq}`,
       sessionId,
-      chunks: [],
       delegationMessageId,
       clientMessageId,
-      replyToolCalled: false,
       cancelledByCommand: this.cancelRequestedBeforeTurn,
-      permissionDenied: false,
-      deltaSeq: 0,
-      pendingDeltaText: "",
-      deltaTimer: null,
-      emittedDeltaBytes: 0,
-      deltaTruncated: false,
-      toolSteps: new Map(),
-    };
+    });
     this.cancelRequestedBeforeTurn = false;
     this.runningTurn = turn;
     this.runningTurns.set(sessionId, turn);
 
     if (turn.cancelledByCommand) {
+      turn.settled = true;
       this.runningTurn = null;
       this.runningTurns.delete(sessionId);
       this.turnBusy = false;
@@ -4510,22 +4880,29 @@ export class AcpSessionManager {
       turnId: turn.turnId,
       state: "running",
     });
-    void this.executeTurn(client, turn, item.input);
+    void this.executeTurn(client, turn, promptBlocks);
     return { acpSessionId: sessionId };
   }
 
   private async executeTurn(
     client: AcpClient,
     turn: RunningTurn,
-    input: InboundMessage,
+    promptBlocks: AcpContentBlock[],
+    opts?: {
+      input?: InboundMessage;
+      isChoiceResponse?: boolean;
+      steeredFromTurn?: RunningTurn;
+    },
   ): Promise<void> {
     let finalReplyId: string | null = null;
+    let rolledBack = false;
     try {
-      let promptBlocks = await this.buildPromptBlocks(input);
       if (client.isClosed || this.shuttingDown || this.runningTurn !== turn) {
+        turn.settled = true;
         return;
       }
       if (turn.cancelledByCommand) {
+        turn.settled = true;
         this.flushPendingTurnDelta(turn);
         const finalizedToolSteps = this.finalizeToolSteps(turn, true);
         const targetMsgId =
@@ -4545,21 +4922,28 @@ export class AcpSessionManager {
         return;
       }
 
-      if (this.needsFirstPromptInstructions(turn.sessionId)) {
-        promptBlocks = [
-          {
-            type: "text",
-            text: `<system_instructions>\n${DAEMON_INSTRUCTIONS}\n</system_instructions>`,
-          },
-          ...promptBlocks,
-        ];
-      }
+      const promptToSend = this.needsFirstPromptInstructions(turn.sessionId)
+        ? [
+            {
+              type: "text" as const,
+              text: `<system_instructions>\n${DAEMON_INSTRUCTIONS}\n</system_instructions>`,
+            },
+            ...promptBlocks,
+          ]
+        : promptBlocks;
 
       const result = await client.sessionPrompt({
         sessionId: turn.sessionId,
-        prompt: promptBlocks,
+        prompt: promptToSend,
       });
+      turn.settled = true;
       this.instructionsDeliveredSessions.add(turn.sessionId);
+
+      // Superseded turns must settle silently so they never emit duplicate
+      // replies, flicker turn_state to idle, or drain queued turns early.
+      if (turn.supersededByTurnId !== null) {
+        return;
+      }
 
       // Flush any coalesced deltas BEFORE emitting terminal reply or turn_state(idle).
       this.flushPendingTurnDelta(turn);
@@ -4609,6 +4993,40 @@ export class AcpSessionManager {
         }
       }
     } catch (err) {
+      turn.settled = true;
+      if (turn.supersededByTurnId !== null) {
+        if (!client.isClosed && !this.shuttingDown) {
+          process.stderr.write(
+            `[hitl-channel] superseded turn ${turn.turnId} settled with error: ${
+              err instanceof Error ? err.message : String(err)
+            }\n`,
+          );
+        }
+        return;
+      }
+
+      const prevTurn = opts?.steeredFromTurn;
+      if (
+        prevTurn &&
+        err instanceof AcpRpcError &&
+        !prevTurn.settled &&
+        !client.isClosed &&
+        !this.shuttingDown &&
+        this.runningTurn === turn &&
+        !turn.cancelledByCommand &&
+        !prevTurn.cancelledByCommand &&
+        opts?.input
+      ) {
+        rolledBack = true;
+        this.clearTurnDeltaTimer(turn);
+        this.rollbackSteeredTurn(prevTurn, turn, {
+          input: opts.input,
+          isChoiceResponse: Boolean(opts.isChoiceResponse),
+          prebuiltPromptBlocks: promptBlocks,
+        });
+        return;
+      }
+
       this.flushPendingTurnDelta(turn);
       // If client closed due to crash/shutdown, handleHarnessExit / shutdown already notified cleanly.
       if (!client.isClosed && !this.shuttingDown) {
@@ -4634,6 +5052,9 @@ export class AcpSessionManager {
       }
     } finally {
       this.clearTurnDeltaTimer(turn);
+      if (rolledBack || turn.supersededByTurnId !== null) {
+        return;
+      }
       if (this.runningTurns.get(turn.sessionId) === turn) {
         this.runningTurns.delete(turn.sessionId);
       }
@@ -4657,30 +5078,32 @@ export class AcpSessionManager {
     }
   }
 
-  private async buildPromptBlocks(
-    input: InboundMessage,
-  ): Promise<AcpContentBlock[]> {
-    const attachments = input.attachments ?? [];
+  private partitionAttachments(attachments?: HitlAttachment[]): {
+    images: HitlAttachment[];
+    nonImages: HitlAttachment[];
+  } {
     const images: HitlAttachment[] = [];
     const nonImages: HitlAttachment[] = [];
 
-    for (const att of attachments) {
+    for (const att of attachments ?? []) {
       if (!att || typeof att !== "object") continue;
       const isImage =
         att.type === "image" ||
-        (typeof att.media_type === "string" && att.media_type.startsWith("image/"));
+        (typeof att.media_type === "string" &&
+          att.media_type.startsWith("image/"));
       if (isImage) {
         images.push(att);
       } else {
         nonImages.push(att);
       }
     }
+    return { images, nonImages };
+  }
 
-    const promptText =
-      nonImages.length > 0
-        ? await this.processAttachmentsFn(input.text, nonImages)
-        : input.text;
-
+  private composePromptBlocks(
+    promptText: string,
+    images: HitlAttachment[],
+  ): AcpContentBlock[] {
     const blocks: AcpContentBlock[] = [];
     if (promptText.length > 0 || images.length === 0) {
       blocks.push({ type: "text", text: promptText });
@@ -4699,6 +5122,17 @@ export class AcpSessionManager {
       });
     }
     return blocks;
+  }
+
+  private async buildPromptBlocks(
+    input: InboundMessage,
+  ): Promise<AcpContentBlock[]> {
+    const { images, nonImages } = this.partitionAttachments(input.attachments);
+    const promptText =
+      nonImages.length > 0
+        ? await this.processAttachmentsFn(input.text, nonImages)
+        : input.text;
+    return this.composePromptBlocks(promptText, images);
   }
 
   private async drainQueue(): Promise<void> {
@@ -5249,25 +5683,14 @@ export class AcpSessionManager {
       acp_session_id: newSid,
     });
 
-    const spilledTurn: RunningTurn = {
+    const spilledTurn = this.createRunningTurn({
       turnId: `wturn-${this.nowMs()}-${++this.turnSeq}`,
       sessionId: newSid,
       isWorker: true,
       workerRunId: runState.runId,
       streamDeltas: Boolean(runState.streamDeltas),
-      chunks: [],
-      delegationMessageId: null,
-      clientMessageId: null,
-      replyToolCalled: false,
       cancelledByCommand: runState.cancelled,
-      permissionDenied: false,
-      deltaSeq: 0,
-      pendingDeltaText: "",
-      deltaTimer: null,
-      emittedDeltaBytes: 0,
-      deltaTruncated: false,
-      toolSteps: new Map(),
-    };
+    });
     this.runningTurns.set(newSid, spilledTurn);
     proc.busySessionIds.add(newSid);
     try {
@@ -5864,23 +6287,11 @@ export class AcpSessionManager {
     try {
       const client = await this.ensureClient();
       const blocks: AcpContentBlock[] = [{ type: "text", text: next.prompt }];
-      const turn: RunningTurn = {
+      const turn = this.createRunningTurn({
         turnId: `iturn-${this.nowMs()}-${++this.turnSeq}`,
         sessionId: acpSessionId,
         isWorker: false,
-        chunks: [],
-        delegationMessageId: null,
-        clientMessageId: null,
-        replyToolCalled: false,
-        cancelledByCommand: false,
-        permissionDenied: false,
-        deltaSeq: 0,
-        pendingDeltaText: "",
-        deltaTimer: null,
-        emittedDeltaBytes: 0,
-        deltaTruncated: false,
-        toolSteps: new Map(),
-      };
+      });
       this.runningTurns.set(acpSessionId, turn);
       try {
         await client.sessionPrompt({ sessionId: acpSessionId, prompt: blocks });
@@ -5942,25 +6353,14 @@ export class AcpSessionManager {
     runState: WorkerRunState | undefined,
     isFollowUp: boolean,
   ): Promise<void> {
-    const turn: RunningTurn = {
+    const turn = this.createRunningTurn({
       turnId: `wturn-${this.nowMs()}-${++this.turnSeq}`,
       sessionId,
       isWorker: true,
       workerRunId: runState?.runId,
       streamDeltas: Boolean(runState?.streamDeltas),
-      chunks: [],
-      delegationMessageId: null,
-      clientMessageId: null,
-      replyToolCalled: false,
       cancelledByCommand: runState?.cancelled ?? false,
-      permissionDenied: false,
-      deltaSeq: 0,
-      pendingDeltaText: "",
-      deltaTimer: null,
-      emittedDeltaBytes: 0,
-      deltaTruncated: false,
-      toolSteps: new Map(),
-    };
+    });
 
     this.runningTurns.set(sessionId, turn);
     entry.activeRunId = runState?.runId ?? null;
