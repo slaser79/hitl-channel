@@ -46,10 +46,34 @@ export const DAEMON_PEER_ORCHESTRATION_ORDERS = [
   "`get_phone_run` inspects a dispatched run's status and output.",
 ].join(" ");
 
+// SPEC-HITL-APP-10841 Phase 1 — unified phone-first GenUI presentation (D1),
+// parser-verified ```ui micro-cheatsheet, choices, and SPEC-10834 voice orders.
+// Composed into BOTH DAEMON_INSTRUCTIONS (agy/codex/hermes) and MCP_INSTRUCTIONS
+// (claude-code); kept <= 250 added tokens and harmonized with Issue #61's
+// E1_PRESENTATION_SENTENCE on reply_to_hitl.
+export const PHONE_PRESENTATION_AND_VOICE_ORDERS = [
+  'Phone UI (D1): Shaped answers (options, plan, status, steps, numbers, result): ONE ```ui card; short chat/social/code: plain words. Long write-ups/audits/specs: publish_report if listed (else View as report).',
+  "```ui",
+  '@title "Status"',
+  "root = Column(children=[c, d, r])",
+  "c = Card(children=[t, s])",
+  't = Text(text="OK", variant="h3")',
+  's = Embed(widget="widget-stat", data={label: "Pass", value: "3/3"})',
+  "d = Divider()",
+  "r = Row(children=[p, q])",
+  'p = Button(label="Go", variant="primary", onTap=reply("Go"))',
+  'q = Button(label="No", variant="secondary", onTap=reply("No"))',
+  "```",
+  'Text: "h3"|"body"|"caption"; Embed: "widget-stat"|"widget-table" (data={...}). Charts/forms: call_phone_tool("load_skill", {"name": "composable-ui"}).',
+  'Choices: End-of-turn: Button(..., onTap=reply("...")) in card; mid-turn interrupts: present_choices_to_hitl.',
+  "Voice: On [INTERACTION_MODE: voice], speak 1-3 plain sentences (no markdown, bullets, dashes, asterisks, tables, fences); if shaped, brief summary then one ```ui card.",
+].join("\n");
+
 export const DAEMON_INSTRUCTIONS = [
   PHONE_TOOL_STANDING_ORDERS,
   DAEMON_REPLY_ORDERS,
   DAEMON_PEER_ORCHESTRATION_ORDERS,
+  PHONE_PRESENTATION_AND_VOICE_ORDERS,
 ].join(" ");
 
 // Phase 3 (issue slaser79/hitl-app#4010) — final-reply ceremony for
@@ -80,4 +104,5 @@ export const MCP_INSTRUCTIONS = [
   "The sender_id indicates who sent the message (e.g., 'ceo', 'xo').",
   STANDING_ORDERS,
   WORKFLOW_DELEGATION_CEREMONY,
+  PHONE_PRESENTATION_AND_VOICE_ORDERS,
 ].join(" ");
