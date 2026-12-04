@@ -726,11 +726,139 @@ export async function processAttachments(
   return contentForNotification;
 }
 
+export type InteractionMode = "voice" | "text";
+
+const VOICE_MODE_DEFAULT_SESSION = "*";
+// SPEC-HITL-APP-10841 Phase 3 — per-(deviceKey, normalizedSessionId) voice loop state.
+// Owned in http_bridge so both channel and daemon modes share one source of truth.
+const voiceModeByDevice = new Map<string, Set<string>>();
+
+function normalizeInteractionMode(raw: unknown): InteractionMode | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "voice" || trimmed === "text") {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function normalizeVoiceSessionId(sessionId?: string | null): string | undefined {
+  if (typeof sessionId !== "string") return undefined;
+  const trimmed = sessionId.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeVoiceDeviceKey(deviceKey?: string | null): string | undefined {
+  if (typeof deviceKey !== "string") return undefined;
+  const trimmed = deviceKey.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractInboundSessionId(body: HitlMessage): string | undefined {
+  const raw =
+    (body as Record<string, unknown>).sessionId ??
+    (body as Record<string, unknown>).acpSessionId ??
+    body.metadata?.sessionId ??
+    body.metadata?.acpSessionId;
+  return normalizeVoiceSessionId(typeof raw === "string" ? raw : undefined);
+}
+
+export function setVoiceModeState(
+  deviceKey: string,
+  enabled: boolean,
+  sessionId?: string | null,
+): void {
+  const devKey = normalizeVoiceDeviceKey(deviceKey);
+  if (!devKey) return;
+  const normSid = normalizeVoiceSessionId(sessionId);
+
+  if (enabled) {
+    let sessions = voiceModeByDevice.get(devKey);
+    if (!sessions) {
+      sessions = new Set<string>();
+      voiceModeByDevice.set(devKey, sessions);
+    }
+    sessions.add(normSid ?? VOICE_MODE_DEFAULT_SESSION);
+    return;
+  }
+
+  clearVoiceModeForDevice(devKey, normSid);
+}
+
+export function clearVoiceModeForDevice(
+  deviceKey: string,
+  sessionId?: string | null,
+): void {
+  const devKey = normalizeVoiceDeviceKey(deviceKey);
+  if (!devKey) return;
+  const normSid = normalizeVoiceSessionId(sessionId);
+  if (!normSid) {
+    voiceModeByDevice.delete(devKey);
+    return;
+  }
+  const sessions = voiceModeByDevice.get(devKey);
+  if (!sessions) return;
+  sessions.delete(normSid);
+  sessions.delete(VOICE_MODE_DEFAULT_SESSION);
+  if (sessions.size === 0) {
+    voiceModeByDevice.delete(devKey);
+  }
+}
+
+function clearVoiceModeDefaultForDevice(deviceKey: string): void {
+  const devKey = normalizeVoiceDeviceKey(deviceKey);
+  if (!devKey) return;
+  const sessions = voiceModeByDevice.get(devKey);
+  if (!sessions) return;
+  sessions.delete(VOICE_MODE_DEFAULT_SESSION);
+  if (sessions.size === 0) {
+    voiceModeByDevice.delete(devKey);
+  }
+}
+
+function deviceHasVoiceForSession(
+  sessions: Set<string>,
+  normalizedSessionId?: string,
+): boolean {
+  if (sessions.size === 0) return false;
+  if (normalizedSessionId === undefined) {
+    return true;
+  }
+  return (
+    sessions.has(normalizedSessionId) ||
+    sessions.has(VOICE_MODE_DEFAULT_SESSION)
+  );
+}
+
+export function isVoiceModeActive(
+  sessionId?: string,
+  deviceKey?: string,
+): boolean {
+  const normSid = normalizeVoiceSessionId(sessionId);
+  const devKey = normalizeVoiceDeviceKey(deviceKey);
+  if (devKey !== undefined) {
+    const sessions = voiceModeByDevice.get(devKey);
+    if (!sessions) return false;
+    return deviceHasVoiceForSession(sessions, normSid);
+  }
+  for (const sessions of voiceModeByDevice.values()) {
+    if (deviceHasVoiceForSession(sessions, normSid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resetVoiceModeStateForTests(): void {
+  voiceModeByDevice.clear();
+}
+
 export interface InboundMessage {
   text: string;
   attachments?: HitlAttachment[];
   meta: Record<string, unknown>;
   senderDeviceId?: string;
+  senderDeviceKey?: string;
 }
 
 const INTERACTIVE_CONTROL_FRAMES = new Set([
@@ -823,6 +951,12 @@ export function normalizeInboundPayload(body: HitlMessage): NormalizedInbound {
           body.metadata.option_id.trim().length > 0
         ? body.metadata.option_id.trim()
         : undefined;
+  const interactionMode =
+    normalizeInteractionMode(body.interaction_mode) ??
+    normalizeInteractionMode(body.metadata?.interaction_mode) ??
+    (body.voice_mode === true || body.metadata?.voice_mode === true
+      ? "voice"
+      : undefined);
 
   // The phone client flattens response metadata into the top-level
   // envelope. Keep accepting the legacy nested shape while
@@ -847,6 +981,7 @@ export function normalizeInboundPayload(body: HitlMessage): NormalizedInbound {
   const isEmpty = !rawMessage.trim() && (!attachments || attachments.length === 0);
 
   const extraMeta: Record<string, unknown> = { ...(metadata ?? {}) };
+  delete extraMeta.interaction_mode;
   if (extraMeta.batch_id && !extraMeta.request_id) {
     extraMeta.request_id = extraMeta.batch_id;
   }
@@ -888,6 +1023,7 @@ export function normalizeInboundPayload(body: HitlMessage): NormalizedInbound {
     ...extraMeta,
     ...(choicesId ? { choices_id: choicesId } : {}),
     ...(optionId ? { option_id: optionId } : {}),
+    ...(interactionMode ? { interaction_mode: interactionMode } : {}),
   };
 
   return {
@@ -984,6 +1120,7 @@ export function startHttpBridge(
     replyBuffer.configurePersistence({ instanceId: opts.replyOutboxInstanceId });
   } else {
     replyBuffer.resetInMemory();
+    voiceModeByDevice.clear();
   }
   const port =
     opts?.port !== undefined
@@ -1012,7 +1149,20 @@ export function startHttpBridge(
             input.text,
             input.attachments,
           );
-          await sendChannelNotification(target, contentForNotification, input.meta);
+          const deviceKey = input.senderDeviceKey ?? input.senderDeviceId;
+          const explicitMode = normalizeInteractionMode(input.meta.interaction_mode);
+          const voiceActive =
+            explicitMode === "voice" ||
+            (explicitMode !== "text" &&
+              isVoiceModeActive(undefined, deviceKey));
+          const notificationMeta = voiceActive
+            ? { ...input.meta, interaction_mode: "voice" }
+            : input.meta;
+          await sendChannelNotification(
+            target,
+            contentForNotification,
+            notificationMeta,
+          );
         },
         async onPairingCode(code) {
           await sendChannelNotification(
@@ -1175,11 +1325,23 @@ export function startHttpBridge(
             }
 
             const tokenHash = authResult.tokenHash;
+            const effectiveDeviceKey = authResult.deviceKey ?? tokenHash;
+            const inboundSessionId = extractInboundSessionId(body);
             if (authResult.deviceKey) {
               replyBuffer.touchDevice(authResult.deviceKey);
             }
             if (tokenHash) {
               touchClientInteraction(tokenHash, new Date().toISOString());
+            }
+            if (
+              normalized.meta.interaction_mode === "text" &&
+              effectiveDeviceKey
+            ) {
+              if (!isDaemon || inboundSessionId) {
+                clearVoiceModeForDevice(effectiveDeviceKey, inboundSessionId);
+              } else {
+                clearVoiceModeDefaultForDevice(effectiveDeviceKey);
+              }
             }
 
             const inboundRes = await handlers.onInbound({
@@ -1187,11 +1349,23 @@ export function startHttpBridge(
               attachments: normalized.attachments,
               meta: normalized.meta,
               ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
+              ...(effectiveDeviceKey ? { senderDeviceKey: effectiveDeviceKey } : {}),
             });
             evictChannelSettledChoice(isDaemon, normalized);
             const acpSessionId = isDaemon
               ? (inboundRes?.acpSessionId ?? null)
               : undefined;
+            if (
+              normalized.meta.interaction_mode === "text" &&
+              effectiveDeviceKey &&
+              isDaemon
+            ) {
+              if (acpSessionId) {
+                clearVoiceModeForDevice(effectiveDeviceKey, acpSessionId);
+              } else if (!inboundSessionId) {
+                clearVoiceModeForDevice(effectiveDeviceKey);
+              }
+            }
 
             emitInboundAudit(normalized, {
               instanceId: process.env.HITL_INSTANCE_ID ?? "unknown",
@@ -1259,7 +1433,20 @@ export function startHttpBridge(
         }
       },
       close(ws) {
-        clients.delete(ws as unknown as HitlWebSocket);
+        const typedWs = ws as unknown as HitlWebSocket;
+        clients.delete(typedWs);
+        const deviceKey =
+          getClientDeviceKey(typedWs) ?? typedWs.data?.tokenHash ?? "unknown";
+        const otherVoiceSocketOpen = Array.from(clients).some(
+          (other) =>
+            other.readyState === 1 &&
+            other.data?.voiceModeSet === true &&
+            (getClientDeviceKey(other) ?? other.data?.tokenHash ?? "unknown") ===
+              deviceKey,
+        );
+        if (!otherVoiceSocketOpen) {
+          clearVoiceModeForDevice(deviceKey);
+        }
         process.stderr.write(`[hitl-channel] Client disconnected (${clients.size} total)\n`);
       },
       message(ws, raw) {
@@ -1302,6 +1489,29 @@ export function startHttpBridge(
                 );
               });
             }
+            return;
+          }
+          if (frameType === "session_voice_mode") {
+            const enabled = (data as { enabled?: unknown }).enabled;
+            if (typeof enabled !== "boolean") {
+              process.stderr.write(
+                `[hitl-channel] WARN session_voice_mode missing/non-boolean enabled — dropped\n`,
+              );
+              return;
+            }
+            const rawSessionId =
+              typeof (data as { sessionId?: unknown }).sessionId === "string"
+                ? (data as { sessionId?: string }).sessionId
+                : typeof (data as { acpSessionId?: unknown }).acpSessionId === "string"
+                  ? (data as { acpSessionId?: string }).acpSessionId
+                  : undefined;
+            const effectiveDeviceKey = deviceKey ?? senderDeviceId;
+            setVoiceModeState(effectiveDeviceKey, enabled, rawSessionId);
+            typedWs.data.voiceModeSet = isVoiceModeActive(
+              undefined,
+              effectiveDeviceKey,
+            );
+            typedWs.data.lastInteractionAt = nowIso;
             return;
           }
           if (
@@ -1499,18 +1709,45 @@ export function startHttpBridge(
           const normalized = normalizeInboundPayload(data);
           if (!normalized.isEmpty) {
             typedWs.data.lastInteractionAt = nowIso;
+            const effectiveDeviceKey = deviceKey ?? senderDeviceId;
+            const inboundSessionId = extractInboundSessionId(data);
+            if (normalized.meta.interaction_mode === "text") {
+              if (!isDaemon || inboundSessionId) {
+                clearVoiceModeForDevice(effectiveDeviceKey, inboundSessionId);
+              } else {
+                clearVoiceModeDefaultForDevice(effectiveDeviceKey);
+              }
+              typedWs.data.voiceModeSet = isVoiceModeActive(
+                undefined,
+                effectiveDeviceKey,
+              );
+            }
             void handlers
               .onInbound({
                 text: normalized.text,
                 attachments: normalized.attachments,
                 meta: normalized.meta,
                 ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
+                ...(effectiveDeviceKey ? { senderDeviceKey: effectiveDeviceKey } : {}),
               })
               .then((inboundRes) => {
                 evictChannelSettledChoice(isDaemon, normalized);
                 const acpSessionId = isDaemon
                   ? (inboundRes?.acpSessionId ?? null)
                   : undefined;
+                if (normalized.meta.interaction_mode === "text" && isDaemon) {
+                  if (acpSessionId) {
+                    clearVoiceModeForDevice(effectiveDeviceKey, acpSessionId);
+                  } else if (!inboundSessionId) {
+                    clearVoiceModeForDevice(effectiveDeviceKey);
+                  }
+                  if (typedWs.data) {
+                    typedWs.data.voiceModeSet = isVoiceModeActive(
+                      undefined,
+                      effectiveDeviceKey,
+                    );
+                  }
+                }
                 emitInboundAudit(normalized, {
                   instanceId: process.env.HITL_INSTANCE_ID ?? "unknown",
                   deviceId: senderDeviceId,

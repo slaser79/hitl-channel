@@ -25,7 +25,9 @@ import { appendAudit, sha256Hex, stableStringify } from "./audit.js";
 import {
   broadcastReply,
   broadcastToCapable,
+  clearVoiceModeForDevice,
   deliverChoicesFrame,
+  isVoiceModeActive,
   processAttachments,
   replyBuffer,
   sendControlToClient,
@@ -35,6 +37,7 @@ import {
   type InboundMessage,
 } from "./http_bridge.js";
 import { DAEMON_INSTRUCTIONS } from "./mcp_instructions.js";
+import { prependVoiceModePrefix } from "./notification.js";
 import { WorkerOutbox } from "./reply_buffer.js";
 import type {
   ChannelModelInfo,
@@ -4554,15 +4557,26 @@ export class AcpSessionManager {
     }
 
     const { images, nonImages } = this.partitionAttachments(input.attachments);
+    const steerSessionId = initialTurn?.sessionId ?? this.activeSessionId;
     let promptBlocks: AcpContentBlock[];
     if (nonImages.length === 0) {
-      promptBlocks = this.composePromptBlocks(input.text, images);
+      const promptText = this.applyInteractiveVoiceMode(
+        input.text,
+        input,
+        steerSessionId,
+      );
+      promptBlocks = this.composePromptBlocks(promptText, images);
     } else {
       this.steerPrepInFlight = true;
       try {
-        const promptText = await this.processAttachmentsFn(
+        const rawPromptText = await this.processAttachmentsFn(
           input.text,
           nonImages,
+        );
+        const promptText = this.applyInteractiveVoiceMode(
+          rawPromptText,
+          input,
+          steerSessionId,
         );
         promptBlocks = this.composePromptBlocks(promptText, images);
       } catch (err) {
@@ -4793,7 +4807,8 @@ export class AcpSessionManager {
     let promptBlocks: AcpContentBlock[];
     try {
       promptBlocks =
-        item.prebuiltPromptBlocks ?? (await this.buildPromptBlocks(item.input));
+        item.prebuiltPromptBlocks ??
+        (await this.buildPromptBlocks(item.input, sessionId));
     } catch (err) {
       this.turnBusy = false;
       this.cancelRequestedBeforeTurn = false;
@@ -5177,14 +5192,41 @@ export class AcpSessionManager {
     return blocks;
   }
 
+  private applyInteractiveVoiceMode(
+    promptText: string,
+    input: InboundMessage,
+    acpSessionId?: string | null,
+  ): string {
+    const effectiveSessionId = acpSessionId ?? this.activeSessionId ?? undefined;
+    const deviceKey = input.senderDeviceKey ?? input.senderDeviceId;
+    const rawMode =
+      typeof input.meta.interaction_mode === "string"
+        ? input.meta.interaction_mode.trim().toLowerCase()
+        : undefined;
+    if (rawMode === "text" && deviceKey) {
+      clearVoiceModeForDevice(deviceKey, effectiveSessionId);
+    }
+    const voiceActive =
+      rawMode === "voice" ||
+      (rawMode !== "text" &&
+        isVoiceModeActive(effectiveSessionId, deviceKey));
+    return voiceActive ? prependVoiceModePrefix(promptText) : promptText;
+  }
+
   private async buildPromptBlocks(
     input: InboundMessage,
+    acpSessionId?: string | null,
   ): Promise<AcpContentBlock[]> {
     const { images, nonImages } = this.partitionAttachments(input.attachments);
-    const promptText =
+    const rawPromptText =
       nonImages.length > 0
         ? await this.processAttachmentsFn(input.text, nonImages)
         : input.text;
+    const promptText = this.applyInteractiveVoiceMode(
+      rawPromptText,
+      input,
+      acpSessionId,
+    );
     return this.composePromptBlocks(promptText, images);
   }
 
@@ -6278,7 +6320,13 @@ export class AcpSessionManager {
       typeof frame.message_hop === "number"
         ? ` message_hop="${frame.message_hop}"`
         : "";
-    const wakeEnvelope = `<phone_agent_event event_id="${eventId}" run_id="${frame.run_id}" status="${frame.status}"${senderAttr}${nameAttr}${hopAttr}>\n${bodyText}\n</phone_agent_event>`;
+    const rawWakeEnvelope = `<phone_agent_event event_id="${eventId}" run_id="${frame.run_id}" status="${frame.status}"${senderAttr}${nameAttr}${hopAttr}>\n${bodyText}\n</phone_agent_event>`;
+    const wakeEnvelope =
+      !this.isWorkerSession(acpSessionId) &&
+      acpSessionId === this.activeSessionId &&
+      isVoiceModeActive(acpSessionId)
+        ? prependVoiceModePrefix(rawWakeEnvelope)
+        : rawWakeEnvelope;
 
     await this.queueTurnForSession(acpSessionId, wakeEnvelope, {
       runId: ctx?.runId,
@@ -6341,7 +6389,10 @@ export class AcpSessionManager {
     if (q.length === 0) this.sessionQueues.delete(acpSessionId);
     try {
       const client = await this.ensureClient();
-      const blocks: AcpContentBlock[] = [{ type: "text", text: next.prompt }];
+      const promptText = isVoiceModeActive(acpSessionId)
+        ? prependVoiceModePrefix(next.prompt)
+        : next.prompt;
+      const blocks: AcpContentBlock[] = [{ type: "text", text: promptText }];
       const turn = this.createRunningTurn({
         turnId: `iturn-${this.nowMs()}-${++this.turnSeq}`,
         sessionId: acpSessionId,

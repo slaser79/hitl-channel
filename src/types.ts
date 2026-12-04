@@ -23,6 +23,8 @@ export interface HitlMessage {
   option_id?: string;
   selections?: string[];
   timestamp?: string;
+  interaction_mode?: string;
+  voice_mode?: boolean;
 }
 
 export interface ChannelMeta {
@@ -304,6 +306,13 @@ export interface SessionSetModelFrame {
   sessionId?: string;
   modelId: string;
   requestId?: string;
+}
+
+export interface SessionVoiceModeFrame {
+  type: "session_voice_mode";
+  enabled: boolean;
+  sessionId?: string;
+  acpSessionId?: string;
 }
 
 export type ChannelSlashCommandSource = "host" | "daemon";
