@@ -443,7 +443,15 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
       await waitFor(() => prompts.length === 5);
       expect(prompts[4]!.text).toBe("Device B text turn");
 
-      // (b1) handlePhoneRunWake on ACTIVE session (sess-1) with voice mode ON -> prefixed ONCE
+      // Inbound user turn WITHOUT device identity also must NOT inherit Device A's voice mode
+      await handlers.onInbound({
+        text: "Unidentified device turn",
+        meta: {},
+      });
+      await waitFor(() => prompts.length === 6);
+      expect(prompts[5]!.text).toBe("Unidentified device turn");
+
+      // (b1) handlePhoneRunWake on ACTIVE session (sess-1) with voice mode ON for dev-A -> prefixed ONCE
       const ackFrames: Array<Record<string, unknown>> = [];
       const mockWs: HitlWebSocket = {
         readyState: 1,
@@ -457,6 +465,29 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
           return raw.length;
         },
       };
+      const mockWsB: HitlWebSocket = {
+        readyState: 1,
+        data: {
+          tokenHash: "dev-B",
+          deviceKey: "dev-B",
+          features: new Set(["peer_orchestration"]),
+        },
+        send: () => 1,
+      };
+
+      // Wake from Device B (not in voice mode) on active sess-1 does NOT inherit Device A's voice mode
+      await handlers.onControlFrame!(mockWsB, {
+        type: "phone_run_wake",
+        event_id: "wake-active-devB",
+        run_id: "child-run-b1",
+        acp_session_id: "sess-1",
+        status: "completed",
+        output: "Device B active wake",
+      });
+      await waitFor(() => prompts.length === 7);
+      expect(prompts[6]!.sessionId).toBe("sess-1");
+      expect(prompts[6]!.text.startsWith("<phone_agent_event")).toBe(true);
+      expect(prompts[6]!.text).not.toContain("[INTERACTION_MODE: voice]");
 
       await handlers.onControlFrame!(mockWs, {
         type: "phone_run_wake",
@@ -466,14 +497,14 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
         status: "completed",
         output: "Research finished",
       });
-      await waitFor(() => prompts.length === 6);
-      expect(prompts[5]!.sessionId).toBe("sess-1");
-      expect(prompts[5]!.text.startsWith("[INTERACTION_MODE: voice]\n<phone_agent_event")).toBe(
+      await waitFor(() => prompts.length === 8);
+      expect(prompts[7]!.sessionId).toBe("sess-1");
+      expect(prompts[7]!.text.startsWith("[INTERACTION_MODE: voice]\n<phone_agent_event")).toBe(
         true,
       );
-      expect(prompts[5]!.text).toContain("Research finished");
+      expect(prompts[7]!.text).toContain("Research finished");
       expect(
-        prompts[5]!.text.split("[INTERACTION_MODE: voice]").length - 1,
+        prompts[7]!.text.split("[INTERACTION_MODE: voice]").length - 1,
       ).toBe(1);
       expect(
         ackFrames.some(
@@ -491,10 +522,10 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
         status: "completed",
         output: "Silent research finished",
       });
-      await waitFor(() => prompts.length === 7);
-      expect(prompts[6]!.sessionId).toBe("sess-1");
-      expect(prompts[6]!.text.startsWith("<phone_agent_event")).toBe(true);
-      expect(prompts[6]!.text).not.toContain("[INTERACTION_MODE: voice]");
+      await waitFor(() => prompts.length === 9);
+      expect(prompts[8]!.sessionId).toBe("sess-1");
+      expect(prompts[8]!.text.startsWith("<phone_agent_event")).toBe(true);
+      expect(prompts[8]!.text).not.toContain("[INTERACTION_MODE: voice]");
 
       // (c) Create sess-2 so sess-1 becomes a NON-ACTIVE interactive session, then test drainInteractiveSessionQueue
       await handlers.onInbound({ text: "/new", meta: {} });
@@ -504,11 +535,25 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
         senderDeviceId: "dev-A",
         senderDeviceKey: "dev-A",
       });
-      await waitFor(() => prompts.length === 8);
-      expect(prompts[7]!.sessionId).toBe("sess-2");
+      await waitFor(() => prompts.length === 10);
+      expect(prompts[9]!.sessionId).toBe("sess-2");
 
-      // Enable voice mode specifically for non-active sess-1
+      // Enable voice mode specifically for non-active sess-1 on dev-A
       setVoiceModeState("dev-A", true, "sess-1");
+      // Wake from dev-B (not in voice mode) on non-active sess-1 stays plain
+      await handlers.onControlFrame!(mockWsB, {
+        type: "phone_run_wake",
+        event_id: "wake-nonactive-devB",
+        run_id: "child-run-b2",
+        acp_session_id: "sess-1",
+        status: "completed",
+        output: "Device B non-active wake",
+      });
+      await waitFor(() => prompts.length === 11);
+      expect(prompts[10]!.sessionId).toBe("sess-1");
+      expect(prompts[10]!.text.startsWith("<phone_agent_event")).toBe(true);
+      expect(prompts[10]!.text).not.toContain("[INTERACTION_MODE: voice]");
+
       await handlers.onControlFrame!(mockWs, {
         type: "phone_run_wake",
         event_id: "wake-nonactive-voice",
@@ -517,14 +562,14 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
         status: "completed",
         output: "Background interactive wake with voice",
       });
-      await waitFor(() => prompts.length === 9);
-      expect(prompts[8]!.sessionId).toBe("sess-1");
+      await waitFor(() => prompts.length === 12);
+      expect(prompts[11]!.sessionId).toBe("sess-1");
       expect(
-        prompts[8]!.text.startsWith(
+        prompts[11]!.text.startsWith(
           "[INTERACTION_MODE: voice]\n<phone_agent_event",
         ),
       ).toBe(true);
-      expect(prompts[8]!.text).toContain("Background interactive wake with voice");
+      expect(prompts[11]!.text).toContain("Background interactive wake with voice");
 
       // Non-active interactive session wake-up with voice OFF -> no prefix
       setVoiceModeState("dev-A", false, "sess-1");
@@ -536,10 +581,10 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
         status: "completed",
         output: "Background interactive wake without voice",
       });
-      await waitFor(() => prompts.length === 10);
-      expect(prompts[9]!.sessionId).toBe("sess-1");
-      expect(prompts[9]!.text.startsWith("<phone_agent_event")).toBe(true);
-      expect(prompts[9]!.text).not.toContain("[INTERACTION_MODE: voice]");
+      await waitFor(() => prompts.length === 13);
+      expect(prompts[12]!.sessionId).toBe("sess-1");
+      expect(prompts[12]!.text.startsWith("<phone_agent_event")).toBe(true);
+      expect(prompts[12]!.text).not.toContain("[INTERACTION_MODE: voice]");
 
       // (d) Team Channel worker sessions MUST NEVER receive [INTERACTION_MODE: voice]
       // even when wildcard voice mode is active on a connected interactive device!
@@ -553,10 +598,10 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
         dispatch_depth: 1,
         message_hop: 0,
       });
-      await waitFor(() => prompts.length === 11);
-      const workerSessionId = prompts[10]!.sessionId;
-      expect(prompts[10]!.text).toBe("Team channel task");
-      expect(prompts[10]!.text).not.toContain("[INTERACTION_MODE: voice]");
+      await waitFor(() => prompts.length === 14);
+      const workerSessionId = prompts[13]!.sessionId;
+      expect(prompts[13]!.text).toBe("Team channel task");
+      expect(prompts[13]!.text).not.toContain("[INTERACTION_MODE: voice]");
 
       // Follow-up phone_run_wake targeting the worker session ALSO must NOT get voice prefix
       await handlers.onControlFrame!(mockWs, {
@@ -567,10 +612,10 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
         status: "completed",
         output: "Worker subagent done",
       });
-      await waitFor(() => prompts.length === 12);
-      expect(prompts[11]!.sessionId).toBe(workerSessionId);
-      expect(prompts[11]!.text.startsWith("<phone_agent_event")).toBe(true);
-      expect(prompts[11]!.text).not.toContain("[INTERACTION_MODE: voice]");
+      await waitFor(() => prompts.length === 15);
+      expect(prompts[14]!.sessionId).toBe(workerSessionId);
+      expect(prompts[14]!.text.startsWith("<phone_agent_event")).toBe(true);
+      expect(prompts[14]!.text).not.toContain("[INTERACTION_MODE: voice]");
 
       // Explicit interaction_mode: "text" in daemon mode clears only sender's session voice state
       resetVoiceModeStateForTests();
@@ -582,9 +627,9 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
         senderDeviceId: "dev-A",
         senderDeviceKey: "dev-A",
       });
-      await waitFor(() => prompts.length === 13);
-      expect(prompts[12]!.sessionId).toBe("sess-2");
-      expect(prompts[12]!.text).toBe("Device A exits voice");
+      await waitFor(() => prompts.length === 16);
+      expect(prompts[15]!.sessionId).toBe("sess-2");
+      expect(prompts[15]!.text).toBe("Device A exits voice");
       expect(isVoiceModeActive("sess-2", "dev-A")).toBe(false);
       expect(isVoiceModeActive("sess-2", "dev-B")).toBe(true);
     });

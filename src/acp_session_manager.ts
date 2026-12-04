@@ -27,6 +27,7 @@ import {
   broadcastToCapable,
   clearVoiceModeForDevice,
   deliverChoicesFrame,
+  getClientDeviceKey,
   isVoiceModeActive,
   processAttachments,
   replyBuffer,
@@ -977,6 +978,7 @@ interface QueuedSessionTurn {
   prompt: string;
   runId?: string;
   isFollowUp?: boolean;
+  deviceKey?: string;
 }
 
 interface WorkerRunState {
@@ -5206,10 +5208,13 @@ export class AcpSessionManager {
     if (rawMode === "text" && deviceKey) {
       clearVoiceModeForDevice(deviceKey, effectiveSessionId);
     }
+    const isPhoneWake = input.meta.type === "phone_run_wake";
     const voiceActive =
       rawMode === "voice" ||
       (rawMode !== "text" &&
-        isVoiceModeActive(effectiveSessionId, deviceKey));
+        (deviceKey
+          ? isVoiceModeActive(effectiveSessionId, deviceKey)
+          : isPhoneWake && isVoiceModeActive(effectiveSessionId)));
     return voiceActive ? prependVoiceModePrefix(promptText) : promptText;
   }
 
@@ -6320,17 +6325,20 @@ export class AcpSessionManager {
       typeof frame.message_hop === "number"
         ? ` message_hop="${frame.message_hop}"`
         : "";
+    const wakeDeviceKey =
+      getClientDeviceKey(ws) ?? this.getSessionDeviceId(acpSessionId);
     const rawWakeEnvelope = `<phone_agent_event event_id="${eventId}" run_id="${frame.run_id}" status="${frame.status}"${senderAttr}${nameAttr}${hopAttr}>\n${bodyText}\n</phone_agent_event>`;
     const wakeEnvelope =
       !this.isWorkerSession(acpSessionId) &&
       acpSessionId === this.activeSessionId &&
-      isVoiceModeActive(acpSessionId)
+      isVoiceModeActive(acpSessionId, wakeDeviceKey)
         ? prependVoiceModePrefix(rawWakeEnvelope)
         : rawWakeEnvelope;
 
     await this.queueTurnForSession(acpSessionId, wakeEnvelope, {
       runId: ctx?.runId,
       isFollowUp: true,
+      ...(wakeDeviceKey ? { deviceKey: wakeDeviceKey } : {}),
     });
 
     this.sendHostRunAck(ws, {
@@ -6343,7 +6351,7 @@ export class AcpSessionManager {
   async queueTurnForSession(
     acpSessionId: string,
     promptText: string,
-    opts?: { runId?: string; isFollowUp?: boolean },
+    opts?: { runId?: string; isFollowUp?: boolean; deviceKey?: string },
   ): Promise<void> {
     if (this.shuttingDown) return;
 
@@ -6352,12 +6360,18 @@ export class AcpSessionManager {
         await this.handleInbound({
           text: promptText,
           meta: { sender_id: "phone_agent", type: "phone_run_wake" },
+          ...(opts?.deviceKey ? { senderDeviceKey: opts.deviceKey } : {}),
         });
         return;
       }
       // Non-active interactive session: queue onto sessionQueues & execute on primary client
       const q = this.sessionQueues.get(acpSessionId) ?? [];
-      q.push({ prompt: promptText, runId: opts?.runId, isFollowUp: opts?.isFollowUp });
+      q.push({
+        prompt: promptText,
+        runId: opts?.runId,
+        isFollowUp: opts?.isFollowUp,
+        ...(opts?.deviceKey ? { deviceKey: opts.deviceKey } : {}),
+      });
       this.sessionQueues.set(acpSessionId, q);
       if (!this.runningTurns.has(acpSessionId)) {
         void this.drainInteractiveSessionQueue(acpSessionId);
@@ -6389,7 +6403,12 @@ export class AcpSessionManager {
     if (q.length === 0) this.sessionQueues.delete(acpSessionId);
     try {
       const client = await this.ensureClient();
-      const promptText = isVoiceModeActive(acpSessionId)
+      const wakeDeviceKey =
+        next.deviceKey ?? this.getSessionDeviceId(acpSessionId);
+      const shouldPrependVoice =
+        !this.isWorkerSession(acpSessionId) &&
+        isVoiceModeActive(acpSessionId, wakeDeviceKey);
+      const promptText = shouldPrependVoice
         ? prependVoiceModePrefix(next.prompt)
         : next.prompt;
       const blocks: AcpContentBlock[] = [{ type: "text", text: promptText }];

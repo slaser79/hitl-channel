@@ -1154,6 +1154,7 @@ export function startHttpBridge(
           const voiceActive =
             explicitMode === "voice" ||
             (explicitMode !== "text" &&
+              Boolean(deviceKey) &&
               isVoiceModeActive(undefined, deviceKey));
           const notificationMeta = voiceActive
             ? { ...input.meta, interaction_mode: "voice" }
@@ -1507,10 +1508,9 @@ export function startHttpBridge(
                   : undefined;
             const effectiveDeviceKey = deviceKey ?? senderDeviceId;
             setVoiceModeState(effectiveDeviceKey, enabled, rawSessionId);
-            typedWs.data.voiceModeSet = isVoiceModeActive(
-              undefined,
-              effectiveDeviceKey,
-            );
+            typedWs.data.voiceModeSet =
+              Boolean(effectiveDeviceKey) &&
+              isVoiceModeActive(undefined, effectiveDeviceKey);
             typedWs.data.lastInteractionAt = nowIso;
             return;
           }
@@ -1717,10 +1717,9 @@ export function startHttpBridge(
               } else {
                 clearVoiceModeDefaultForDevice(effectiveDeviceKey);
               }
-              typedWs.data.voiceModeSet = isVoiceModeActive(
-                undefined,
-                effectiveDeviceKey,
-              );
+              typedWs.data.voiceModeSet =
+                Boolean(effectiveDeviceKey) &&
+                isVoiceModeActive(undefined, effectiveDeviceKey);
             }
             void handlers
               .onInbound({
@@ -1742,10 +1741,9 @@ export function startHttpBridge(
                     clearVoiceModeForDevice(effectiveDeviceKey);
                   }
                   if (typedWs.data) {
-                    typedWs.data.voiceModeSet = isVoiceModeActive(
-                      undefined,
-                      effectiveDeviceKey,
-                    );
+                    typedWs.data.voiceModeSet =
+                      Boolean(effectiveDeviceKey) &&
+                      isVoiceModeActive(undefined, effectiveDeviceKey);
                   }
                 }
                 emitInboundAudit(normalized, {
