@@ -804,4 +804,119 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
     expect(completed.attachments![0]!.kind).toBe("report");
     expect(replyBuffer.peek()).toEqual([]);
   });
+
+  it("AV6d (cancel safety): flushes accumulated report card + attachment before emitting cancelled terminal frame", async () => {
+    const dir = mkdtempSync(join(process.env.HOME!, "hitl-rpt-worker-cancel-"));
+    const prevChannelHome = process.env.HITL_CHANNEL_HOME;
+    process.env.HITL_CHANNEL_HOME = join(dir, "channels");
+    cleanups.push(() => {
+      if (prevChannelHome !== undefined) {
+        process.env.HITL_CHANNEL_HOME = prevChannelHome;
+      } else {
+        delete process.env.HITL_CHANNEL_HOME;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const capableFrames: Array<{ feature: string; frame: Record<string, unknown> }> = [];
+    let workerSid = "";
+    let callWorkerMcp:
+      | ((name: string, args: Record<string, unknown>) => Promise<unknown>)
+      | null = null;
+
+    const manager = new AcpSessionManager({
+      harness: "agy",
+      defaultCwd: dir,
+      mcpUrl: "http://127.0.0.1:0/mcp",
+      mcpToken: "tok",
+      instanceId: "inst-worker-cancel",
+      transportFactory: () =>
+        createFakeAcpTransport(async (msg, emit) => {
+          if (msg.method === "initialize") {
+            emit({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: 1, agentCapabilities: {} },
+            });
+          } else if (msg.method === "session/new") {
+            workerSid = "wsess-cancel-1";
+            emit({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { sessionId: workerSid },
+            });
+          } else if (msg.method === "session/prompt") {
+            await callWorkerMcp!("publish_report", {
+              title: "Partial Audit",
+              summary: "Published before cancellation.",
+              markdown: "# Partial Audit\nCaptured safely.",
+            });
+            emit({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { stopReason: "cancelled" },
+            });
+          }
+        }),
+      broadcastToCapableFn: (feature, frame) => {
+        capableFrames.push({ feature, frame });
+        return 1;
+      },
+    });
+    cleanups.push(() => manager.shutdown());
+
+    callWorkerMcp = async (name, args) => {
+      const { callHandler } = makeMcpServer("daemon", {
+        requestAcpSessionId: workerSid,
+        onWorkerReply: (sid, text, atts) => manager.handleWorkerReplyTool(sid, text, atts),
+        onReplySent: (sid) => manager.onReplySent(sid),
+      });
+      return callHandler({
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+    };
+
+    const mockPeerWs: HitlWebSocket = {
+      readyState: 1,
+      data: {
+        tokenHash: "phone-1",
+        deviceKey: "phone-1",
+        features: new Set(["peer_orchestration"]),
+      },
+      send: () => 1,
+    };
+
+    await manager.getInboundHandlers().onControlFrame!(mockPeerWs, {
+      type: "host_run_start",
+      event_id: "start-cancel",
+      run_id: "wrun-cancel",
+      prompt: "Run cancellable report",
+      cwd: dir,
+      dispatch_depth: 1,
+      message_hop: 0,
+    });
+
+    await waitFor(() =>
+      capableFrames.some(
+        (c) =>
+          c.feature === "peer_orchestration" &&
+          c.frame.type === "host_run_event" &&
+          c.frame.run_id === "wrun-cancel" &&
+          c.frame.kind === "cancelled",
+      ),
+    );
+
+    const events = capableFrames
+      .map((c) => c.frame as unknown as HostRunEventFrame)
+      .filter((f) => f.type === "host_run_event" && f.run_id === "wrun-cancel");
+    const msgIdx = events.findIndex((e) => e.kind === "agent_message");
+    const cancelIdx = events.findIndex((e) => e.kind === "cancelled");
+    expect(msgIdx).toBeGreaterThanOrEqual(0);
+    expect(cancelIdx).toBeGreaterThan(msgIdx);
+    expect(events[msgIdx]!.text).toContain('@title "Partial Audit"');
+    expect(events[msgIdx]!.attachments?.length).toBe(1);
+    expect(events[msgIdx]!.attachments![0]!.kind).toBe("report");
+    expect(replyBuffer.peek()).toEqual([]);
+  });
 });

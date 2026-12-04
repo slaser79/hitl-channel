@@ -6401,6 +6401,36 @@ export class AcpSessionManager {
     }
   }
 
+  private flushAccumulatedWorkerReports(
+    runState: WorkerRunState,
+    acpSessionId: string,
+  ): void {
+    if (
+      runState.accumulatedReplyTexts.length === 0 &&
+      runState.accumulatedAttachments.length === 0
+    ) {
+      return;
+    }
+    const text = runState.accumulatedReplyTexts.join("\n\n");
+    const attachments =
+      runState.accumulatedAttachments.length > 0
+        ? [...runState.accumulatedAttachments]
+        : undefined;
+    runState.accumulatedReplyTexts = [];
+    runState.accumulatedAttachments = [];
+    this.emitWorkerEvent({
+      type: "host_run_event",
+      event_id: globalThis.crypto.randomUUID(),
+      run_id: runState.runId,
+      acp_session_id: acpSessionId,
+      kind: "agent_message",
+      pinned: false,
+      text,
+      ...(attachments ? { attachments } : {}),
+      ts: new Date(this.nowMs()).toISOString(),
+    });
+  }
+
   private async executeWorkerTurn(
     entry: WorkerSessionEntry,
     sessionId: string,
@@ -6440,6 +6470,7 @@ export class AcpSessionManager {
 
       if (turn.cancelledByCommand) {
         if (runState && !runState.terminalEmitted) {
+          this.flushAccumulatedWorkerReports(runState, activeSessionIdForEvent);
           runState.terminalEmitted = true;
           this.emitWorkerEvent({
             type: "host_run_event",
@@ -6522,9 +6553,8 @@ export class AcpSessionManager {
 
         if (isCancelled) {
           if (!runState.terminalEmitted) {
+            this.flushAccumulatedWorkerReports(runState, activeSessionIdForEvent);
             runState.terminalEmitted = true;
-            runState.accumulatedReplyTexts = [];
-            runState.accumulatedAttachments = [];
             this.emitWorkerEvent({
               type: "host_run_event",
               event_id: globalThis.crypto.randomUUID(),
@@ -6614,9 +6644,8 @@ export class AcpSessionManager {
         this.flushPendingTurnDelta(turn);
       }
       if (!clientForTurn.isClosed && !this.shuttingDown && runState && !runState.terminalEmitted) {
+        this.flushAccumulatedWorkerReports(runState, activeSessionIdForEvent);
         runState.terminalEmitted = true;
-        runState.accumulatedReplyTexts = [];
-        runState.accumulatedAttachments = [];
         this.emitWorkerEvent({
           type: "host_run_event",
           event_id: globalThis.crypto.randomUUID(),
