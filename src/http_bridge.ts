@@ -1489,14 +1489,13 @@ export function startHttpBridge(
         clients.delete(typedWs);
         const deviceKey =
           getClientDeviceKey(typedWs) ?? typedWs.data?.tokenHash ?? "unknown";
-        const otherVoiceSocketOpen = Array.from(clients).some(
+        const anotherOpenSocketForDevice = Array.from(clients).some(
           (other) =>
             other.readyState === 1 &&
-            other.data?.voiceModeSet === true &&
             (getClientDeviceKey(other) ?? other.data?.tokenHash ?? "unknown") ===
               deviceKey,
         );
-        if (!otherVoiceSocketOpen) {
+        if (!anotherOpenSocketForDevice) {
           clearVoiceModeForDevice(deviceKey);
         }
         process.stderr.write(`[hitl-channel] Client disconnected (${clients.size} total)\n`);
@@ -1559,9 +1558,6 @@ export function startHttpBridge(
                   : undefined;
             const effectiveDeviceKey = deviceKey ?? senderDeviceId;
             setVoiceModeState(effectiveDeviceKey, enabled, rawSessionId);
-            typedWs.data.voiceModeSet =
-              Boolean(effectiveDeviceKey) &&
-              isVoiceModeActive(undefined, effectiveDeviceKey);
             typedWs.data.lastInteractionAt = nowIso;
             return;
           }
@@ -1767,9 +1763,6 @@ export function startHttpBridge(
               (!isDaemon || inboundSessionId)
             ) {
               clearVoiceModeForDevice(effectiveDeviceKey, inboundSessionId);
-              typedWs.data.voiceModeSet =
-                Boolean(effectiveDeviceKey) &&
-                isVoiceModeActive(undefined, effectiveDeviceKey);
             }
             const voiceEpochBeforeInbound = getVoiceModeEpoch(effectiveDeviceKey);
             void handlers
@@ -1791,21 +1784,16 @@ export function startHttpBridge(
                 const acpSessionId = isDaemon
                   ? (inboundRes?.acpSessionId ?? null)
                   : undefined;
-                if (normalized.meta.interaction_mode === "text" && isDaemon) {
-                  if (
-                    getVoiceModeEpoch(effectiveDeviceKey) ===
+                if (
+                  normalized.meta.interaction_mode === "text" &&
+                  isDaemon &&
+                  getVoiceModeEpoch(effectiveDeviceKey) ===
                     voiceEpochBeforeInbound
-                  ) {
-                    if (acpSessionId) {
-                      clearVoiceModeForDevice(effectiveDeviceKey, acpSessionId);
-                    } else if (!inboundSessionId) {
-                      clearVoiceModeForDevice(effectiveDeviceKey);
-                    }
-                  }
-                  if (typedWs.data) {
-                    typedWs.data.voiceModeSet =
-                      Boolean(effectiveDeviceKey) &&
-                      isVoiceModeActive(undefined, effectiveDeviceKey);
+                ) {
+                  if (acpSessionId) {
+                    clearVoiceModeForDevice(effectiveDeviceKey, acpSessionId);
+                  } else if (!inboundSessionId) {
+                    clearVoiceModeForDevice(effectiveDeviceKey);
                   }
                 }
                 emitInboundAudit(normalized, {

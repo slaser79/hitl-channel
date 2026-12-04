@@ -5210,6 +5210,9 @@ export class AcpSessionManager {
     acpSessionId?: string | null,
   ): string {
     const effectiveSessionId = acpSessionId ?? this.activeSessionId ?? undefined;
+    if (effectiveSessionId && this.isWorkerSession(effectiveSessionId)) {
+      return promptText;
+    }
     const deviceKey = input.senderDeviceKey ?? input.senderDeviceId;
     const rawMode =
       typeof input.meta.interaction_mode === "string"
