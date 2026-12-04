@@ -4765,9 +4765,69 @@ export class AcpSessionManager {
       client.isClosed ||
       this.activeSessionId !== sessionId
     ) {
+      const cancelledWhilePreparing = this.cancelRequestedBeforeTurn;
       this.turnBusy = false;
       this.cancelRequestedBeforeTurn = false;
-      if (!this.shuttingDown && !client.isClosed) {
+      if (this.shuttingDown) {
+        return { acpSessionId: this.activeSessionId };
+      }
+      if (cancelledWhilePreparing) {
+        const targetMsgId =
+          extractWorkflowDelegationMessageId(item.input.text) ??
+          this.extractClientMessageId(item.input) ??
+          undefined;
+        const cancelReplyId = this.sendStandaloneReply(
+          "⏹ cancelled",
+          this.activeSessionId ?? sessionId,
+          targetMsgId,
+        );
+        this.emitTurnState({
+          sessionId: this.activeSessionId,
+          state: "idle",
+          finalReplyId: cancelReplyId,
+        });
+        if (this.client && !this.client.isClosed) {
+          void this.drainQueue();
+        }
+        return { acpSessionId: this.activeSessionId };
+      }
+      if (!client.isClosed && this.activeSessionId !== sessionId) {
+        // Active session changed while preparing prompt blocks; preserve the
+        // prepared payload and re-queue for the new active session cleanly.
+        this.queue.unshift({
+          ...item,
+          prebuiltPromptBlocks: promptBlocks,
+        });
+        if (!this.sessionOpInFlight && this.pendingPermissions.length === 0) {
+          void this.drainQueue();
+        } else {
+          this.emitTurnState({
+            sessionId: this.activeSessionId,
+            state: this.computeTurnStateValue(),
+            finalReplyId: null,
+          });
+        }
+        return { acpSessionId: this.activeSessionId };
+      }
+      if (!this.restartStopped) {
+        this.queue.unshift({
+          ...item,
+          prebuiltPromptBlocks: promptBlocks,
+        });
+        if (
+          this.client &&
+          !this.client.isClosed &&
+          !this.sessionOpInFlight &&
+          this.pendingPermissions.length === 0
+        ) {
+          void this.drainQueue();
+        }
+      } else {
+        this.sendStandaloneReply(
+          `Failed to prepare prompt for ${this.harness.name}: harness closed.`,
+          sessionId,
+          this.extractClientMessageId(item.input) ?? undefined,
+        );
         this.emitTurnState({
           sessionId: this.activeSessionId,
           state: "idle",

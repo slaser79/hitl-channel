@@ -1684,4 +1684,67 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
     expect(idxThird).toBeGreaterThan(idxQueued);
     expect(attachCalls).toBe(3);
   });
+
+  it("startTurn preserves and requeues prepared attachment turn onto new active session when activeSessionId changes mid-buildPromptBlocks", async () => {
+    let releaseAttach!: (val: string) => void;
+    let attachCalls = 0;
+    const prompted: Array<{ sessionId: string; text: string }> = [];
+
+    const h = createHarness({
+      processAttachmentsFn: async () => {
+        attachCalls++;
+        return new Promise<string>((resolve) => {
+          releaseAttach = resolve;
+        });
+      },
+      onOutbound: (msg, peer) => {
+        if (msg.method === "initialize") {
+          peer.emit({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: 1, agentCapabilities: {} },
+          });
+        } else if (msg.method === "session/new") {
+          peer.emit({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "s-orig" },
+          });
+        } else if (msg.method === "session/prompt") {
+          const p = msg.params as { sessionId: string; prompt: Array<{ text: string }> };
+          prompted.push({ sessionId: p.sessionId, text: p.prompt[0]!.text });
+          peer.emit({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      },
+    });
+
+    await h.handlers.onInbound({ text: "/new", meta: {} });
+    expect(h.manager.getStateSnapshot().activeSessionId).toBe("s-orig");
+
+    const turnPromise = h.handlers.onInbound({
+      text: "see shifted file",
+      attachments: [
+        { type: "file", media_type: "text/plain", data: "ZGF0YQ==", fileName: "shift.txt" },
+      ],
+      meta: {},
+    });
+    await waitFor(() => typeof releaseAttach === "function");
+
+    // Simulate activeSessionId changing while buildPromptBlocks is awaiting attachment I/O
+    (h.manager as any).activeSessionId = "s-switched";
+    releaseAttach("see shifted file\n\n[File: /tmp/shift.txt]");
+    await turnPromise;
+
+    await waitFor(() => prompted.length === 1);
+    await waitFor(() => !h.manager.getStateSnapshot().turnBusy);
+    expect(prompted).toEqual([
+      { sessionId: "s-switched", text: "see shifted file\n\n[File: /tmp/shift.txt]" },
+    ]);
+    expect(attachCalls).toBe(1);
+    expect(h.manager.getStateSnapshot().queueDepth).toBe(0);
+  });
 });
