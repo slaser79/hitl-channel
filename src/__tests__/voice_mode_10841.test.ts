@@ -856,5 +856,77 @@ describe("SPEC-HITL-APP-10841 Phase 3 — voice mode propagation, async wake-ups
       await waitFor(() => !isVoiceModeActive("sess-1", keyA));
       expect(isVoiceModeActive("sess-1")).toBe(false);
     });
+
+    it("preserves device wildcard voice state while opting out a single session to text", async () => {
+      const tokenA = `tok-wild-a-${crypto.randomUUID()}`;
+      const keyA = hashToken(tokenA);
+      await addToAllowlist(tokenA);
+      cleanups.push(async () => {
+        await removeFromAllowlist(tokenA);
+      });
+
+      const received: InboundMessage[] = [];
+      const server = startHttpBridge(
+        {
+          async onInbound(input) {
+            received.push(input);
+            return { acpSessionId: "sess-1" };
+          },
+          onPairingCode() {},
+        },
+        { port: 0, mode: "daemon" },
+      );
+      cleanups.push(() => server.stop(true));
+      const port = server.port!;
+
+      const wsA = await openWs(port, tokenA);
+      cleanups.push(() => wsA.close());
+
+      // Enable device-wide wildcard voice mode (no sessionId)
+      wsA.send(JSON.stringify({ type: "session_voice_mode", enabled: true }));
+      await waitFor(() => isVoiceModeActive("sess-1", keyA));
+      expect(isVoiceModeActive("sess-2", keyA)).toBe(true);
+
+      // Switching sess-1 to text via interaction_mode: "text" opts out sess-1 ONLY,
+      // preserving wildcard voice mode for other sessions (sess-2) on the same device.
+      wsA.send(
+        JSON.stringify({
+          type: "user_message",
+          content: "Text only in sess-1",
+          interaction_mode: "text",
+        }),
+      );
+      await waitFor(() => received.length === 1 && !isVoiceModeActive("sess-1", keyA));
+      expect(isVoiceModeActive("sess-1", keyA)).toBe(false);
+      expect(isVoiceModeActive("sess-2", keyA)).toBe(true);
+
+      // Re-enabling sess-1 specifically overrides the text opt-out
+      wsA.send(
+        JSON.stringify({
+          type: "session_voice_mode",
+          enabled: true,
+          sessionId: "sess-1",
+        }),
+      );
+      await waitFor(() => isVoiceModeActive("sess-1", keyA));
+      expect(isVoiceModeActive("sess-2", keyA)).toBe(true);
+
+      // Disabling sess-1 explicitly opts out sess-1 again while preserving sess-2
+      wsA.send(
+        JSON.stringify({
+          type: "session_voice_mode",
+          enabled: false,
+          sessionId: "sess-1",
+        }),
+      );
+      await waitFor(() => !isVoiceModeActive("sess-1", keyA));
+      expect(isVoiceModeActive("sess-2", keyA)).toBe(true);
+
+      // Disabling without sessionId clears all sessions (including wildcard) on Device A
+      wsA.send(JSON.stringify({ type: "session_voice_mode", enabled: false }));
+      await waitFor(() => !isVoiceModeActive("sess-2", keyA));
+      expect(isVoiceModeActive("sess-1", keyA)).toBe(false);
+      expect(isVoiceModeActive(undefined, keyA)).toBe(false);
+    });
   });
 });

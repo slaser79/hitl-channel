@@ -731,7 +731,9 @@ export type InteractionMode = "voice" | "text";
 const VOICE_MODE_DEFAULT_SESSION = "*";
 // SPEC-HITL-APP-10841 Phase 3 — per-(deviceKey, normalizedSessionId) voice loop state.
 // Owned in http_bridge so both channel and daemon modes share one source of truth.
-const voiceModeByDevice = new Map<string, Set<string>>();
+// Value is `true` for active voice mode, or `false` for a per-session text opt-out
+// that overrides an active `"*"` wildcard without disabling other sessions on the device.
+const voiceModeByDevice = new Map<string, Map<string, boolean>>();
 
 function normalizeInteractionMode(raw: unknown): InteractionMode | undefined {
   if (typeof raw !== "string") return undefined;
@@ -775,10 +777,18 @@ export function setVoiceModeState(
   if (enabled) {
     let sessions = voiceModeByDevice.get(devKey);
     if (!sessions) {
-      sessions = new Set<string>();
+      sessions = new Map<string, boolean>();
       voiceModeByDevice.set(devKey, sessions);
     }
-    sessions.add(normSid ?? VOICE_MODE_DEFAULT_SESSION);
+    if (!normSid) {
+      // Enabling device-wide wildcard clears any prior per-session text opt-outs.
+      for (const [sid, active] of Array.from(sessions.entries())) {
+        if (!active) sessions.delete(sid);
+      }
+      sessions.set(VOICE_MODE_DEFAULT_SESSION, true);
+    } else {
+      sessions.set(normSid, true);
+    }
     return;
   }
 
@@ -798,36 +808,41 @@ export function clearVoiceModeForDevice(
   }
   const sessions = voiceModeByDevice.get(devKey);
   if (!sessions) return;
-  sessions.delete(normSid);
-  sessions.delete(VOICE_MODE_DEFAULT_SESSION);
-  if (sessions.size === 0) {
-    voiceModeByDevice.delete(devKey);
+  if (sessions.get(VOICE_MODE_DEFAULT_SESSION) === true) {
+    // Preserve device-wide wildcard for other sessions while explicitly opting
+    // this session out into text mode.
+    sessions.set(normSid, false);
+    return;
   }
-}
-
-function clearVoiceModeDefaultForDevice(deviceKey: string): void {
-  const devKey = normalizeVoiceDeviceKey(deviceKey);
-  if (!devKey) return;
-  const sessions = voiceModeByDevice.get(devKey);
-  if (!sessions) return;
-  sessions.delete(VOICE_MODE_DEFAULT_SESSION);
-  if (sessions.size === 0) {
+  sessions.delete(normSid);
+  let anyActive = false;
+  for (const active of sessions.values()) {
+    if (active) {
+      anyActive = true;
+      break;
+    }
+  }
+  if (!anyActive) {
     voiceModeByDevice.delete(devKey);
   }
 }
 
 function deviceHasVoiceForSession(
-  sessions: Set<string>,
+  sessions: Map<string, boolean>,
   normalizedSessionId?: string,
 ): boolean {
   if (sessions.size === 0) return false;
-  if (normalizedSessionId === undefined) {
-    return true;
+  if (normalizedSessionId !== undefined) {
+    const explicit = sessions.get(normalizedSessionId);
+    if (explicit !== undefined) {
+      return explicit;
+    }
+    return sessions.get(VOICE_MODE_DEFAULT_SESSION) === true;
   }
-  return (
-    sessions.has(normalizedSessionId) ||
-    sessions.has(VOICE_MODE_DEFAULT_SESSION)
-  );
+  for (const active of sessions.values()) {
+    if (active) return true;
+  }
+  return false;
 }
 
 export function isVoiceModeActive(
@@ -1336,13 +1351,10 @@ export function startHttpBridge(
             }
             if (
               normalized.meta.interaction_mode === "text" &&
-              effectiveDeviceKey
+              effectiveDeviceKey &&
+              (!isDaemon || inboundSessionId)
             ) {
-              if (!isDaemon || inboundSessionId) {
-                clearVoiceModeForDevice(effectiveDeviceKey, inboundSessionId);
-              } else {
-                clearVoiceModeDefaultForDevice(effectiveDeviceKey);
-              }
+              clearVoiceModeForDevice(effectiveDeviceKey, inboundSessionId);
             }
 
             const inboundRes = await handlers.onInbound({
@@ -1711,12 +1723,11 @@ export function startHttpBridge(
             typedWs.data.lastInteractionAt = nowIso;
             const effectiveDeviceKey = deviceKey ?? senderDeviceId;
             const inboundSessionId = extractInboundSessionId(data);
-            if (normalized.meta.interaction_mode === "text") {
-              if (!isDaemon || inboundSessionId) {
-                clearVoiceModeForDevice(effectiveDeviceKey, inboundSessionId);
-              } else {
-                clearVoiceModeDefaultForDevice(effectiveDeviceKey);
-              }
+            if (
+              normalized.meta.interaction_mode === "text" &&
+              (!isDaemon || inboundSessionId)
+            ) {
+              clearVoiceModeForDevice(effectiveDeviceKey, inboundSessionId);
               typedWs.data.voiceModeSet =
                 Boolean(effectiveDeviceKey) &&
                 isVoiceModeActive(undefined, effectiveDeviceKey);
