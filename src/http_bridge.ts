@@ -231,11 +231,8 @@ export function deliverChoicesFrame(
 
     const deviceKey = getClientDeviceKey(client);
     const deviceId = client.data?.tokenHash ?? deviceKey ?? "unknown";
-    if (bufferedPayload) {
-      replyBuffer.push(
-        bufferedPayload,
-        deviceKey ? { targetDevices: new Set([deviceKey]) } : undefined,
-      );
+    if (bufferedPayload && deviceKey) {
+      replyBuffer.push(bufferedPayload, { targetDevices: new Set([deviceKey]) });
     }
     const ok = wsSendAccepted(client, JSON.stringify(frame));
     if (!ok) {

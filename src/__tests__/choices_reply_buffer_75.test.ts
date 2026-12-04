@@ -16,6 +16,7 @@ import {
 } from "../http_bridge.js";
 import { registerHitlTools } from "../mcp_tools.js";
 import { ReplyBuffer } from "../reply_buffer.js";
+import type { HitlWebSocket } from "../types.js";
 
 class FakeAcpTransport implements AcpTransport {
   readonly pid = 77875;
@@ -446,6 +447,46 @@ describe("Issue #75: choices frames routed through ReplyBuffer", () => {
     expect(replayed.choices).toEqual(["Deploy", "Wait"]);
     d2A.ws.send(JSON.stringify({ type: "ack", id: "c-survives-restart" }));
     await waitFor(() => replyBuffer.size() === 0);
+
+    // 6. P1 guard: if an explicitly targeted client lacks a deviceKey and ws.send fails,
+    // deliverChoicesFrame must NOT push a wildcard / all-knownDevices entry or leave orphans.
+    replyBuffer.resetInMemory();
+    replyBuffer.touchDevice("other-known-device");
+    let tokenReads = 0;
+    const flakyWs: HitlWebSocket = {
+      readyState: 1,
+      data: {
+        get tokenHash() {
+          tokenReads += 1;
+          // Return match for getMostRecentlyActiveClient(explicit) read #1, then undefined on getClientDeviceKey.
+          return tokenReads <= 1 ? "flaky-explicit-hash" : undefined;
+        },
+      },
+      send() {
+        return 0;
+      },
+    };
+    clients.add(flakyWs);
+    try {
+      const noKeyFailRes = deliverChoicesFrame(
+        {
+          type: "choices",
+          category: "choice",
+          id: "c-no-key-fail",
+          content: "No leak",
+          choices: ["Ok"],
+          multiSelect: false,
+          ts: new Date().toISOString(),
+        },
+        "flaky-explicit-hash",
+      );
+      expect(noKeyFailRes.delivered).toBe(false);
+      expect(replyBuffer.size()).toBe(0);
+      expect(replyBuffer.peekForDevice("other-known-device")).toEqual([]);
+    } finally {
+      clients.delete(flakyWs);
+      replyBuffer.resetInMemory();
+    }
   });
 
   it("AV3: evicts answered/cancelled/superseded choices across devices in daemon and channel modes while preserving un-answered choices on shutdown", async () => {
