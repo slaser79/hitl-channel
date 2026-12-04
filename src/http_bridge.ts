@@ -1,7 +1,7 @@
 import { basename, join, resolve } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { sendChannelNotification } from "./notification.js";
-import { HitlAttachment, HitlMessage, HitlWebSocket, HitlWebSocketData, InstanceCapabilities, ReplyPayload, ToolStepSummary } from "./types.js";
+import { ChoicesPayload, HitlAttachment, HitlMessage, HitlWebSocket, HitlWebSocketData, InstanceCapabilities, ReplyPayload, ToolStepSummary } from "./types.js";
 import { createPairingRequest, consumePairingCode, validatePairingCode } from "./pairing.js";
 import { addToAllowlist, isTokenAllowed, hashToken } from "./allowlist.js";
 import { getIdentity } from "./identity.js";
@@ -37,6 +37,7 @@ export interface UnicastResult {
 
 export interface DeliverChoicesResult {
   delivered: boolean;
+  buffered?: boolean;
   deliveredCount: number;
   targetDevice?: string;
   targetDevices: string[];
@@ -172,10 +173,29 @@ export function unicastCorrelatedFrame<T>(
   };
 }
 
+function toChoicesPayload(frame: Record<string, unknown>): ChoicesPayload | null {
+  if (
+    frame.type !== "choices" ||
+    typeof frame.id !== "string" ||
+    frame.id.length === 0 ||
+    typeof frame.content !== "string" ||
+    !Array.isArray(frame.choices) ||
+    !frame.choices.every((c): c is string => typeof c === "string") ||
+    typeof frame.multiSelect !== "boolean" ||
+    typeof frame.ts !== "string"
+  ) {
+    return null;
+  }
+  return frame as unknown as ChoicesPayload;
+}
+
 /**
  * Deliver a `choices` frame (interactive user choices or ACP permission prompt).
- * Unicasts to `targetDevice` when explicitly specified (failing clearly if not
- * connected), and mirrors to all open sockets when `targetDevice` is omitted.
+ * Buffers in `replyBuffer` for reliable ACK commit + reconnect replay (while
+ * preserving explicit `targetDevice` unicast isolation and failing clearly
+ * when an unknown explicit `targetDevice` is requested).
+ * Unicasts to `targetDevice` when explicitly specified, and mirrors to all
+ * open sockets when `targetDevice` is omitted.
  */
 export function deliverChoicesFrame(
   frame: Record<string, unknown>,
@@ -185,15 +205,64 @@ export function deliverChoicesFrame(
     typeof targetDevice === "string" && targetDevice.trim().length > 0
       ? targetDevice.trim()
       : undefined;
+  const bufferedPayload = toChoicesPayload(frame);
+
   if (explicit) {
-    const res = unicastFrame(frame, explicit);
+    const client = getMostRecentlyActiveClient(explicit);
+    if (!client) {
+      const knownKey = replyBuffer.resolveKnownDeviceKey(explicit);
+      if (knownKey && bufferedPayload) {
+        replyBuffer.push(bufferedPayload, { targetDevices: new Set([knownKey]) });
+        return {
+          delivered: true,
+          buffered: true,
+          deliveredCount: 0,
+          targetDevice: knownKey,
+          targetDevices: [knownKey],
+        };
+      }
+      return {
+        delivered: false,
+        deliveredCount: 0,
+        targetDevices: [],
+        error: `device '${explicit}' not found or not connected`,
+      };
+    }
+
+    const deviceKey = getClientDeviceKey(client);
+    const deviceId = client.data?.tokenHash ?? deviceKey ?? "unknown";
+    if (bufferedPayload && deviceKey) {
+      replyBuffer.push(bufferedPayload, { targetDevices: new Set([deviceKey]) });
+    }
+    const ok = wsSendAccepted(client, JSON.stringify(frame));
+    if (!ok) {
+      if (bufferedPayload && deviceKey) {
+        return {
+          delivered: true,
+          buffered: true,
+          deliveredCount: 0,
+          targetDevice: deviceId,
+          targetDevices: [deviceId],
+        };
+      }
+      return {
+        delivered: false,
+        deliveredCount: 0,
+        targetDevice: deviceId,
+        targetDevices: [],
+        error: `failed to send frame to device ${deviceId}`,
+      };
+    }
     return {
-      delivered: res.delivered,
-      deliveredCount: res.delivered ? 1 : 0,
-      ...(res.targetDevice ? { targetDevice: res.targetDevice } : {}),
-      targetDevices: res.delivered && res.targetDevice ? [res.targetDevice] : [],
-      ...(res.error ? { error: res.error } : {}),
+      delivered: true,
+      deliveredCount: 1,
+      targetDevice: deviceId,
+      targetDevices: [deviceId],
     };
+  }
+
+  if (bufferedPayload) {
+    replyBuffer.push(bufferedPayload);
   }
 
   const raw = JSON.stringify(frame);
@@ -208,6 +277,14 @@ export function deliverChoicesFrame(
     }
   }
   if (targetDevices.length === 0) {
+    if (bufferedPayload) {
+      return {
+        delivered: true,
+        buffered: true,
+        deliveredCount: 0,
+        targetDevices: [],
+      };
+    }
     return {
       delivered: false,
       deliveredCount: 0,
@@ -882,6 +959,21 @@ function emitInboundAudit(
   }
 }
 
+function evictChannelSettledChoice(
+  isDaemon: boolean,
+  normalized: NormalizedInbound,
+): void {
+  const metaType = normalized.meta.type;
+  if (
+    !isDaemon &&
+    (metaType === undefined || metaType === "choice_response") &&
+    typeof normalized.meta.choices_id === "string" &&
+    normalized.meta.choices_id.length > 0
+  ) {
+    replyBuffer.commitById(normalized.meta.choices_id);
+  }
+}
+
 export function startHttpBridge(
   target: Server | InboundHandlers,
   opts?: HttpBridgeOptions,
@@ -1096,6 +1188,7 @@ export function startHttpBridge(
               meta: normalized.meta,
               ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
             });
+            evictChannelSettledChoice(isDaemon, normalized);
             const acpSessionId = isDaemon
               ? (inboundRes?.acpSessionId ?? null)
               : undefined;
@@ -1414,6 +1507,7 @@ export function startHttpBridge(
                 ...(tokenHash ? { senderDeviceId: tokenHash } : {}),
               })
               .then((inboundRes) => {
+                evictChannelSettledChoice(isDaemon, normalized);
                 const acpSessionId = isDaemon
                   ? (inboundRes?.acpSessionId ?? null)
                   : undefined;

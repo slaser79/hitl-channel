@@ -5,6 +5,7 @@ import {
   clients,
   correlator,
   broadcastReply,
+  replyBuffer,
   unicastFrame,
   unicastCorrelatedFrame,
 } from "../http_bridge.js";
@@ -55,11 +56,13 @@ describe("Multi-device routing and arbitration (Issue #40)", () => {
     delete process.env.HITL_CHANNEL_ATTACHMENT_ROOTS;
     clients.clear();
     correlator.rejectAll(new Error("test cleanup"));
+    replyBuffer.drain();
   });
 
   afterEach(() => {
     clients.clear();
     correlator.rejectAll(new Error("test cleanup"));
+    replyBuffer.drain();
   });
 
   it("AV1: Two-client harness attaches identity and enables distinct device tracking", () => {

@@ -27,6 +27,7 @@ import {
   broadcastToCapable,
   deliverChoicesFrame,
   processAttachments,
+  replyBuffer,
   sendControlToClient,
   unicastFrame,
   type BroadcastReplyOptions,
@@ -1075,6 +1076,7 @@ export interface AcpSessionManagerOptions {
   sendControlToClientFn?: typeof sendControlToClient;
   unicastFrameFn?: typeof unicastFrame;
   deliverChoicesFrameFn?: typeof deliverChoicesFrame;
+  commitReplyByIdFn?: (id: string) => boolean;
   auditFn?: typeof appendAudit;
   processAttachmentsFn?: typeof processAttachments;
   outOfTurnQuietMs?: number;
@@ -1111,6 +1113,7 @@ export class AcpSessionManager {
   private readonly sendControlToClientFn: typeof sendControlToClient;
   private readonly unicastFrameFn: typeof unicastFrame;
   private readonly deliverChoicesFrameFn: typeof deliverChoicesFrame;
+  private readonly commitReplyByIdFn: (id: string) => boolean;
   private readonly auditFn: typeof appendAudit;
   private readonly processAttachmentsFn: typeof processAttachments;
   private readonly outOfTurnQuietMs: number;
@@ -1225,6 +1228,8 @@ export class AcpSessionManager {
             };
           }
         : deliverChoicesFrame);
+    this.commitReplyByIdFn =
+      opts.commitReplyByIdFn ?? ((id) => replyBuffer.commitById(id));
     this.auditFn = opts.auditFn ?? appendAudit;
     this.processAttachmentsFn = opts.processAttachmentsFn ?? processAttachments;
     this.outOfTurnQuietMs = opts.outOfTurnQuietMs ?? 3000;
@@ -1335,6 +1340,9 @@ export class AcpSessionManager {
   }
 
   private clearOpenUserChoices(): void {
+    for (const id of this.openUserChoiceIds) {
+      this.commitReplyByIdFn(id);
+    }
     this.openUserChoiceIds.clear();
     this.openUserChoiceSessionById.clear();
   }
@@ -2033,6 +2041,9 @@ export class AcpSessionManager {
     selectedLabel?: string;
   }): void {
     if (params.frameIds.length === 0) return;
+    for (const frameId of params.frameIds) {
+      this.commitReplyByIdFn(frameId);
+    }
     const frame: ChoicesSettledFrame = {
       type: "choices_settled",
       frameIds: params.frameIds,
@@ -4006,6 +4017,7 @@ export class AcpSessionManager {
         });
         // Fall through past Step 3 to Steps 5/6
       } else {
+        this.commitReplyByIdFn(choicesId);
         this.sendStandaloneReply(
           "approval expired or already resolved",
           this.activeSessionId,
