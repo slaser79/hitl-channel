@@ -242,17 +242,37 @@ function generateDeviceToken(): string {
   return globalThis.crypto.randomUUID();
 }
 
+const LEGACY_API_KEY_DEVICE = "__api_key__";
+
+export function getClientDeviceKey(ws: HitlWebSocket): string | undefined {
+  if (typeof ws.data?.deviceKey === "string" && ws.data.deviceKey.length > 0) {
+    return ws.data.deviceKey;
+  }
+  if (typeof ws.data?.tokenHash === "string" && ws.data.tokenHash.length > 0) {
+    return ws.data.tokenHash;
+  }
+  return undefined;
+}
+
 /**
  * Check authentication using either:
  * - Legacy API key (for backward compatibility during transition)
  * - Device token from allowlist (new auth method)
  */
-async function isAuthenticated(req: Request): Promise<{ valid: boolean; reason?: string }> {
+async function isAuthenticated(
+  req: Request,
+  url = new URL(req.url),
+): Promise<{
+  valid: boolean;
+  reason?: string;
+  tokenHash?: string;
+  deviceKey?: string;
+}> {
   const authHeader = req.headers.get("authorization");
-  const url = new URL(req.url);
   const urlToken = url.searchParams.get("token");
   const urlApiKey = url.searchParams.get("api_key");
-  
+  const apiKey = process.env.HITL_CHANNEL_API_KEY ?? "";
+
   // Extract Bearer token
   let token: string | undefined;
   if (authHeader?.startsWith("Bearer ")) {
@@ -261,27 +281,30 @@ async function isAuthenticated(req: Request): Promise<{ valid: boolean; reason?:
     token = urlToken;
   } else if (urlApiKey) {
     // Legacy API key support (for backward compatibility)
-    const apiKey = process.env.HITL_CHANNEL_API_KEY ?? "";
-    if (urlApiKey === apiKey) {
-      return { valid: true };
+    if (apiKey && urlApiKey === apiKey) {
+      return { valid: true, deviceKey: LEGACY_API_KEY_DEVICE };
     }
   }
-  
+
   if (!token) {
     return { valid: false, reason: "missing_token" };
   }
-  
+
   // Check if token is in allowlist
   if (await isTokenAllowed(token)) {
-    return { valid: true };
+    const tokenHash = hashToken(token);
+    return { valid: true, tokenHash, deviceKey: tokenHash };
   }
-  
+
   // Fallback to legacy API key
-  const apiKey = process.env.HITL_CHANNEL_API_KEY ?? "";
   if (apiKey && token === apiKey) {
-    return { valid: true };
+    return {
+      valid: true,
+      tokenHash: hashToken(token),
+      deviceKey: LEGACY_API_KEY_DEVICE,
+    };
   }
-  
+
   return { valid: false, reason: "invalid_token" };
 }
 
@@ -326,6 +349,7 @@ export function broadcastReply(
 
   const excludeFeature = opts?.excludeFeature;
   let shouldBuffer = true;
+  let excludedDeviceKeys: Set<string> | undefined;
   if (excludeFeature) {
     const openClients = Array.from(clients).filter((ws) => ws.readyState === 1);
     const hasExcludedClient = openClients.some(
@@ -340,12 +364,37 @@ export function broadcastReply(
         ),
     );
     shouldBuffer = !hasExcludedClient || hasLegacyOpenClient;
+    if (shouldBuffer && hasExcludedClient) {
+      excludedDeviceKeys = new Set<string>();
+      const legacyKeys = new Set<string>();
+      for (const ws of openClients) {
+        const key = getClientDeviceKey(ws);
+        if (!key) continue;
+        if (
+          ws.data?.features instanceof Set &&
+          ws.data.features.has(excludeFeature)
+        ) {
+          excludedDeviceKeys.add(key);
+        } else {
+          legacyKeys.add(key);
+        }
+      }
+      for (const lk of legacyKeys) {
+        excludedDeviceKeys.delete(lk);
+      }
+      if (excludedDeviceKeys.size === 0) {
+        excludedDeviceKeys = undefined;
+      }
+    }
   }
 
   // Always push to buffer first to guarantee redundancy (unless suppressed for
   // excluded-only streaming clients).
   if (shouldBuffer) {
-    replyBuffer.push(payload);
+    replyBuffer.push(
+      payload,
+      excludedDeviceKeys ? { excludeDevices: excludedDeviceKeys } : undefined,
+    );
   }
 
   const rawPayload = JSON.stringify(payload);
@@ -424,7 +473,8 @@ export function drainBufferToClientSync(
   ws: HitlWebSocket,
   buffer: ReplyBuffer = replyBuffer,
 ): { sent: number; oldestQueuedAt: number | null } {
-  const peeked = buffer.peek();
+  const deviceKey = getClientDeviceKey(ws);
+  const peeked = buffer.peekForDevice(deviceKey);
   if (peeked.length === 0) return { sent: 0, oldestQueuedAt: null };
   // sequence-sort puts the earliest-pushed entry first, but under clock
   // rollback that entry's queuedAt is NOT necessarily the minimum — scan
@@ -459,12 +509,14 @@ export async function drainBufferToClient(
   const { sent, oldestQueuedAt } = drainBufferToClientSync(ws, buffer);
   if (sent === 0 || oldestQueuedAt === null) return 0;
   const oldestSeconds = Math.max(0, Math.floor((nowMs() - oldestQueuedAt) / 1000));
+  const deviceId = getClientDeviceKey(ws);
   await audit({
     ts: new Date().toISOString(),
     instance_id: process.env.HITL_INSTANCE_ID ?? "unknown",
     event: "phone_offline_buffer_drain",
     replies_drained: sent,
     oldest_buffered_seconds: oldestSeconds,
+    ...(deviceId ? { device_id: deviceId } : {}),
   });
   return sent;
 }
@@ -614,18 +666,6 @@ const INTERACTIVE_CONTROL_FRAMES = new Set([
   "host_run_cancel",
 ]);
 
-function extractRequestTokenHash(req: Request, url: URL): string | undefined {
-  const authHeader = req.headers.get("authorization");
-  const urlToken = url.searchParams.get("token");
-  let rawToken: string | undefined;
-  if (authHeader?.startsWith("Bearer ")) {
-    rawToken = authHeader.slice(7);
-  } else if (urlToken) {
-    rawToken = urlToken;
-  }
-  return rawToken ? hashToken(rawToken) : undefined;
-}
-
 function touchClientInteraction(tokenHash: string, nowIso: string): void {
   for (const ws of Array.from(clients)) {
     if (ws.readyState === 1 && ws.data?.tokenHash === tokenHash) {
@@ -650,6 +690,12 @@ export interface HttpBridgeOptions {
   mode?: "channel" | "daemon";
   harness?: string;
   capabilities?: Partial<InstanceCapabilities>;
+  /**
+   * When provided (daemon and server entrypoints), persists un-ACKed replies
+   * and known devices to `<getChannelHome()>/reply-outbox-<safeId>.jsonl`.
+   * When omitted (isolated unit tests), resets `replyBuffer` in memory.
+   */
+  replyOutboxInstanceId?: string;
 }
 
 export interface NormalizedInbound {
@@ -840,9 +886,13 @@ export function startHttpBridge(
   target: Server | InboundHandlers,
   opts?: HttpBridgeOptions,
 ) {
-  // Start each bridge with a clean in-memory reply buffer so prior test files or
-  // torn-down bridges in the same process cannot leak un-ACKed replies on WS open.
-  replyBuffer.drain();
+  // Configure durable outbox persistence when an instanceId is provided
+  // (daemon/server), or reset cleanly in-memory for isolated bridge tests.
+  if (opts?.replyOutboxInstanceId) {
+    replyBuffer.configurePersistence({ instanceId: opts.replyOutboxInstanceId });
+  } else {
+    replyBuffer.resetInMemory();
+  }
   const port =
     opts?.port !== undefined
       ? opts.port
@@ -992,7 +1042,7 @@ export function startHttpBridge(
       }
 
       // Auth check for protected endpoints
-      const authResult = await isAuthenticated(req);
+      const authResult = await isAuthenticated(req, url);
       if (!authResult.valid) {
         return new Response(
           JSON.stringify({ error: "unauthorized", reason: authResult.reason }),
@@ -1002,9 +1052,10 @@ export function startHttpBridge(
 
       // WebSocket upgrade
       if (url.pathname === "/ws") {
-        const tokenHash = extractRequestTokenHash(req, url);
+        const tokenHash = authResult.tokenHash;
+        const deviceKey = authResult.deviceKey;
         const nowIso = new Date().toISOString();
-        if (server.upgrade(req, { data: { tokenHash, connectedAt: nowIso, lastSeen: nowIso } })) return undefined;
+        if (server.upgrade(req, { data: { tokenHash, deviceKey, connectedAt: nowIso, lastSeen: nowIso } })) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
 
@@ -1028,7 +1079,10 @@ export function startHttpBridge(
               );
             }
 
-            const tokenHash = extractRequestTokenHash(req, url);
+            const tokenHash = authResult.tokenHash;
+            if (authResult.deviceKey) {
+              replyBuffer.touchDevice(authResult.deviceKey);
+            }
             if (tokenHash) {
               touchClientInteraction(tokenHash, new Date().toISOString());
             }
@@ -1074,6 +1128,10 @@ export function startHttpBridge(
         const nowIso = new Date().toISOString();
         if (!typedWs.data.connectedAt) typedWs.data.connectedAt = nowIso;
         typedWs.data.lastSeen = nowIso;
+        const deviceKey = getClientDeviceKey(typedWs);
+        if (deviceKey) {
+          replyBuffer.touchDevice(deviceKey);
+        }
         clients.add(typedWs);
         process.stderr.write(`[hitl-channel] Client connected (${clients.size} total, device: ${typedWs.data.tokenHash ?? "unknown"})\n`);
         // SPEC-HITL-CC-001 Phase 4 AC#26 — replay queued replies to this
@@ -1127,6 +1185,10 @@ export function startHttpBridge(
           if (frameType === "heartbeat") {
             return;
           }
+          const deviceKey = getClientDeviceKey(typedWs);
+          if (deviceKey) {
+            replyBuffer.touchDevice(deviceKey);
+          }
           if (frameType === "client_hello") {
             if (typeof data.proto === "number" && Number.isFinite(data.proto)) {
               typedWs.data.proto = data.proto;
@@ -1176,7 +1238,7 @@ export function startHttpBridge(
               process.stderr.write(`[hitl-channel] WARN ack missing id — dropped\n`);
               return;
             }
-            const removed = replyBuffer.commitById(id);
+            const removed = replyBuffer.commitByIdForDevice(id, deviceKey);
             if (!removed) {
               process.stderr.write(`[hitl-channel] WARN ack for unknown id ${id}\n`);
             }

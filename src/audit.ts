@@ -180,6 +180,7 @@ export interface BufferDrainAuditLine {
   event: "phone_offline_buffer_drain";
   replies_drained: number;          // count of entries replayed
   oldest_buffered_seconds: number;  // floor((now - oldest.queuedAt) / 1000)
+  device_id?: string | null;        // optional token hash / device identifier
 }
 
 /**

@@ -126,6 +126,7 @@ if (process.env.BUN_ENV !== "test" && process.env.NODE_ENV !== "test") {
     mode: "channel",
     harness: "claude-code",
     capabilities: channelCapabilities,
+    replyOutboxInstanceId: identity.instanceId,
   });
 
   // Belt-and-braces: if stdin already reached end while we were awaiting the
