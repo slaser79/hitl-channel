@@ -141,6 +141,7 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
   function createHarness(opts: {
     harness?: "agy" | "codex" | "hermes";
     streamCoalesceMs?: number;
+    concurrentSessions?: boolean;
     processAttachmentsFn?: (
       text: string,
       atts?: HitlAttachment[],
@@ -170,6 +171,8 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
       mcpToken: "tok-steer",
       instanceId: "inst-steer-unit",
       streamCoalesceMs: opts.streamCoalesceMs ?? 10,
+      concurrentSessions: opts.concurrentSessions,
+      workerOutboxPath: `${tempHome}/worker-outbox.jsonl`,
       ...(opts.processAttachmentsFn
         ? { processAttachmentsFn: opts.processAttachmentsFn }
         : {}),
@@ -1746,5 +1749,235 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
     ]);
     expect(attachCalls).toBe(1);
     expect(h.manager.getStateSnapshot().queueDepth).toBe(0);
+  });
+  describe("Issue #80 — worker steering", () => {
+    function worker(harness: "agy" | "codex" | "hermes" = "agy", secondary = false) {
+      const prompts: Array<{ id: unknown; text: string }> = [];
+      const sessionId = "worker-session";
+      let peer: FakeSteerTransport;
+      const h = createHarness({
+        harness,
+        concurrentSessions: !secondary,
+        streamCoalesceMs: 1000,
+        onOutbound(msg, transport) {
+          const respond = (result: object) =>
+            transport.emit({ jsonrpc: "2.0", id: msg.id, result });
+          if (msg.method === "initialize") {
+            respond({ protocolVersion: 1, agentCapabilities: {} });
+          } else if (msg.method === "session/new") {
+            peer = transport;
+            respond({ sessionId });
+          } else if (msg.method === "session/prompt") {
+            const params = msg.params as { sessionId: string; prompt: Array<{ text: string }> };
+            expect(params.sessionId).toBe(sessionId);
+            prompts.push({ id: msg.id, text: params.prompt.at(-1)!.text });
+          }
+        },
+      });
+      const ws = makeMockSocket({ features: ["peer_orchestration", "streaming"] });
+      clients.add(ws);
+      const control = (frame: Record<string, unknown>) => h.handlers.onControlFrame!(ws, frame);
+      const start = (runId: string, explicitSession = false) => control({
+        type: "host_run_start", run_id: runId, prompt: runId,
+        external_session_key: "thread:example:worker", stream_deltas: true,
+        ...(explicitSession ? { acp_session_id: sessionId } : {}),
+      });
+      const message = (runId = "run-1") => control({
+        type: "host_run_message", kind: "agent_message", run_id: runId, text: "Follow up",
+      });
+      const cancel = (runId: string) => control({ type: "host_run_cancel", run_id: runId });
+      const update = (update: object) => peer.emit({
+        jsonrpc: "2.0", method: "session/update", params: { sessionId, update },
+      });
+      const chunk = (text: string) => update({
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text },
+      });
+      const finish = (index: number, stopReason = "end_turn") => peer.emit({
+        jsonrpc: "2.0", id: prompts[index]!.id, result: { stopReason },
+      });
+      const reject = (index: number) => peer.emit({
+        jsonrpc: "2.0", id: prompts[index]!.id,
+        error: { code: -32603, message: "Concurrent prompt refused" },
+      });
+      const permission = () => peer.emit({
+        jsonrpc: "2.0", id: 100, method: "session/request_permission",
+        params: {
+          sessionId, toolCall: { toolCallId: "permission-tool", title: "Read" },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        },
+      });
+      const terminal = (runId: string) => ws.frames.filter((frame) =>
+        frame.type === "host_run_event" && frame.run_id === runId &&
+        ["completed", "failed", "cancelled"].includes(String(frame.kind)));
+      const state = h.manager as unknown as {
+        runningTurns: Map<string, { workerRunId: string }>;
+        workerSessions: Map<string, { activeRunId: string | null }>;
+        workerProcesses: Array<{ busySessionIds: Set<string> }>;
+      };
+      const owner = () => [
+        state.runningTurns.get(sessionId)?.workerRunId,
+        state.workerSessions.get(sessionId)?.activeRunId,
+        h.manager.getWorkerContext(sessionId)?.runId,
+      ];
+      const idle = () => {
+        expect(state.runningTurns.size).toBe(0);
+        expect(state.workerSessions.get(sessionId)?.activeRunId).toBeNull();
+        expect(state.workerProcesses.every((proc) => proc.busySessionIds.size === 0)).toBe(true);
+      };
+      return {
+        ...h, ws, start, message, cancel, update, chunk, finish, reject, permission,
+        prompts, terminal, owner, idle, sessionId, control,
+      };
+    }
+
+    it.each([[false], [true]])("steers across runs and settles both placeholders (secondary=%s)", async (secondary) => {
+      const h = worker("agy", secondary);
+      await h.start("run-1");
+      h.update({ sessionUpdate: "tool_call", toolCallId: "in-flight", title: "Read", status: "in_progress" });
+      const report: HitlAttachment = { type: "file", kind: "report", media_type: "text/plain", data: "YQ==" };
+      if (!secondary) {
+        h.chunk("Partial");
+        expect(h.manager.handleWorkerReplyTool(h.sessionId, "Report", [report])).toBe(true);
+      }
+      await h.start("run-2", secondary);
+      expect(h.prompts.map((prompt) => prompt.text)).toEqual(["run-1", "run-2"]);
+      expect(h.owner()).toEqual(["run-2", "run-2", "run-2"]);
+      expect(h.terminal("run-1")).toHaveLength(0);
+      expect(h.ws.frames).toContainEqual(expect.objectContaining({
+        type: "tool_progress", runId: "run-2", toolCallId: "in-flight", status: "in_progress",
+      }));
+      h.finish(0);
+      await waitFor(() => h.terminal("run-1").length === 1);
+      expect(h.terminal("run-1")).toEqual([expect.objectContaining(secondary
+        ? { kind: "completed", output: "Steered by follow-up message." }
+        : { kind: "completed", output: "Report\n\nPartial", attachments: [report] })]);
+      h.chunk("Finished");
+      h.finish(1);
+      await waitFor(() => h.terminal("run-2").length === 1);
+      expect(h.ws.frames).toContainEqual(expect.objectContaining({
+        type: "stream_delta", runId: "run-2", delta: "Finished",
+      }));
+      expect(h.terminal("run-2")).toEqual([expect.objectContaining({ kind: "completed", output: "Finished" })]);
+      h.idle();
+    });
+
+    it("preserves same-run output and emits one terminal after repeated steers", async () => {
+      const h = worker();
+      await h.start("run-1");
+      h.chunk("Before ");
+      await h.message();
+      expect(h.prompts).toHaveLength(2);
+      h.finish(0);
+      h.chunk("during ");
+      await h.message();
+      expect(h.prompts).toHaveLength(3);
+      h.finish(1);
+      await Promise.resolve();
+      expect(h.terminal("run-1")).toHaveLength(0);
+      h.chunk("and after.");
+      h.finish(2);
+      await waitFor(() => h.terminal("run-1").length === 1);
+      expect(h.terminal("run-1")).toEqual([expect.objectContaining({
+        kind: "completed", output: "Before during and after.",
+      })]);
+      h.idle();
+    });
+
+    it.each([[false], [true]])("restores the original run after RPC rejection (same run=%s)", async (sameRun) => {
+      const h = worker();
+      await h.start("run-1");
+      if (sameRun) await h.message();
+      else await h.start("run-2");
+      expect(h.prompts).toHaveLength(2);
+      h.reject(1);
+      await waitFor(() => h.owner().every((runId) => runId === "run-1"));
+      expect(h.terminal("run-1")).toHaveLength(0);
+      expect(h.terminal("run-2")).toHaveLength(0);
+      h.chunk("Original");
+      h.finish(0);
+      await waitFor(() => h.prompts.length === 3);
+      expect(h.prompts[2]?.text).toBe(h.prompts[1]?.text);
+      expect(h.terminal("run-1")).toHaveLength(sameRun ? 0 : 1);
+      h.chunk("Retried");
+      h.finish(2);
+      await waitFor(() => h.terminal(sameRun ? "run-1" : "run-2").length === 1);
+      expect(h.terminal(sameRun ? "run-1" : "run-2")[0]).toMatchObject({ kind: "completed", output: "Retried" });
+      h.idle();
+    });
+
+    it.each(["codex", "hermes", "permission", "choice", "queue", "cancelled"] as const)(
+      "preserves FIFO ownership while blocked by %s",
+      async (guard) => {
+        const h = worker(guard === "codex" || guard === "hermes" ? guard : "agy");
+        await h.start("run-1");
+        if (guard === "permission") h.permission();
+        if (guard === "choice") h.manager.handleWorkerChoicesTool(h.sessionId, "Pick one", ["Yes"], false);
+        if (guard === "queue") await h.manager.queueTurnForSession(h.sessionId, "Older wake", { runId: "run-1", isFollowUp: true });
+        if (guard === "cancelled") await h.cancel("run-1");
+        await h.message();
+        expect(h.prompts).toHaveLength(1);
+        await h.start("run-2");
+        expect(h.prompts).toHaveLength(1);
+        expect(h.owner()).toEqual(["run-1", "run-1", "run-1"]);
+        h.finish(0, guard === "cancelled" ? "cancelled" : "end_turn");
+        let index = 1;
+        if (guard === "queue") {
+          await waitFor(() => h.prompts.length === 2);
+          expect(h.prompts[index]?.text).toBe("Older wake");
+          h.finish(index++);
+        }
+        if (guard !== "cancelled") {
+          await waitFor(() => h.prompts.length === index + 1);
+          expect(h.prompts[index]?.text).toContain("Follow up");
+          h.finish(index++);
+        }
+        await waitFor(() => h.prompts.length === index + 1);
+        expect(h.prompts[index]?.text).toBe("run-2");
+        expect(h.owner()).toEqual(["run-2", "run-2", "run-2"]);
+        h.finish(index);
+        await waitFor(() => h.terminal("run-2").length === 1);
+        expect(h.terminal("run-1")).toHaveLength(1);
+        h.idle();
+      },
+    );
+
+    it("queues a choice response even after it clears the pending-choice guard", async () => {
+      const h = worker();
+      await h.start("run-1");
+      const choice = h.manager.handleWorkerChoicesTool(h.sessionId, "Pick one", ["Yes"], false);
+      expect(choice.handled).toBe(true);
+      await h.control({
+        type: "host_run_message", kind: "permission_response", run_id: "run-1",
+        choices_id: choice.frameId, option_id: "Yes",
+      });
+      expect(h.prompts).toHaveLength(1);
+      h.finish(0);
+      await waitFor(() => h.prompts.length === 2);
+      expect(h.prompts[1]?.text).toContain('type="choice_response"');
+      expect(h.terminal("run-1")).toHaveLength(0);
+      h.finish(1);
+      await waitFor(() => h.terminal("run-1").length === 1);
+      expect(h.terminal("run-1")[0]?.kind).toBe("completed");
+      h.idle();
+    });
+
+    it("settles chained runs and releases the secondary process after cancellation", async () => {
+      const h = worker("agy", true);
+      await h.start("run-1");
+      await h.start("run-2");
+      await h.start("run-3");
+      expect(h.prompts).toHaveLength(3);
+      await h.cancel("run-1");
+      expect(h.owner()).toEqual(["run-3", "run-3", "run-3"]);
+      await h.cancel("run-3");
+      h.finish(1);
+      h.finish(2, "cancelled");
+      h.finish(0);
+      await waitFor(() => h.terminal("run-3").length === 1);
+      expect(h.terminal("run-1").map((event) => event.kind)).toEqual(["cancelled"]);
+      expect(h.terminal("run-2").map((event) => event.kind)).toEqual(["completed"]);
+      expect(h.terminal("run-3").map((event) => event.kind)).toEqual(["cancelled"]);
+      h.idle();
+    });
   });
 });
