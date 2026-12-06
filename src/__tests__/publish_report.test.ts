@@ -11,6 +11,7 @@ import { clients, replyBuffer } from "../http_bridge.js";
 import {
   buildPublishReportPayload,
   escapeDslString,
+  getHitlToolDefinitions,
   kMaxReportMarkdownBytes,
   registerHitlTools,
   resolveReportFilename,
@@ -100,8 +101,19 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
     return { srv, callHandler };
   }
 
-  it("AV6a & AV6c: delivers summary + ```ui card + preserved-id kind='report' attachment via ReplyBuffer in BOTH channel and daemon modes", async () => {
-    for (const mode of ["channel", "daemon"] as const) {
+  it("AV6a & AV6c: delivers a report card and attachment with channel reply correlation", async () => {
+    const cases: Array<{ mode: "channel" | "daemon"; messageId?: string }> = [
+      { mode: "channel" },
+      { mode: "channel", messageId: "3198df41-67d4-46c0-880b-e4af93771dae" },
+      { mode: "channel", messageId: "m1796558400000-1" },
+      { mode: "daemon", messageId: "ignored-in-daemon" },
+    ];
+    const reportSchema = getHitlToolDefinitions("channel")
+      .find((tool) => tool.name === "publish_report")!.inputSchema;
+    expect(reportSchema.properties).toHaveProperty("message_id.type", "string");
+    expect(reportSchema.required).not.toContain("message_id");
+
+    for (const { mode, messageId } of cases) {
       replyBuffer.drain();
       const receivedFrames: Array<Record<string, unknown>> = [];
       const mockWs: HitlWebSocket = {
@@ -133,6 +145,7 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
             title: "Q4 Architecture Audit",
             summary: "Audit complete with zero regressions across all modules.",
             markdown,
+            ...(messageId ? { message_id: messageId } : {}),
             stats: [
               { label: "Checks", value: "42/42" },
               { label: "Latency", value: "12ms" },
@@ -197,6 +210,9 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
       expect(Buffer.from(att.data, "base64").toString("utf8")).toBe(markdown);
 
       expect(receivedFrames.length).toBe(1);
+      const expectedMessageId = mode === "channel" ? messageId : undefined;
+      expect(reply.message_id).toBe(expectedMessageId);
+      expect(receivedFrames[0]!.message_id).toBe(expectedMessageId);
       expect((receivedFrames[0] as unknown as ReplyPayload).attachments?.[0]?.id).toBe(
         body.report_id,
       );
@@ -224,6 +240,7 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
       { title: "T", summary: "s", markdown: "# m", actions: [{ label: "" }] },
       { title: "T", summary: "s", markdown: "# m", actions: [{ label: "Go", reply_text: "  " }] },
       { title: "T", summary: "s", markdown: "# m", filename: 123 },
+      { title: "T", summary: "s", markdown: "# m", message_id: 123 },
     ];
     for (const args of invalidCases) {
       const res = await callHandler({

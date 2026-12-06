@@ -1,6 +1,10 @@
 import { describe, expect, it, beforeAll, afterAll } from "bun:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { startHttpBridge } from "../http_bridge.js";
+import { replyBuffer, startHttpBridge } from "../http_bridge.js";
+import { registerHitlTools } from "../mcp_tools.js";
+import type { ReplyPayload } from "../types.js";
 
 const TEST_PORT = 8790;
 const TEST_API_KEY = "test-key";
@@ -9,22 +13,33 @@ describe("hitl-channel HTTP Bridge", () => {
   let mcpMock: Server;
   let server: any;
   let lastNotification: any = null;
+  let onNotification: ((meta: Record<string, string>) => void) | undefined;
+  const mcpClient = new Client({ name: "test-client", version: "1.0.0" });
 
-  beforeAll(() => {
+  beforeAll(async () => {
     process.env.HITL_CHANNEL_PORT = TEST_PORT.toString();
     process.env.HITL_CHANNEL_API_KEY = TEST_API_KEY;
 
-    mcpMock = {
-      notification: async (notif: any) => {
-        lastNotification = notif;
-      },
-    } as any;
+    mcpMock = new Server(
+      { name: "hitl-channel", version: "1.0.0" },
+      { capabilities: { tools: {} } },
+    );
+    mcpMock.notification = async (notif) => {
+      lastNotification = notif;
+      onNotification?.(lastNotification.params.meta);
+    };
+    registerHitlTools(mcpMock, { mode: "channel" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await mcpMock.connect(serverTransport);
+    await mcpClient.connect(clientTransport);
 
     server = startHttpBridge(mcpMock);
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     server.stop();
+    await mcpClient.close();
+    await mcpMock.close();
   });
 
   it("GET /health should return 200 OK", async () => {
@@ -221,5 +236,66 @@ describe("hitl-channel HTTP Bridge", () => {
         reject(err);
       };
     });
+  });
+
+  const delegationId = "3198df41-67d4-46c0-880b-e4af93771dae";
+
+  it.each([
+    {
+      name: "a voice turn",
+      id: "voice-turn-abc",
+      content: "Voice message",
+      interaction_mode: "voice",
+    },
+    {
+      name: "a delegation using the channel tag",
+      id: delegationId,
+      content: `<workflow_delegation message_id="${delegationId}">Delegated work</workflow_delegation>`,
+      metadata: { message_id: "legacy-id", client_message_id: "legacy-client-id" },
+    },
+    {
+      name: "a delegation using the UUID directly",
+      id: delegationId,
+      content: "Delegated work",
+      replyId: delegationId,
+    },
+    { name: "a message without a phone ID", content: "Plain message" },
+  ])("correlates replies for $name", async ({ name, replyId, ...message }) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${TEST_PORT}/ws?api_key=${TEST_API_KEY}`);
+    try {
+      const meta = await new Promise<Record<string, string>>((resolve, reject) => {
+        onNotification = resolve;
+        ws.onerror = reject;
+        ws.onopen = () => ws.send(JSON.stringify({ type: "user_message", ...message }));
+      });
+
+      const reply = new Promise<ReplyPayload>((resolve) => {
+        ws.onmessage = ({ data }) => {
+          const frame = JSON.parse(data.toString());
+          if (frame.type === "reply" && frame.text === name) resolve(frame);
+        };
+      });
+      const result = await mcpClient.callTool({
+        name: "reply_to_hitl",
+        arguments: { text: name, message_id: replyId ?? meta.message_id },
+      });
+      expect(result.isError).toBeUndefined();
+      expect((await reply).message_id).toEqual(message.id ?? meta.message_id);
+      if (message.id) {
+        if (!replyId) expect(meta.message_id).toBe(message.id);
+        expect(meta.client_message_id).toBe(message.id);
+      } else {
+        expect(meta.message_id).toMatch(/^m\d+-\d+$/);
+      }
+      if (message.interaction_mode) {
+        expect(meta.interaction_mode).toBe(message.interaction_mode);
+      } else {
+        expect(meta.interaction_mode).toBeUndefined();
+      }
+    } finally {
+      onNotification = undefined;
+      ws.close();
+      replyBuffer.drain();
+    }
   });
 });

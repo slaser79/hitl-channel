@@ -626,6 +626,11 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
             description:
               "Full report body in Markdown (max 1 MB / 1,048,576 UTF-8 bytes; larger payloads fail closed without truncation).",
           },
+          message_id: {
+            type: "string",
+            description:
+              "Channel mode only. Pass the inbound channel or workflow delegation message_id to deliver the report as the correlated reply.",
+          },
           stats: {
             type: "array",
             description:
@@ -834,15 +839,14 @@ export function registerHitlTools(
       typeof rawTurnId === "string" && rawTurnId.length > 0 ? rawTurnId : null;
     const acpAuditField =
       acpSessionId !== undefined ? { acp_session_id: acpSessionId } : {};
+    // In daemon mode only end-of-turn delivery resolves a delegation.
+    const messageId =
+      options.mode === "channel" && typeof args.message_id === "string"
+        ? args.message_id
+        : undefined;
 
     if (req.params.name === "reply_to_hitl") {
       const text = args.text as string;
-      // SPEC-HC-005 §4.1/AV7/AV9 — in daemon mode message_id is always
-      // stripped so only the end-of-turn reply can resolve a delegation.
-      const messageId =
-        options.mode === "daemon"
-          ? undefined
-          : (args.message_id as string | undefined);
       const agentId = args.agent_id as string | undefined;
       const rawAttachments = args.attachments;
       const { attachments, warnings } = await resolveAttachments(
@@ -940,6 +944,12 @@ export function registerHitlTools(
         return failReport(
           "invalid_report_input",
           "publish_report `filename` must be a string when provided.",
+        );
+      }
+      if (args.message_id !== undefined && typeof args.message_id !== "string") {
+        return failReport(
+          "invalid_report_input",
+          "publish_report `message_id` must be a string when provided.",
         );
       }
 
@@ -1050,7 +1060,7 @@ export function registerHitlTools(
         options.onWorkerReply?.(acpSessionId, payloadText, [reportAttachment]) === true;
 
       if (!handledByWorker) {
-        broadcastReply(payloadText, undefined, undefined, [reportAttachment], {
+        broadcastReply(payloadText, messageId, undefined, [reportAttachment], {
           acpSessionId: options.mode === "daemon" ? acpSessionId : undefined,
           ...(options.mode === "daemon" && turnId ? { turnId } : {}),
         });

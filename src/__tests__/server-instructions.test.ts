@@ -63,10 +63,11 @@ describe("MCP instructions — SPEC-HITL-CC-001 Phase 3", () => {
     expect(MCP_INSTRUCTIONS).toContain("<workflow_delegation message_id=X>");
   });
 
-  it("requires exactly one reply_to_hitl call per delegation", () => {
+  it("requires one correlated final reply or report per delegation", () => {
     expect(MCP_INSTRUCTIONS).toContain(
-      "reply_to_hitl(message_id=X, content=<your final answer>)"
+      "reply_to_hitl(message_id=X, text=<your final answer>)"
     );
+    expect(MCP_INSTRUCTIONS).toContain("publish_report(message_id=X, …)");
     expect(MCP_INSTRUCTIONS).toContain("EXACTLY ONCE");
   });
 
