@@ -80,7 +80,7 @@ export const DAEMON_INSTRUCTIONS = [
 // workflow delegations. When a paired phone's workflow runner delegates
 // to CC via `ClaudeCodeAgentRunner`, the prompt arrives wrapped in a
 // `<workflow_delegation message_id=X>…</workflow_delegation>` envelope;
-// the runner waits for the FIRST `reply_to_hitl(message_id=X)` and treats
+// the runner waits for the first reply frame with message_id=X and treats
 // it as the workflow step's output. Intermediate replies on the same X
 // drop through the runner's filter into chat-history persistence. The
 // contract is normative for CC, so the wording is appended to the MCP
@@ -88,8 +88,9 @@ export const DAEMON_INSTRUCTIONS = [
 export const WORKFLOW_DELEGATION_CEREMONY = [
   "When you receive an inbound channel notification whose content is wrapped in",
   "`<workflow_delegation message_id=X>…</workflow_delegation>` tags,",
-  "do all your work FIRST, then call `reply_to_hitl(message_id=X, content=<your final answer>)`",
-  "EXACTLY ONCE. Intermediate calls to `reply_to_hitl(message_id=X, …)` for the same X are",
+  "do all your work FIRST. Deliver the final answer EXACTLY ONCE using either",
+  "`reply_to_hitl(message_id=X, text=<your final answer>)` or `publish_report(message_id=X, …)` for a report card.",
+  "Intermediate calls to `reply_to_hitl(message_id=X, …)` for the same X are",
   "dropped by the waiter — only the first matching reply resolves. If you need to chat",
   "informally during the delegation (e.g. confirm receipt), use a different message_id or",
   "omit message_id; only the message_id matching the delegation envelope counts as the",

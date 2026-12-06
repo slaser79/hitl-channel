@@ -1055,8 +1055,8 @@ export function normalizeInboundPayload(body: HitlMessage): NormalizedInbound {
   const meta: Record<string, unknown> = {
     sender_id: senderId,
     ...(agentId ? { agent_id: agentId } : {}),
-    ...(clientMessageId ? { client_message_id: clientMessageId } : {}),
     ...extraMeta,
+    ...(clientMessageId ? { client_message_id: clientMessageId } : {}),
     ...(choicesId ? { choices_id: choicesId } : {}),
     ...(optionId ? { option_id: optionId } : {}),
     ...(interactionMode ? { interaction_mode: interactionMode } : {}),

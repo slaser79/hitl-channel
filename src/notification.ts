@@ -22,10 +22,10 @@ export async function sendChannelNotification(
   const agentId = meta.agent_id;
 
   const channelMeta: ChannelMeta = {
-    message_id: `m${Date.now()}-${++msgSeq}`,
     ts: new Date().toISOString(),
     sender_id: senderId,
     ...meta,
+    message_id: meta.client_message_id ?? meta.message_id ?? `m${Date.now()}-${++msgSeq}`,
   };
 
   if (agentId) {
