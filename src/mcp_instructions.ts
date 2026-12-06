@@ -46,11 +46,11 @@ export const DAEMON_PEER_ORCHESTRATION_ORDERS = [
   "`get_phone_run` inspects a dispatched run's status and output.",
 ].join(" ");
 
-// SPEC-HITL-APP-10841 Phase 1 — unified phone-first GenUI presentation (D1),
-// parser-verified ```ui micro-cheatsheet, choices, and SPEC-10834 voice orders.
-// Composed into BOTH DAEMON_INSTRUCTIONS (agy/codex/hermes) and MCP_INSTRUCTIONS
-// (claude-code); kept <= 250 added tokens and harmonized with Issue #61's
-// E1_PRESENTATION_SENTENCE on reply_to_hitl.
+// SPEC-HITL-APP-10841 Phase 1 + TL;DR Phase 2 (hitl-app#14623) — unified phone-first
+// GenUI presentation (D1), parser-verified ```ui micro-cheatsheet, choices, and
+// SPEC-10834 voice/TL;DR orders. Composed into BOTH DAEMON_INSTRUCTIONS
+// (agy/codex/hermes) and MCP_INSTRUCTIONS (claude-code); kept <= 280 added
+// tokens and harmonized with Issue #61's E1_PRESENTATION_SENTENCE on reply_to_hitl.
 export const PHONE_PRESENTATION_AND_VOICE_ORDERS = [
   'Phone UI (D1): Shaped answers (options, plan, status, steps, numbers, result): ONE ```ui card; short chat/social/code: plain words. Long write-ups/audits/specs: publish_report if listed (else View as report).',
   "```ui",
@@ -66,7 +66,7 @@ export const PHONE_PRESENTATION_AND_VOICE_ORDERS = [
   "```",
   'Text: "h3"|"body"|"caption"; Embed: "widget-stat"|"widget-table" (data={...}). Charts/forms: call_phone_tool("load_skill", {"name": "composable-ui"}).',
   'Choices: End-of-turn: Button(..., onTap=reply("...")) in card; mid-turn interrupts: present_choices_to_hitl.',
-  "Voice: On [INTERACTION_MODE: voice], speak 1-3 plain sentences (no markdown, bullets, dashes, asterisks, tables, fences); if shaped, brief summary then one ```ui card.",
+  "Voice: Lead every card or long answer with a 1-3 sentence plain TL;DR that says what is on screen and the takeaway, then one ```ui card; in voice mode that TL;DR is what the user hears. On [INTERACTION_MODE: voice], keep speech plain (no markdown, bullets, dashes, asterisks, tables, fences).",
 ].join("\n");
 
 export const DAEMON_INSTRUCTIONS = [

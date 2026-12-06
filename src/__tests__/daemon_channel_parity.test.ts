@@ -221,7 +221,7 @@ describe("Issue #61 — GenUI E1 presentation sentence in reply_to_hitl descript
   it("SPEC-HITL-APP-10841 AV11: both DAEMON_INSTRUCTIONS and MCP_INSTRUCTIONS share PHONE_PRESENTATION_AND_VOICE_ORDERS within budget", () => {
     expect(DAEMON_INSTRUCTIONS).toContain(PHONE_PRESENTATION_AND_VOICE_ORDERS);
     expect(MCP_INSTRUCTIONS).toContain(PHONE_PRESENTATION_AND_VOICE_ORDERS);
-    expect(Math.ceil(PHONE_PRESENTATION_AND_VOICE_ORDERS.length / 4)).toBeLessThanOrEqual(250);
+    expect(Math.ceil(PHONE_PRESENTATION_AND_VOICE_ORDERS.length / 4)).toBeLessThanOrEqual(280);
   });
 
   it("SPEC-HITL-APP-10841 AV14: publish_report exposes self-documenting schema in both daemon and channel catalogs", async () => {
