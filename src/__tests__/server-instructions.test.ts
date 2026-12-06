@@ -99,7 +99,17 @@ describe("SPEC-HITL-APP-10841 Phase 1 (AV11) — Unified presentation, micro-che
     expect(PHONE_PRESENTATION_AND_VOICE_ORDERS).toContain('onTap=reply("');
     expect(PHONE_PRESENTATION_AND_VOICE_ORDERS).toContain("present_choices_to_hitl");
 
-    // SPEC-10834 voice rule
+    // SPEC-10834 voice rule & TL;DR Phase 2 (hitl-app#14623 / hitl-channel#84)
+    const voiceLine = PHONE_PRESENTATION_AND_VOICE_ORDERS.split("\n").find((l) =>
+      l.startsWith("Voice:")
+    );
+    expect(voiceLine).toBeDefined();
+    expect(voiceLine).toContain(
+      "Lead every card or long answer with a 1-3 sentence plain TL;DR that says what is on screen and the takeaway, then one ```ui card; in voice mode that TL;DR is what the user hears."
+    );
+    const dontList = "(no markdown, bullets, dashes, asterisks, tables, fences)";
+    expect(voiceLine).toContain(dontList);
+    expect(PHONE_PRESENTATION_AND_VOICE_ORDERS.split(dontList).length - 1).toBe(1);
     expect(PHONE_PRESENTATION_AND_VOICE_ORDERS).toContain("[INTERACTION_MODE: voice]");
     expect(PHONE_PRESENTATION_AND_VOICE_ORDERS).toContain("1-3");
     expect(PHONE_PRESENTATION_AND_VOICE_ORDERS).toContain("no markdown");
@@ -156,10 +166,10 @@ describe("SPEC-HITL-APP-10841 Phase 1 (AV11) — Unified presentation, micro-che
     }
   });
 
-  it("stays within the <= 250 added-token budget", () => {
+  it("stays within the <= 280 added-token budget", () => {
     const approxTokensByChars = Math.ceil(PHONE_PRESENTATION_AND_VOICE_ORDERS.length / 4);
     const whitespaceWords = PHONE_PRESENTATION_AND_VOICE_ORDERS.trim().split(/\s+/).length;
-    expect(approxTokensByChars).toBeLessThanOrEqual(250);
+    expect(approxTokensByChars).toBeLessThanOrEqual(280);
     expect(whitespaceWords).toBeLessThanOrEqual(160);
   });
 });
