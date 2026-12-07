@@ -997,6 +997,7 @@ interface WorkerRunState {
   cancelReason?: string;
   terminalEmitted: boolean;
   ws?: HitlWebSocket;
+  lastDeltaSeq: number;
   accumulatedReplyTexts: string[];
   accumulatedAttachments: HitlAttachment[];
 }
@@ -1848,12 +1849,19 @@ export class AcpSessionManager {
     delta: string,
     opts?: { truncated?: boolean },
   ): void {
+    const seq = ++turn.deltaSeq;
+    if (turn.isWorker && turn.workerRunId) {
+      const runState = this.workerRunsById.get(turn.workerRunId);
+      if (runState && seq > runState.lastDeltaSeq) {
+        runState.lastDeltaSeq = seq;
+      }
+    }
     const frame: StreamDeltaFrame = {
       type: "stream_delta",
       sessionId: turn.sessionId,
       turnId: turn.turnId,
       ...(turn.workerRunId ? { runId: turn.workerRunId } : {}),
-      seq: ++turn.deltaSeq,
+      seq,
       delta,
       ...(opts?.truncated ? { truncated: true } : {}),
     };
@@ -2033,6 +2041,7 @@ export class AcpSessionManager {
     delegationMessageId?: string | null;
     clientMessageId?: string | null;
     cancelledByCommand?: boolean;
+    deltaSeq?: number;
     toolSteps?: Map<string, ToolStepSummary>;
   }): RunningTurn {
     return {
@@ -2051,7 +2060,7 @@ export class AcpSessionManager {
       replyToolCalled: false,
       cancelledByCommand: params.cancelledByCommand ?? false,
       permissionDenied: false,
-      deltaSeq: 0,
+      deltaSeq: params.deltaSeq ?? 0,
       pendingDeltaText: "",
       deltaTimer: null,
       emittedDeltaBytes: 0,
@@ -2507,6 +2516,61 @@ export class AcpSessionManager {
 
         for (const step of turn.toolSteps.values()) {
           const progressFrame = this.buildToolProgressFrame(turn, step);
+          this.sendControlToClientFn(
+            ws,
+            progressFrame as unknown as Record<string, unknown>,
+            "streaming",
+          );
+        }
+      }
+
+      for (const workerTurn of this.runningTurns.values()) {
+        if (
+          !workerTurn.isWorker ||
+          !workerTurn.streamDeltas ||
+          workerTurn.settled ||
+          workerTurn === turn
+        ) {
+          continue;
+        }
+        const features = ws.data.features;
+        const hadStreaming = features.delete("streaming");
+        try {
+          this.flushPendingTurnDelta(workerTurn);
+        } finally {
+          if (hadStreaming) {
+            features.add("streaming");
+          }
+        }
+
+        const accumulated = workerTurn.chunks.join("");
+        if (accumulated.length > 0) {
+          const totalBytes = Buffer.byteLength(accumulated, "utf8");
+          const truncated = totalBytes > MAX_RECONNECT_SNAPSHOT_BYTES;
+          const snapshot = truncated
+            ? truncateUtf8Bytes(accumulated, MAX_RECONNECT_SNAPSHOT_BYTES)
+            : accumulated;
+          const snapshotFrame: StreamDeltaFrame = {
+            type: "stream_delta",
+            sessionId: workerTurn.sessionId,
+            turnId: workerTurn.turnId,
+            ...(workerTurn.workerRunId
+              ? { runId: workerTurn.workerRunId }
+              : {}),
+            seq: workerTurn.deltaSeq,
+            delta: snapshot,
+            reset: true,
+            ...(truncated ? { truncated: true } : {}),
+          };
+          this.sendControlToClientFn(
+            ws,
+            snapshotFrame as unknown as Record<string, unknown>,
+            "streaming",
+          );
+        }
+
+        for (const step of workerTurn.toolSteps.values()) {
+          const progressFrame = this.buildToolProgressFrame(workerTurn, step);
           this.sendControlToClientFn(
             ws,
             progressFrame as unknown as Record<string, unknown>,
@@ -5859,6 +5923,7 @@ export class AcpSessionManager {
       cancelled: false,
       terminalEmitted: false,
       ws,
+      lastDeltaSeq: 0,
       accumulatedReplyTexts: [],
       accumulatedAttachments: [],
     };
@@ -6506,6 +6571,19 @@ export class AcpSessionManager {
     prevTurn?: RunningTurn,
   ): Promise<void> {
     const { sessionId, client } = entry;
+    if (prevTurn) {
+      this.flushPendingTurnDelta(prevTurn);
+    }
+    const sameRunSteer =
+      prevTurn !== undefined &&
+      prevTurn.workerRunId !== undefined &&
+      prevTurn.workerRunId === runState?.runId;
+    const initialDeltaSeq = runState
+      ? Math.max(
+          runState.lastDeltaSeq,
+          sameRunSteer && prevTurn ? prevTurn.deltaSeq : 0,
+        )
+      : 0;
     const turn = this.createRunningTurn({
       turnId: `wturn-${this.nowMs()}-${++this.turnSeq}`,
       sessionId,
@@ -6513,14 +6591,16 @@ export class AcpSessionManager {
       workerRunId: runState?.runId,
       streamDeltas: Boolean(runState?.streamDeltas),
       cancelledByCommand: runState?.cancelled ?? false,
+      deltaSeq: initialDeltaSeq,
     });
 
     if (prevTurn) {
-      this.flushPendingTurnDelta(prevTurn);
       for (const [id, step] of prevTurn.toolSteps) {
-        if (step.status === "in_progress") turn.toolSteps.set(id, step);
+        if (sameRunSteer || step.status === "in_progress") {
+          turn.toolSteps.set(id, step);
+        }
       }
-      prevTurn.workerSteeredWithinRun = prevTurn.workerRunId === turn.workerRunId;
+      prevTurn.workerSteeredWithinRun = sameRunSteer;
       if (prevTurn.workerSteeredWithinRun) {
         // Both prompts contribute to the same terminal output, even on rollback.
         turn.chunks = prevTurn.chunks;
@@ -6531,7 +6611,9 @@ export class AcpSessionManager {
     this.runningTurns.set(sessionId, turn);
     if (runState) this.bindWorkerRun(entry, runState);
     this.getWorkerProcessForClient(client)?.busySessionIds.add(sessionId);
-    if (turn.streamDeltas) this.emitToolProgressSnapshot(turn);
+    if (turn.streamDeltas && !sameRunSteer) {
+      this.emitToolProgressSnapshot(turn);
+    }
 
     try {
       if (turn.cancelledByCommand) {
@@ -6564,10 +6646,21 @@ export class AcpSessionManager {
           this.runningTurns.get(sessionId) === turn &&
           (err instanceof AcpRpcError || isConcurrencyBusyError(err))
         ) {
-          if (prevTurn.workerSteeredWithinRun) this.flushPendingTurnDelta(turn);
-          for (const id of prevTurn.toolSteps.keys()) {
-            const updated = turn.toolSteps.get(id);
-            if (updated) prevTurn.toolSteps.set(id, updated);
+          if (prevTurn.workerSteeredWithinRun) {
+            this.flushPendingTurnDelta(turn);
+            prevTurn.deltaSeq = Math.max(prevTurn.deltaSeq, turn.deltaSeq);
+          }
+          for (const [id, updated] of turn.toolSteps) {
+            if (prevTurn.workerSteeredWithinRun || prevTurn.toolSteps.has(id)) {
+              if (
+                !prevTurn.toolSteps.has(id) &&
+                prevTurn.toolSteps.size >= MAX_TOOL_STEPS
+              ) {
+                const oldestKey = prevTurn.toolSteps.keys().next().value;
+                if (oldestKey !== undefined) prevTurn.toolSteps.delete(oldestKey);
+              }
+              prevTurn.toolSteps.set(id, updated);
+            }
           }
           prevTurn.supersededByTurnId = null;
           this.runningTurns.set(sessionId, prevTurn);
