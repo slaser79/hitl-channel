@@ -1979,5 +1979,213 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
       expect(h.terminal("run-3").map((event) => event.kind)).toEqual(["cancelled"]);
       h.idle();
     });
+
+    it("keeps stream_delta seq strictly monotonic across same-run steers and queued follow-ups", async () => {
+      const h = worker("agy");
+      await h.start("run-1");
+      h.chunk("Initial ");
+      // Force initial delta flush via same-run steer
+      await h.message("run-1");
+      h.chunk("steered status ");
+      // Force second flush via another steer
+      await h.message("run-1");
+      h.chunk("follow-up.");
+      h.finish(0);
+      h.finish(1);
+      h.finish(2);
+      await waitFor(() => h.terminal("run-1").length === 1);
+
+      const deltas = h.ws.frames.filter(
+        (f) => f.type === "stream_delta" && f.runId === "run-1",
+      );
+      expect(deltas.map((d) => d.delta)).toEqual([
+        "Initial ",
+        "steered status ",
+        "follow-up.",
+      ]);
+      expect(deltas.map((d) => d.seq)).toEqual([1, 2, 3]);
+      h.idle();
+
+      // Queue-only harness (codex): queued follow-up turn on the same runId also stays monotonic
+      const qh = worker("codex");
+      await qh.start("run-q");
+      qh.chunk("First ");
+      await qh.message("run-q");
+      qh.finish(0);
+      await waitFor(() => qh.prompts.length === 2);
+      qh.chunk("Second.");
+      qh.finish(1);
+      await waitFor(() => qh.terminal("run-q").length === 1);
+
+      const qDeltas = qh.ws.frames.filter(
+        (f) => f.type === "stream_delta" && f.runId === "run-q",
+      );
+      expect(qDeltas.map((d) => d.delta)).toEqual(["First ", "Second."]);
+      expect(qDeltas.map((d) => d.seq)).toEqual([1, 2]);
+      qh.idle();
+    });
+
+    it("replays active worker stream_delta{reset:true} and tool_progress on handleClientHello reconnect", async () => {
+      const h = worker("agy");
+      await h.start("run-1");
+      h.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-1",
+        name: "read_file",
+        title: "Read acp_session_manager.ts",
+        status: "completed",
+      });
+      h.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-2",
+        name: "run_command",
+        title: "Run gh pr checks",
+        status: "in_progress",
+      });
+      h.chunk("Initial update. ");
+      // Same-run steer preserves completed + in-progress tool steps & accumulated prose
+      await h.message("run-1");
+      h.chunk("Steered reply text.");
+
+      // Simulate a reconnecting phone client sending client_hello
+      const reconnectedWs = makeMockSocket({
+        features: ["peer_orchestration", "streaming"],
+      });
+      clients.add(reconnectedWs);
+      h.handlers.onClientHello!(reconnectedWs);
+
+      const replayedDeltas = reconnectedWs.frames.filter(
+        (f) => f.type === "stream_delta" && f.runId === "run-1",
+      );
+      expect(replayedDeltas).toHaveLength(1);
+      expect(replayedDeltas[0]).toMatchObject({
+        type: "stream_delta",
+        runId: "run-1",
+        sessionId: h.sessionId,
+        reset: true,
+        delta: "Initial update. Steered reply text.",
+      });
+      expect(Number(replayedDeltas[0]!.seq)).toBeGreaterThanOrEqual(2);
+
+      const replayedTools = reconnectedWs.frames.filter(
+        (f) => f.type === "tool_progress" && f.runId === "run-1",
+      );
+      expect(replayedTools.map((f) => [f.toolCallId, f.status])).toEqual([
+        ["tc-1", "completed"],
+        ["tc-2", "in_progress"],
+      ]);
+
+      // Subsequent delta on the active turn must have seq strictly > replayed snapshot seq
+      h.chunk(" More.");
+      h.finish(0);
+      h.finish(1);
+      await waitFor(() => h.terminal("run-1").length === 1);
+      const liveAfterReconnect = reconnectedWs.frames.filter(
+        (f) => f.type === "stream_delta" && f.runId === "run-1" && f.reset !== true,
+      );
+      expect(liveAfterReconnect).toHaveLength(1);
+      expect(liveAfterReconnect[0]!.delta).toBe(" More.");
+      expect(Number(liveAfterReconnect[0]!.seq)).toBeGreaterThan(
+        Number(replayedDeltas[0]!.seq),
+      );
+      h.idle();
+    });
+
+    it("replays worker tool_progress without empty stream_delta reset when no prose exists yet, and skips non-streaming workers", async () => {
+      const h = worker("agy");
+      await h.start("run-tools-only");
+      h.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-only",
+        name: "grep_search",
+        title: "Search handleClientHello",
+        status: "in_progress",
+      });
+
+      const reconnectedWs = makeMockSocket({
+        features: ["peer_orchestration", "streaming"],
+      });
+      clients.add(reconnectedWs);
+      h.handlers.onClientHello!(reconnectedWs);
+
+      expect(
+        reconnectedWs.frames.filter(
+          (f) => f.type === "stream_delta" && f.runId === "run-tools-only",
+        ),
+      ).toHaveLength(0);
+      expect(
+        reconnectedWs.frames.filter(
+          (f) => f.type === "tool_progress" && f.runId === "run-tools-only",
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          type: "tool_progress",
+          runId: "run-tools-only",
+          toolCallId: "tc-only",
+          status: "in_progress",
+        }),
+      ]);
+
+      h.finish(0);
+      await waitFor(() => h.terminal("run-tools-only").length === 1);
+      h.idle();
+
+      // Non-streaming worker (stream_deltas omitted/false) must NOT replay on client_hello
+      const nh = worker("agy");
+      await nh.control({
+        type: "host_run_start",
+        run_id: "run-no-stream",
+        prompt: "quiet",
+        external_session_key: "thread:quiet:worker",
+      });
+      nh.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-quiet",
+        name: "read_file",
+        title: "Read secret.ts",
+        status: "in_progress",
+      });
+      nh.chunk("Hidden text");
+      const quietWs = makeMockSocket({
+        features: ["peer_orchestration", "streaming"],
+      });
+      clients.add(quietWs);
+      nh.handlers.onClientHello!(quietWs);
+      expect(
+        quietWs.frames.filter(
+          (f) =>
+            (f.type === "stream_delta" || f.type === "tool_progress") &&
+            f.runId === "run-no-stream",
+        ),
+      ).toHaveLength(0);
+      nh.finish(0);
+      await waitFor(() => nh.terminal("run-no-stream").length === 1);
+      nh.idle();
+    });
+
+    it("keeps stream_delta seq monotonic when a same-run steer rolls back on RPC error", async () => {
+      const h = worker("agy");
+      await h.start("run-rb");
+      h.chunk("Part 1 ");
+      await h.message("run-rb");
+      h.chunk("Mid ");
+      h.reject(1);
+      await waitFor(() => h.owner().every((runId) => runId === "run-rb"));
+      h.chunk("Part 2 ");
+      h.finish(0);
+      await waitFor(() => h.prompts.length === 3);
+      h.chunk("Retry.");
+      h.finish(2);
+      await waitFor(() => h.terminal("run-rb").length === 1);
+
+      const seqs = h.ws.frames
+        .filter((f) => f.type === "stream_delta" && f.runId === "run-rb")
+        .map((f) => Number(f.seq));
+      expect(seqs.length).toBeGreaterThanOrEqual(3);
+      for (let i = 1; i < seqs.length; i++) {
+        expect(seqs[i]!).toBeGreaterThan(seqs[i - 1]!);
+      }
+      h.idle();
+    });
   });
 });
