@@ -2534,11 +2534,13 @@ export class AcpSessionManager {
           continue;
         }
         const features = ws.data.features;
-        features.delete("streaming");
+        const hadStreaming = features.delete("streaming");
         try {
           this.flushPendingTurnDelta(workerTurn);
         } finally {
-          features.add("streaming");
+          if (hadStreaming) {
+            features.add("streaming");
+          }
         }
 
         const accumulated = workerTurn.chunks.join("");
