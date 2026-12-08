@@ -205,18 +205,22 @@ export function buildPublishReportPayload(params: {
     );
   }
 
+  // Vertical layout: "Open report" stays the first (primary) row; follow-up
+  // actions render as a `widget-choices` embed, i.e. the app's existing
+  // choice-button list (full-width stacked options, same look as
+  // present_choices / ```choices). A choice tap sends its label as the user's
+  // reply, so the label IS the reply text (`reply_text` when provided).
   const actionChildren = ["open_report"];
   const actionLines: string[] = [
     `open_report = Button(label="Open report", variant="primary", onTap=openUrl("hitl-report://${params.reportId}"))`,
   ];
-  for (let i = 0; i < actions.length; i++) {
-    const id = `action_${i}`;
-    const action = actions[i]!;
-    const replyText = action.reply_text ?? action.label;
-    actionChildren.push(id);
-    actionLines.push(
-      `${id} = Button(label="${escapeDslString(action.label)}", variant="secondary", onTap=reply("${escapeDslString(replyText)}"))`,
-    );
+  if (actions.length > 0) {
+    const choiceItems = actions.map((action, i) => {
+      const replyText = action.reply_text ?? action.label;
+      return `{id: "action_${i}", label: "${escapeDslString(replyText)}"}`;
+    });
+    actionChildren.push("picks");
+    actionLines.push(`picks = Embed(widget="widget-choices", data={choices: [${choiceItems.join(", ")}]})`);
   }
 
   const uiLines = [
@@ -227,7 +231,7 @@ export function buildPublishReportPayload(params: {
     `summary_text = Text(text="${safeSummary}", variant="body")`,
     ...statLines,
     "divider = Divider()",
-    `actions = Row(children=[${actionChildren.join(", ")}])`,
+    `actions = Column(children=[${actionChildren.join(", ")}])`,
     ...actionLines,
   ];
 

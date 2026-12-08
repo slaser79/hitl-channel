@@ -186,9 +186,10 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
       expect(reply.text).toContain(
         `Button(label="Open report", variant="primary", onTap=openUrl("hitl-report://${body.report_id}"))`,
       );
-      expect(reply.text).toContain('Button(label="Approve", variant="secondary", onTap=reply("Approve"))');
+      expect(reply.text).toContain("actions = Column(children=[open_report, picks])");
+      expect(reply.text).not.toContain("Row(");
       expect(reply.text).toContain(
-        'Button(label="Request changes", variant="secondary", onTap=reply("Please revise section 2"))',
+        'picks = Embed(widget="widget-choices", data={choices: [{id: "action_0", label: "Approve"}, {id: "action_1", label: "Please revise section 2"}]})',
       );
 
       if (mode === "daemon") {
@@ -322,6 +323,26 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
     expect(replySentCalls.length).toBe(1);
   });
 
+  it("AV6d: report card stacks actions vertically with Open report first and never uses a Row", () => {
+    const withActions = buildPublishReportPayload({
+      reportId: "rpt_1_abcd1234",
+      title: "T",
+      summary: "s",
+      actions: [{ label: "Approve" }, { label: "Revise", reply_text: "Please revise" }, { label: "Defer" }],
+    });
+    expect(withActions).toContain("actions = Column(children=[open_report, picks])");
+    expect(withActions).toContain(
+      'picks = Embed(widget="widget-choices", data={choices: [{id: "action_0", label: "Approve"}, {id: "action_1", label: "Please revise"}, {id: "action_2", label: "Defer"}]})',
+    );
+    expect(withActions).not.toContain("Row(");
+    expect(withActions).not.toContain('variant="secondary"');
+
+    const noActions = buildPublishReportPayload({ reportId: "rpt_1_abcd1234", title: "T", summary: "s" });
+    expect(noActions).toContain("actions = Column(children=[open_report])");
+    expect(noActions).not.toContain("Row(");
+    expect(noActions).not.toContain("widget-choices");
+  });
+
   it("AV6c: safely escapes quotes, backslashes, newlines, tabs, and triple backticks in DSL literals and sanitizes filenames", () => {
     expect(escapeDslString('A "quoted" \\ path\nLine 2\t```end')).toBe(
       'A \\"quoted\\" \\\\ path\\nLine 2\\t``\\`end',
@@ -350,7 +371,7 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
     expect(uiBody).not.toContain("```");
     expect(uiBody).toContain('data={label: "Path \\"C:\\\\tmp\\"", value: "100%\\nOK"}');
     expect(uiBody).toContain(
-      'Button(label="Ship \\"now\\"", variant="secondary", onTap=reply("Confirm\\n\\"ship\\" \\\\ yes"))',
+      'picks = Embed(widget="widget-choices", data={choices: [{id: "action_0", label: "Confirm\\n\\"ship\\" \\\\ yes"}]})',
     );
     expect(uiBody).toContain(
       'Button(label="Open report", variant="primary", onTap=openUrl("hitl-report://rpt_1_abcd1234"))',
