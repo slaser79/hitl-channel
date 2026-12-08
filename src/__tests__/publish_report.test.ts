@@ -587,7 +587,9 @@ describe("SPEC-HITL-APP-10841 Phase 2 — publish_report MCP tool & worker trans
     expect(completed.output).toBeDefined();
     expect(completed.output!.startsWith("Diagnostics finished cleanly.\n\n```ui\n")).toBe(true);
     expect(completed.output).toContain('@title "Squad Diagnostics"');
-    expect(completed.output).toContain('Button(label="Ship PR", variant="secondary", onTap=reply("Ship PR"))');
+    expect(completed.output).toContain(
+      'picks = Embed(widget="widget-choices", data={choices: [{id: "action_0", label: "Ship PR"}]})',
+    );
     expect(completed.attachments).toBeDefined();
     expect(completed.attachments!.length).toBe(1);
     const att = completed.attachments![0]!;
