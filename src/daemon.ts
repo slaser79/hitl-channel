@@ -13,9 +13,10 @@ import {
 import { pruneOldAuditFiles } from "./audit.js";
 import { getChannelHome } from "./channel_home.js";
 import { replyBuffer, startHttpBridge } from "./http_bridge.js";
-import { getHostname, getIdentity } from "./identity.js";
+import { getHostname, getIdentity, resolveAdvertisedPeerUrl } from "./identity.js";
 import { registerHitlTools } from "./mcp_tools.js";
 import { startMDNS, stopMDNS } from "./mdns.js";
+import { P2pThreadOwner } from "./p2p_thread_owner.js";
 import { cleanupExpiredPairings } from "./pairing.js";
 import type {
   HitlAttachment,
@@ -178,6 +179,7 @@ export interface LoopbackMcpServerOptions {
   ) => { handled: boolean; requestId?: string; error?: string };
   onChoicesPresented?: (choiceId: string, acpSessionId?: string | null) => void;
   onReplySent?: (acpSessionId?: string | null) => void;
+  getP2pOwner?: () => P2pThreadOwner | null;
 }
 
 export interface LoopbackMcpServerHandle {
@@ -280,6 +282,7 @@ export function startLoopbackMcpServer(
         onWorkerQuestions: opts.onWorkerQuestions,
         onChoicesPresented: opts.onChoicesPresented,
         onReplySent: opts.onReplySent,
+        getP2pOwner: opts.getP2pOwner,
       });
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -350,6 +353,9 @@ export interface StartDaemonOptions {
   workerIdleTtlMs?: number;
   maxWorkerProcesses?: number;
   dangerouslySkipPermissions?: boolean;
+  p2pDbPath?: string;
+  peerUrl?: string | null;
+  p2pRetryPollMs?: number;
 }
 
 export interface DaemonHandle {
@@ -359,6 +365,7 @@ export interface DaemonHandle {
   instanceId: string;
   displayName: string;
   manager: AcpSessionManager;
+  p2pOwner: P2pThreadOwner;
   shutdown: () => Promise<void>;
 }
 
@@ -405,6 +412,13 @@ export async function startDaemon(
 
   let manager!: AcpSessionManager;
 
+  const p2pOwner = new P2pThreadOwner({
+    instanceId: identity.instanceId,
+    dbPath: options.p2pDbPath,
+    peerUrl: options.peerUrl ?? null,
+    retryPollMs: options.p2pRetryPollMs,
+  });
+
   const mcpHandle = startLoopbackMcpServer({
     getFallbackAcpSessionId: () => manager.getAttributionSessionId(),
     getFallbackTurnId: () => manager.getActiveTurnId(),
@@ -421,6 +435,7 @@ export async function startDaemon(
     onChoicesPresented: (choiceId, sid) =>
       manager.onChoicesPresented(choiceId, sid),
     onReplySent: (sid) => manager.onReplySent(sid),
+    getP2pOwner: () => p2pOwner,
   });
 
   const concurrentSessions =
@@ -442,12 +457,25 @@ export async function startDaemon(
     workerIdleTtlMs: options.workerIdleTtlMs,
     maxWorkerProcesses: options.maxWorkerProcesses,
     dangerouslySkipPermissions,
+    p2pOwner,
     onPairingCode: async (code) => {
       process.stdout.write(`PAIRING CODE: ${code}\n`);
       if (options.enableDesktopNotifications !== false) {
         notifyDesktopPairingCode(code);
       }
       await options.onPairingCode?.(code);
+    },
+  });
+
+  p2pOwner.setLocalDispatch({
+    onRunStart: async (payload) => {
+      await manager.handleP2pRunStart(payload);
+    },
+    onRunMessage: async (payload) => {
+      await manager.handleP2pRunMessage(payload);
+    },
+    onRunCancel: async (payload) => {
+      await manager.handleP2pRunCancel(payload);
     },
   });
 
@@ -460,6 +488,7 @@ export async function startDaemon(
     peerOrchestration: true,
     concurrentSessions,
     midTurnSteering: harnessDef.midTurnSteerStrategy === "concurrent_prompt",
+    p2pChannels: p2pOwner.isHealthy(),
   };
 
   const httpServer = startHttpBridge(manager.getInboundHandlers(), {
@@ -468,8 +497,21 @@ export async function startDaemon(
     harness,
     capabilities: daemonCapabilities,
     replyOutboxInstanceId: identity.instanceId,
+    peerUrl: options.peerUrl,
+    p2pOwner,
+    onP2pPeerRunStart: (payload, verified) =>
+      manager.handleP2pRunStart(payload, verified),
+    onP2pPeerRunMessage: (payload, verified) =>
+      manager.handleP2pRunMessage(payload, verified),
+    onP2pPeerRunCancel: (payload, verified) =>
+      manager.handleP2pRunCancel(payload, verified),
   });
   const actualPort = httpServer.port ?? requestedPort;
+  p2pOwner.setPeerUrl(
+    options.peerUrl !== undefined
+      ? options.peerUrl
+      : resolveAdvertisedPeerUrl(actualPort),
+  );
 
   const useMdns = options.enableMdns !== false;
   if (useMdns) {
@@ -507,6 +549,11 @@ export async function startDaemon(
     clearInterval(pairingCleanupInterval);
     await manager.shutdown();
     try {
+      p2pOwner.close();
+    } catch {
+      // ignore
+    }
+    try {
       httpServer.stop(true);
     } catch {
       // ignore
@@ -533,6 +580,7 @@ export async function startDaemon(
     instanceId: identity.instanceId,
     displayName: identity.displayName,
     manager,
+    p2pOwner,
     shutdown,
   };
 }

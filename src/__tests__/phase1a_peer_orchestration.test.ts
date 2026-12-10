@@ -588,7 +588,9 @@ describe("SPEC-HITL-APP-10832 Phase 1a — Peer Orchestration (AV1, AV1b, AV4, A
       JSON.parse(unboundJson.result!.content![0]!.text).error,
     ).toBe("missing_session_binding");
 
-    // 6. Complete interactive & worker 1; check session_list excludes workers
+    // 6. Complete interactive & worker 1; check session_list excludes workers.
+    // SPEC-HITL-APP-10848: settleWorkerTurn suppresses `completed` while pending
+    // MCP choices/questions remain unresolved, so resolve both parked prompts.
     const p1 = pendingPrompts.get("acp-sess-1")!;
     p1.peer.emit({
       jsonrpc: "2.0",
@@ -601,6 +603,53 @@ describe("SPEC-HITL-APP-10832 Phase 1a — Peer Orchestration (AV1, AV1b, AV4, A
       id: p2.id,
       result: { stopReason: "end_turn" },
     });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(
+      wsFrames.some(
+        (f) =>
+          f.type === "host_run_event" &&
+          f.run_id === "wrun-1" &&
+          f.kind === "completed",
+      ),
+    ).toBe(false);
+
+    const choiceReq = wsFrames.find(
+      (f) =>
+        f.type === "host_run_event" &&
+        f.run_id === "wrun-1" &&
+        f.kind === "permission_request" &&
+        f.tool_name === "present_choices_to_hitl",
+    )!;
+    const questionsReq = wsFrames.find(
+      (f) =>
+        f.type === "host_run_event" &&
+        f.run_id === "wrun-1" &&
+        f.kind === "permission_request" &&
+        f.tool_name === "present_questions_to_hitl",
+    )!;
+    ws.send(
+      JSON.stringify({
+        type: "host_run_message",
+        run_id: "wrun-1",
+        acp_session_id: "acp-sess-2",
+        event_id: "res-choice-1",
+        kind: "permission_response",
+        choices_id: choiceReq.choices_id,
+        option_id: "SQLite",
+      }),
+    );
+    ws.send(
+      JSON.stringify({
+        type: "host_run_message",
+        run_id: "wrun-1",
+        acp_session_id: "acp-sess-2",
+        event_id: "res-q-1",
+        kind: "permission_response",
+        choices_id: questionsReq.choices_id,
+        answers: [{ header: "Mode", selected: ["Fast"] }],
+        cancelled: false,
+      }),
+    );
     await waitFor(() =>
       wsFrames.some(
         (f) =>
@@ -615,7 +664,7 @@ describe("SPEC-HITL-APP-10832 Phase 1a — Peer Orchestration (AV1, AV1b, AV4, A
         f.run_id === "wrun-1" &&
         f.kind === "completed",
     ) as unknown as HostRunEventFrame;
-    expect(done1.output).toBe("chunk:acp-sess-2");
+    expect(done1.output).toContain("questions_batch_response");
 
     ws.send(JSON.stringify({ type: "session_list_request", requestId: "sl-1" }));
     await waitFor(() =>

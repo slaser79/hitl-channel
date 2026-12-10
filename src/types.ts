@@ -32,6 +32,10 @@ export interface ChannelMeta {
   ts: string;
   sender_id: string;
   agent_id?: string;
+  p2p_channel_id?: string;
+  p2p_thread_id?: string;
+  p2p_run_id?: string;
+  p2p_stop_generation?: string;
   [key: string]: any;
 }
 

@@ -243,7 +243,7 @@ describe("SPEC-HITL-APP-10831 Phase 2 AV5 & AV6: models, session_set_model, comm
       commands: false,
       peerOrchestration: false,
       concurrentSessions: false,
-      p2pChannels: true,
+      p2pChannels: false,
     });
 
     const daemon = await startDaemon({

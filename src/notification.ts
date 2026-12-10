@@ -32,6 +32,21 @@ export async function sendChannelNotification(
     channelMeta.agent_id = agentId;
   }
 
+  // SPEC-HITL-APP-10848: pass through P2P channel turn metadata explicitly as strings.
+  for (const key of [
+    "p2p_channel_id",
+    "p2p_thread_id",
+    "p2p_run_id",
+    "p2p_stop_generation",
+  ] as const) {
+    const val = meta[key];
+    if (val === undefined || val === null || val === "") {
+      delete channelMeta[key];
+    } else {
+      channelMeta[key] = typeof val === "string" ? val : String(val);
+    }
+  }
+
   const isVoiceMode =
     typeof channelMeta.interaction_mode === "string" &&
     channelMeta.interaction_mode.trim().toLowerCase() === "voice";

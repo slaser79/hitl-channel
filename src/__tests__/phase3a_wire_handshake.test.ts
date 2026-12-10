@@ -195,7 +195,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3a AV1: /instance, mDNS, client_hello fe
       commands: false,
       peerOrchestration: false,
       concurrentSessions: false,
-      p2pChannels: true,
+      p2pChannels: false,
     });
     expect("defaultCwd" in bridgeInst).toBe(false);
   });

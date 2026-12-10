@@ -2,8 +2,10 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { startHttpBridge } from "./http_bridge.js";
-import { getIdentity } from "./identity.js";
+import { getIdentity, resolveAdvertisedPeerUrl } from "./identity.js";
 import { startMDNS, stopMDNS } from "./mdns.js";
+import { sendChannelNotification } from "./notification.js";
+import { P2pThreadOwner } from "./p2p_thread_owner.js";
 import { cleanupExpiredPairings } from "./pairing.js";
 import { pruneOldAuditFiles } from "./audit.js";
 import { registerHitlTools } from "./mcp_tools.js";
@@ -34,7 +36,14 @@ export const mcp = new Server(
   }
 );
 
-registerHitlTools(mcp, { mode: "channel" });
+// Lazy reference initialized only inside runtime startup so test imports of
+// server.ts never eagerly open SQLite or bind sockets.
+let p2pOwner: P2pThreadOwner | null = null;
+
+registerHitlTools(mcp, {
+  mode: "channel",
+  getP2pOwner: () => p2pOwner,
+});
 
 // Graceful shutdown: Claude Code spawns us as a stdio subprocess. When the
 // parent claude exits, stdin closes — that's our cue to release the HTTP
@@ -65,6 +74,16 @@ function shutdown(reason: string): void {
         `[hitl-channel] httpServer.stop error: ${String(e)}\n`
       );
     }
+  }
+  if (p2pOwner !== null) {
+    try {
+      p2pOwner.close();
+    } catch (e) {
+      process.stderr.write(
+        `[hitl-channel] p2pOwner.close error: ${String(e)}\n`
+      );
+    }
+    p2pOwner = null;
   }
   try {
     stopMDNS();
@@ -98,6 +117,26 @@ if (process.env.BUN_ENV !== "test" && process.env.NODE_ENV !== "test") {
   // SPEC-HITL-CC-001 §4.2 — best-effort audit retention prune at startup.
   void pruneOldAuditFiles();
 
+  // SPEC-HITL-APP-10848 — Zero-daemon P2P Thread Owner & Channel-Mode FIFO peer intake
+  p2pOwner = new P2pThreadOwner({
+    instanceId: identity.instanceId,
+  });
+  p2pOwner.configureChannelMode({
+    sendNotification: (content, meta) =>
+      sendChannelNotification(mcp, content, meta),
+  });
+  p2pOwner.setLocalDispatch({
+    onRunStart: (payload) => {
+      p2pOwner?.handleChannelModePeerRunStart(payload);
+    },
+    onRunMessage: (payload) => {
+      p2pOwner?.handleChannelModePeerRunMessage(payload);
+    },
+    onRunCancel: (payload) => {
+      p2pOwner?.handleChannelModePeerRunCancel(payload);
+    },
+  });
+
   const channelCapabilities = {
     sessions: false,
     streaming: false,
@@ -106,6 +145,7 @@ if (process.env.BUN_ENV !== "test" && process.env.NODE_ENV !== "test") {
     commands: false,
     peerOrchestration: false,
     concurrentSessions: false,
+    p2pChannels: p2pOwner.isHealthy(),
   };
 
   // Start mDNS advertising
@@ -127,7 +167,15 @@ if (process.env.BUN_ENV !== "test" && process.env.NODE_ENV !== "test") {
     harness: "claude-code",
     capabilities: channelCapabilities,
     replyOutboxInstanceId: identity.instanceId,
+    p2pOwner,
+    onP2pPeerRunStart: (payload) =>
+      p2pOwner!.handleChannelModePeerRunStart(payload),
+    onP2pPeerRunMessage: (payload) =>
+      p2pOwner!.handleChannelModePeerRunMessage(payload),
+    onP2pPeerRunCancel: (payload) =>
+      p2pOwner!.handleChannelModePeerRunCancel(payload),
   });
+  p2pOwner.setPeerUrl(resolveAdvertisedPeerUrl(httpServer.port ?? PORT));
 
   // Belt-and-braces: if stdin already reached end while we were awaiting the
   // transport / HTTP bridge, the `end` event has already fired and our late
