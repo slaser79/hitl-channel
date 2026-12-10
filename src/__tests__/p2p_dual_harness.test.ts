@@ -659,6 +659,236 @@ describe("SPEC-HITL-APP-10848 Slice 1B — Dual-Harness P2P (ACP Daemon + Channe
     expect(seenPrompts[1]).toContain("Safe");
   });
 
+  it("ACP P2P round-2 review fixes (P1): rejected event_id is never poisoned on retry, and cross-run/session choices_id returns choice_run_mismatch without touching target run", async () => {
+    const dir = createTestTempDir("p2p-acp-r2-");
+    const owner = new P2pThreadOwner({
+      instanceId: "inst-r2",
+      dbPath: join(dir, "p2p.db"),
+      selfAgentId: "claude-code:inst-r2",
+      retryPollMs: 0,
+    });
+    cleanups.push(() => owner.close());
+
+    owner.upsertManifest({
+      channel_id: "ch-r2",
+      manifest_version: 1,
+      name: "r2-lab",
+      lead_agent_id: "claude-code:inst-r2",
+      owner_agent_id: "claude-code:inst-r2",
+      turn_depth_limit: 4,
+      channel_p2p_key: P2P_KEY,
+      members: [
+        {
+          agent_id: "claude-code:inst-r2",
+          name: "ACP Lead",
+          system_alias: "acplead",
+          kind: "hostAgent",
+          harness: "agy",
+          mode: "daemon",
+          instance_id: "inst-r2",
+          peer_url: "http://100.64.50.10:8790",
+          base_agent_soul: "Lead.",
+          role_or_description: "Lead",
+        },
+      ],
+    });
+
+    let sessSeq = 0;
+    const heldPrompts = new Map<string, { id: number; peer: MockAcpTransport }>();
+    const promptsBySession = new Map<string, string[]>();
+    let manager!: AcpSessionManager;
+
+    manager = new AcpSessionManager({
+      harness: "agy",
+      defaultCwd: dir,
+      mcpUrl: "http://127.0.0.1:41997/mcp",
+      mcpToken: "tok",
+      instanceId: "inst-r2",
+      workerOutboxPath: join(dir, "worker-outbox.jsonl"),
+      p2pOwner: owner,
+      transportFactory: () =>
+        new MockAcpTransport((msg, peer) => {
+          const id = msg.id as number | undefined;
+          if (msg.method === "initialize") {
+            peer.emit({
+              jsonrpc: "2.0",
+              id,
+              result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+            });
+            return;
+          }
+          if (msg.method === "session/new") {
+            peer.emit({
+              jsonrpc: "2.0",
+              id,
+              result: { sessionId: `acp-r2-${++sessSeq}` },
+            });
+            return;
+          }
+          if (msg.method === "session/prompt") {
+            const params = msg.params as {
+              sessionId: string;
+              prompt: Array<{ text?: string }>;
+            };
+            const text = params.prompt.map((b) => b.text ?? "").join("\n");
+            const list = promptsBySession.get(params.sessionId) ?? [];
+            list.push(text);
+            promptsBySession.set(params.sessionId, list);
+            if (list.length === 1) {
+              heldPrompts.set(params.sessionId, { id: id!, peer });
+              return;
+            }
+            peer.emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `done:${params.sessionId}` },
+                },
+              },
+            });
+            peer.emit({
+              jsonrpc: "2.0",
+              id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        }),
+    });
+    cleanups.push(() => manager.shutdown());
+
+    owner.setLocalDispatch({
+      onRunStart: async (p) => {
+        await manager.handleP2pRunStart(p);
+      },
+      onRunMessage: async (p) => {
+        await manager.handleP2pRunMessage(p);
+      },
+    });
+
+    // 1. P1 dedup poisoning check: send event_id BEFORE run exists -> rejected (accepted:false)
+    const earlyRes = await manager.handleP2pRunMessage({
+      run_id: "future-run-a",
+      event_id: "evt-retryable-1",
+      kind: "agent_message",
+      text: "hello after startup",
+    });
+    expect(earlyRes).toMatchObject({
+      accepted: false,
+      reason: "unknown_run_or_session",
+    });
+
+    // Start two distinct runs on two distinct threads (Run A -> acp-r2-1, Run B -> acp-r2-2)
+    const tA = owner.postMessage({
+      channelId: "ch-r2",
+      senderAgentId: "user",
+      content: "@acplead thread A",
+    });
+    const tB = owner.postMessage({
+      channelId: "ch-r2",
+      senderAgentId: "user",
+      content: "@acplead thread B",
+    });
+    const runA = tA.spawned_run_ids[0]!;
+    const runB = tB.spawned_run_ids[0]!;
+    await waitFor(() => heldPrompts.has("acp-r2-1") && heldPrompts.has("acp-r2-2"));
+
+    // Retry the EXACT SAME previously-rejected event_id now that Run A exists -> MUST succeed!
+    const retryAfterStartup = await manager.handleP2pRunMessage({
+      run_id: runA,
+      acp_session_id: "acp-r2-1",
+      event_id: "evt-retryable-1",
+      kind: "agent_message",
+      text: "hello after startup",
+    });
+    expect(retryAfterStartup.accepted).toBe(true);
+    expect(retryAfterStartup.duplicate).toBeUndefined();
+
+    // Now sending the same event_id a SECOND time after acceptance IS a duplicate!
+    const dupAfterAccept = await manager.handleP2pRunMessage({
+      run_id: runA,
+      acp_session_id: "acp-r2-1",
+      event_id: "evt-retryable-1",
+      kind: "agent_message",
+      text: "hello after startup",
+    });
+    expect(dupAfterAccept).toMatchObject({ accepted: true, duplicate: true });
+
+    // 2. P1 cross-run & cross-session choices_id ownership check!
+    const choiceB = manager.handleWorkerChoicesTool(
+      "acp-r2-2",
+      "Confirm Run B action",
+      ["Proceed", "Abort"],
+      false,
+    );
+    expect(choiceB.handled).toBe(true);
+    const choicesBId = choiceB.frameId!;
+
+    // Supplying Run B's choices_id with Run A's run_id MUST be rejected and leave Run B's choice intact!
+    const crossRunRes = await manager.handleP2pRunMessage({
+      run_id: runA,
+      acp_session_id: "acp-r2-1",
+      event_id: "evt-cross-run",
+      kind: "permission_response",
+      choices_id: choicesBId,
+      option_id: "Proceed",
+    });
+    expect(crossRunRes).toMatchObject({
+      accepted: false,
+      reason: "choice_run_mismatch",
+    });
+
+    // Supplying Run B's run_id + Run B's choices_id with Run A's acp_session_id MUST ALSO be rejected!
+    const crossSessRes = await manager.handleP2pRunMessage({
+      run_id: runB,
+      acp_session_id: "acp-r2-1",
+      event_id: "evt-cross-sess",
+      kind: "permission_response",
+      choices_id: choicesBId,
+      option_id: "Proceed",
+    });
+    expect(crossSessRes).toMatchObject({
+      accepted: false,
+      reason: "choice_run_mismatch",
+    });
+
+    // Finish turn 1 on Run B -> choiceB MUST still be pending (completed suppressed!)
+    const heldB = heldPrompts.get("acp-r2-2")!;
+    heldB.peer.emit({
+      jsonrpc: "2.0",
+      id: heldB.id,
+      result: { stopReason: "end_turn" },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(
+      owner
+        .syncThreads("ch-r2")
+        .events.some((e) => e.run_id === runB && e.event_type === "run_completed"),
+    ).toBe(false);
+
+    // Retrying with the SAME previously-rejected event_id ("evt-cross-run") using the
+    // correct Run B + session B MUST now succeed and complete Run B!
+    const validResB = await manager.handleP2pRunMessage({
+      run_id: runB,
+      acp_session_id: "acp-r2-2",
+      event_id: "evt-cross-run",
+      kind: "permission_response",
+      choices_id: choicesBId,
+      option_id: "Proceed",
+    });
+    expect(validResB.accepted).toBe(true);
+    expect(validResB.duplicate).toBeUndefined();
+
+    await waitFor(() =>
+      owner
+        .syncThreads("ch-r2")
+        .events.some((e) => e.run_id === runB && e.event_type === "run_completed"),
+    );
+    expect(promptsBySession.get("acp-r2-2")?.[1]).toContain("Proceed");
+  });
+
   it("channel-mode FIFO, approval park anti-wedge, approval_resume without PK collision, cancel drop, stall watchdog, and notification P2P metadata", async () => {
     const dir = createTestTempDir("p2p-chan-fifo-");
     const deliveredMeta: Array<{ content: string; meta: Record<string, string> }> = [];

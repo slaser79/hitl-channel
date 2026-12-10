@@ -6389,7 +6389,7 @@ export class AcpSessionManager {
       });
     };
 
-    if (eventId && !this.recordInboundEventId(eventId)) {
+    if (eventId && this.processedInboundEventIds.has(eventId)) {
       sendAck();
       return { accepted: true, duplicate: true };
     }
@@ -6438,6 +6438,19 @@ export class AcpSessionManager {
       }
 
       if (pendingChoice) {
+        const reqRunId =
+          typeof frame.run_id === "string" ? frame.run_id.trim() : "";
+        const reqSessionId =
+          typeof frame.acp_session_id === "string"
+            ? frame.acp_session_id.trim()
+            : "";
+        if (
+          (reqRunId && pendingChoice.runId !== reqRunId) ||
+          (reqSessionId && pendingChoice.acpSessionId !== reqSessionId)
+        ) {
+          return { accepted: false, reason: "choice_run_mismatch" };
+        }
+        if (eventId) this.recordInboundEventId(eventId);
         this.pendingWorkerMcpChoices.delete(pendingChoice.choicesId);
         this.workerOutbox.unpinByChoicesId(pendingChoice.choicesId);
 
@@ -6498,6 +6511,7 @@ export class AcpSessionManager {
       }
       const perm = sessPerms[permIdx]!;
       if (cancelled && !optionId) {
+        if (eventId) this.recordInboundEventId(eventId);
         sessPerms.splice(permIdx, 1);
         if (sessPerms.length === 0) {
           this.pendingPermissionsBySession.delete(acpSessionId);
@@ -6530,6 +6544,7 @@ export class AcpSessionManager {
         );
       if (!matchedOpt) return { accepted: false, reason: "invalid_option" };
 
+      if (eventId) this.recordInboundEventId(eventId);
       sessPerms.splice(permIdx, 1);
       if (sessPerms.length === 0) {
         this.pendingPermissionsBySession.delete(acpSessionId);
@@ -6565,6 +6580,7 @@ export class AcpSessionManager {
       if (!this.workerSessions.has(acpSessionId)) {
         return { accepted: false, reason: "unknown_run_or_session" };
       }
+      if (eventId) this.recordInboundEventId(eventId);
       const senderAttr = frame.sender_agent_id
         ? ` sender_agent_id="${frame.sender_agent_id}"`
         : "";
