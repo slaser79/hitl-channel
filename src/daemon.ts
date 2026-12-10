@@ -472,7 +472,7 @@ export async function startDaemon(
       await manager.handleP2pRunStart(payload);
     },
     onRunMessage: async (payload) => {
-      await manager.handleP2pRunMessage(payload);
+      return manager.handleP2pRunMessage(payload);
     },
     onRunCancel: async (payload) => {
       await manager.handleP2pRunCancel(payload);

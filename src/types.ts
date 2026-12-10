@@ -529,6 +529,10 @@ export interface HostRunEventFrame {
   options?: HostRunEventOption[];
   questions?: QuestionSpec[];
   attachments?: HitlAttachment[];
+  segment_final?: boolean;
+  segment_id?: string;
+  turn_id?: string;
+  segments_flushed?: boolean;
   ts: string;
 }
 
@@ -553,6 +557,7 @@ export interface P2pChannelMember {
   system_alias?: string | null;
   kind: P2pMemberKind;
   harness?: string | null;
+  mid_turn_steering?: boolean | null;
   mode?: "daemon" | "channel" | null;
   instance_id?: string | null;
   hostname?: string | null;

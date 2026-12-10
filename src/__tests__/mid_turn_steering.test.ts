@@ -1861,7 +1861,7 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
       h.idle();
     });
 
-    it("preserves same-run output and emits one terminal after repeated steers", async () => {
+    it("flushes pre-steer segments and emits one terminal after repeated same-run steers (Issue #93 AV2)", async () => {
       const h = worker();
       await h.start("run-1");
       h.chunk("Before ");
@@ -1877,8 +1877,16 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
       h.chunk("and after.");
       h.finish(2);
       await waitFor(() => h.terminal("run-1").length === 1);
+      const segments = h.ws.frames.filter(
+        (frame) =>
+          frame.type === "host_run_event" &&
+          frame.run_id === "run-1" &&
+          frame.kind === "agent_message" &&
+          frame.segment_final === true,
+      );
+      expect(segments.map((s) => s.text)).toEqual(["Before ", "during "]);
       expect(h.terminal("run-1")).toEqual([expect.objectContaining({
-        kind: "completed", output: "Before during and after.",
+        kind: "completed", output: "and after.", segments_flushed: true,
       })]);
       h.idle();
     });
@@ -2068,7 +2076,7 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
         status: "in_progress",
       });
       h.chunk("Initial update. ");
-      // Same-run steer preserves completed + in-progress tool steps & accumulated prose
+      // Same-run steer flushes pre-steer prose as segment_final and carries in-progress tool steps
       await h.message("run-1");
       h.chunk("Steered reply text.");
 
@@ -2088,15 +2096,24 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
         runId: "run-1",
         sessionId: h.sessionId,
         reset: true,
-        delta: "Initial update. Steered reply text.",
+        delta: "Steered reply text.",
       });
       expect(Number(replayedDeltas[0]!.seq)).toBeGreaterThanOrEqual(2);
+
+      // Already-flushed pre-steer segment is drained from workerOutbox (zero duplication in stream_delta)
+      const drainedSegments = reconnectedWs.frames.filter(
+        (f) =>
+          f.type === "host_run_event" &&
+          f.run_id === "run-1" &&
+          f.kind === "agent_message" &&
+          f.segment_final === true,
+      );
+      expect(drainedSegments.map((s) => s.text)).toEqual(["Initial update. "]);
 
       const replayedTools = reconnectedWs.frames.filter(
         (f) => f.type === "tool_progress" && f.runId === "run-1",
       );
       expect(replayedTools.map((f) => [f.toolCallId, f.status])).toEqual([
-        ["tc-1", "completed"],
         ["tc-2", "in_progress"],
       ]);
 
