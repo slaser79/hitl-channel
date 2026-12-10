@@ -6158,7 +6158,7 @@ export class AcpSessionManager {
   async handleP2pRunMessage(
     payload: Record<string, unknown>,
     _verified?: P2pVerifiedRequest,
-  ): Promise<{ accepted: boolean }> {
+  ): Promise<{ accepted: boolean; duplicate?: boolean; reason?: string }> {
     const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
     const eventId =
       typeof payload.event_id === "string" && payload.event_id.trim().length > 0
@@ -6199,8 +6199,7 @@ export class AcpSessionManager {
         ? { cancelled: payload.cancelled }
         : {}),
     };
-    await this.handleHostRunMessage(undefined, frame);
-    return { accepted: true };
+    return this.handleHostRunMessage(undefined, frame);
   }
 
   async handleP2pRunCancel(
@@ -6369,7 +6368,7 @@ export class AcpSessionManager {
   private async handleHostRunMessage(
     ws: HitlWebSocket | undefined,
     frame: HostRunMessageFrame,
-  ): Promise<void> {
+  ): Promise<{ accepted: boolean; duplicate?: boolean; reason?: string }> {
     const eventId = typeof frame.event_id === "string" ? frame.event_id.trim() : "";
     const runState =
       typeof frame.run_id === "string"
@@ -6392,10 +6391,16 @@ export class AcpSessionManager {
 
     if (eventId && !this.recordInboundEventId(eventId)) {
       sendAck();
-      return;
+      return { accepted: true, duplicate: true };
     }
 
-    if (!acpSessionId) return;
+    if (
+      !acpSessionId ||
+      (!this.workerSessions.has(acpSessionId) &&
+        !this.pendingPermissionsBySession.has(acpSessionId))
+    ) {
+      return { accepted: false, reason: "unknown_run_or_session" };
+    }
     if (ws?.data?.tokenHash) {
       this.recordSessionDevice(acpSessionId, ws.data.tokenHash);
     }
@@ -6419,7 +6424,10 @@ export class AcpSessionManager {
       let pendingChoice = choicesId
         ? this.pendingWorkerMcpChoices.get(choicesId)
         : undefined;
-      if (!pendingChoice && runState) {
+      // Only fall back to scanning by runId when choicesId was omitted;
+      // an explicit choicesId that misses pendingWorkerMcpChoices must fall
+      // through to pendingPermissionsBySession (never hijack an unrelated choice).
+      if (!pendingChoice && !choicesId && runState) {
         for (const candidate of this.pendingWorkerMcpChoices.values()) {
           if (candidate.runId === runState.runId) {
             pendingChoice = candidate;
@@ -6448,7 +6456,7 @@ export class AcpSessionManager {
             { runId: pendingChoice.runId, isFollowUp: true },
           );
           sendAck();
-          return;
+          return { accepted: true };
         }
 
         if (cancelled && !optionId) {
@@ -6458,7 +6466,7 @@ export class AcpSessionManager {
             { runId: pendingChoice.runId, isFollowUp: true },
           );
           sendAck();
-          return;
+          return { accepted: true };
         }
 
         const matched =
@@ -6473,20 +6481,20 @@ export class AcpSessionManager {
           { runId: pendingChoice.runId, isFollowUp: true },
         );
         sendAck();
-        return;
+        return { accepted: true };
       }
 
       const sessPerms = this.pendingPermissionsBySession.get(acpSessionId);
       if (!sessPerms || sessPerms.length === 0) {
         sendAck();
-        return;
+        return { accepted: false, reason: "permission_not_found" };
       }
       const permIdx = choicesId
         ? sessPerms.findIndex((p) => !p.resolved && p.choicesId === choicesId)
         : sessPerms.findIndex((p) => !p.resolved);
       if (permIdx === -1) {
         sendAck();
-        return;
+        return { accepted: false, reason: "permission_not_found" };
       }
       const perm = sessPerms[permIdx]!;
       if (cancelled && !optionId) {
@@ -6511,7 +6519,7 @@ export class AcpSessionManager {
           acpSessionId,
         );
         sendAck();
-        return;
+        return { accepted: true };
       }
       const matchedOpt =
         perm.options.find((o) => o.optionId === optionId) ??
@@ -6520,7 +6528,7 @@ export class AcpSessionManager {
             o.optionId.toLowerCase() === optionId.toLowerCase() ||
             o.name.toLowerCase() === optionId.toLowerCase(),
         );
-      if (!matchedOpt) return;
+      if (!matchedOpt) return { accepted: false, reason: "invalid_option" };
 
       sessPerms.splice(permIdx, 1);
       if (sessPerms.length === 0) {
@@ -6548,12 +6556,15 @@ export class AcpSessionManager {
         acpSessionId,
       );
       sendAck();
-      return;
+      return { accepted: true };
     }
 
     if (frame.kind === "agent_message") {
       const text = typeof frame.text === "string" ? frame.text : "";
-      if (!text.trim()) return;
+      if (!text.trim()) return { accepted: false, reason: "empty_message" };
+      if (!this.workerSessions.has(acpSessionId)) {
+        return { accepted: false, reason: "unknown_run_or_session" };
+      }
       const senderAttr = frame.sender_agent_id
         ? ` sender_agent_id="${frame.sender_agent_id}"`
         : "";
@@ -6571,7 +6582,10 @@ export class AcpSessionManager {
         allowSteer: true,
       });
       sendAck();
+      return { accepted: true };
     }
+
+    return { accepted: false, reason: "unsupported_kind" };
   }
 
   private async handleHostRunCancel(

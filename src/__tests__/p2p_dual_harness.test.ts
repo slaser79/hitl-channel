@@ -403,6 +403,262 @@ describe("SPEC-HITL-APP-10848 Slice 1B — Dual-Harness P2P (ACP Daemon + Channe
     expect(seenPrompts[seenPrompts.length - 1]).toContain('"cancelled":true');
   });
 
+  it("ACP P2P review fixes (P1 & P2): explicit unknown or ACP-permission choices_id never hijacks an unrelated pending MCP choice, and handleP2pRunMessage returns accepted:false when undelivered", async () => {
+    const dir = createTestTempDir("p2p-acp-p1p2-");
+    const owner = new P2pThreadOwner({
+      instanceId: "inst-p1p2",
+      dbPath: join(dir, "p2p.db"),
+      selfAgentId: "claude-code:inst-p1p2",
+      retryPollMs: 0,
+    });
+    cleanups.push(() => owner.close());
+
+    owner.upsertManifest({
+      channel_id: "ch-p1p2",
+      manifest_version: 1,
+      name: "p1p2-lab",
+      lead_agent_id: "claude-code:inst-p1p2",
+      owner_agent_id: "claude-code:inst-p1p2",
+      turn_depth_limit: 4,
+      channel_p2p_key: P2P_KEY,
+      members: [
+        {
+          agent_id: "claude-code:inst-p1p2",
+          name: "ACP Lead",
+          system_alias: "acplead",
+          kind: "hostAgent",
+          harness: "agy",
+          mode: "daemon",
+          instance_id: "inst-p1p2",
+          peer_url: "http://100.64.50.9:8790",
+          base_agent_soul: "Lead.",
+          role_or_description: "Lead",
+        },
+      ],
+    });
+
+    const permissionRpcReplies: Array<{ id: unknown; result: unknown }> = [];
+    const seenPrompts: string[] = [];
+    let promptPeer!: MockAcpTransport;
+    let firstPromptRpcId: number | undefined;
+    let firstSessionId = "";
+    let manager!: AcpSessionManager;
+
+    manager = new AcpSessionManager({
+      harness: "agy",
+      defaultCwd: dir,
+      mcpUrl: "http://127.0.0.1:41998/mcp",
+      mcpToken: "tok",
+      instanceId: "inst-p1p2",
+      workerOutboxPath: join(dir, "worker-outbox.jsonl"),
+      p2pOwner: owner,
+      transportFactory: () =>
+        new MockAcpTransport((msg, peer) => {
+          const id = msg.id as number | undefined;
+          if (msg.method === "initialize") {
+            peer.emit({
+              jsonrpc: "2.0",
+              id,
+              result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+            });
+            return;
+          }
+          if (msg.method === "session/new") {
+            firstSessionId = "acp-p1p2-1";
+            peer.emit({
+              jsonrpc: "2.0",
+              id,
+              result: { sessionId: firstSessionId },
+            });
+            return;
+          }
+          if (msg.method === "session/prompt") {
+            const params = msg.params as {
+              sessionId: string;
+              prompt: Array<{ text?: string }>;
+            };
+            const text = params.prompt.map((b) => b.text ?? "").join("\n");
+            seenPrompts.push(text);
+            if (seenPrompts.length === 1) {
+              promptPeer = peer;
+              firstPromptRpcId = id;
+              // Hold prompt 1 open while both an MCP choice AND an ACP permission are pending
+              return;
+            }
+            // Follow-up turn completes immediately
+            peer.emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Final after MCP choice." },
+                },
+              },
+            });
+            peer.emit({
+              jsonrpc: "2.0",
+              id,
+              result: { stopReason: "end_turn" },
+            });
+            return;
+          }
+          // Capture RPC response sent back to ACP permission request (id=777)
+          if (msg.id === 777 && "result" in msg) {
+            permissionRpcReplies.push({ id: msg.id, result: msg.result });
+          }
+        }),
+    });
+    cleanups.push(() => manager.shutdown());
+
+    owner.setLocalDispatch({
+      onRunStart: async (p) => {
+        await manager.handleP2pRunStart(p);
+      },
+      onRunMessage: async (p) => {
+        await manager.handleP2pRunMessage(p);
+      },
+    });
+
+    // P2 check 1: unknown run_id / unknown session returns accepted:false!
+    const unknownRes = await manager.handleP2pRunMessage({
+      run_id: "nonexistent-run",
+      event_id: "evt-unknown-run",
+      kind: "agent_message",
+      text: "hello ghost",
+    });
+    expect(unknownRes.accepted).toBe(false);
+
+    const unknownSessRes = await manager.handleP2pRunMessage({
+      run_id: "nonexistent-run-2",
+      acp_session_id: "nonexistent-session",
+      event_id: "evt-unknown-sess",
+      kind: "agent_message",
+      text: "hello ghost session",
+    });
+    expect(unknownSessRes.accepted).toBe(false);
+
+    // Start a real P2P run on the ACP worker
+    const posted = owner.postMessage({
+      channelId: "ch-p1p2",
+      senderAgentId: "user",
+      content: "@acplead trigger choice and permission",
+    });
+    const runId = posted.spawned_run_ids[0]!;
+    await waitFor(() => firstPromptRpcId !== undefined && firstSessionId !== "");
+
+    // Park BOTH an MCP choice AND an ACP session/request_permission on the SAME runId!
+    const mcpChoice = manager.handleWorkerChoicesTool(
+      firstSessionId,
+      "Pick strategy",
+      ["Fast", "Safe"],
+      false,
+    );
+    expect(mcpChoice.handled).toBe(true);
+    const mcpChoicesId = mcpChoice.frameId!;
+
+    promptPeer.emit({
+      jsonrpc: "2.0",
+      id: 777,
+      method: "session/request_permission",
+      params: {
+        sessionId: firstSessionId,
+        toolCall: { toolCallId: "tc-1", title: "Run shell" },
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+        ],
+      },
+    });
+
+    await waitFor(
+      () => owner.syncThreads("ch-p1p2").pending_approvals.length === 2,
+    );
+    const approvals = owner.syncThreads("ch-p1p2").pending_approvals as Array<{
+      choices_id: string | null;
+      tool_name: string | null;
+    }>;
+    const acpPermApproval = approvals.find(
+      (a) => a.choices_id && a.choices_id !== mcpChoicesId,
+    )!;
+    expect(acpPermApproval).toBeDefined();
+    const acpPermChoicesId = acpPermApproval.choices_id!;
+
+    // P1 + P2 check 2: explicit UNKNOWN choices_id must return accepted:false
+    // and MUST NOT hijack/resolve the unrelated pending MCP choice or ACP permission!
+    const staleChoiceRes = await manager.handleP2pRunMessage({
+      run_id: runId,
+      acp_session_id: firstSessionId,
+      event_id: "evt-stale-choice",
+      kind: "permission_response",
+      choices_id: "stale-nonexistent-choice-id",
+      option_id: "Fast",
+    });
+    expect(staleChoiceRes.accepted).toBe(false);
+    expect(permissionRpcReplies.length).toBe(0);
+    expect(seenPrompts.length).toBe(1);
+
+    // P2 check 3: empty agent_message returns accepted:false!
+    const emptyMsgRes = await manager.handleP2pRunMessage({
+      run_id: runId,
+      acp_session_id: firstSessionId,
+      event_id: "evt-empty-msg",
+      kind: "agent_message",
+      text: "   ",
+    });
+    expect(emptyMsgRes.accepted).toBe(false);
+
+    // P1 check 4: resolving the ACP permission by its explicit choices_id MUST
+    // route to pendingPermissionsBySession (RPC reply 777) and NOT hijack mcpChoicesId!
+    const acpPermRes = await manager.handleP2pRunMessage({
+      run_id: runId,
+      acp_session_id: firstSessionId,
+      event_id: "evt-acp-perm",
+      kind: "permission_response",
+      choices_id: acpPermChoicesId,
+      option_id: "allow_once",
+    });
+    expect(acpPermRes.accepted).toBe(true);
+    expect(permissionRpcReplies.length).toBe(1);
+    expect(permissionRpcReplies[0]!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+
+    // Finish turn 1 -> MCP choice is STILL pending so completed MUST still be suppressed!
+    promptPeer.emit({
+      jsonrpc: "2.0",
+      id: firstPromptRpcId,
+      result: { stopReason: "end_turn" },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(
+      owner
+        .syncThreads("ch-p1p2")
+        .events.some((e) => e.run_id === runId && e.event_type === "run_completed"),
+    ).toBe(false);
+
+    // Now resolve the MCP choice by its explicit mcpChoicesId -> resumes & completes!
+    const mcpChoiceRes = await manager.handleP2pRunMessage({
+      run_id: runId,
+      acp_session_id: firstSessionId,
+      event_id: "evt-mcp-choice",
+      kind: "permission_response",
+      choices_id: mcpChoicesId,
+      option_id: "Safe",
+    });
+    expect(mcpChoiceRes.accepted).toBe(true);
+
+    await waitFor(() =>
+      owner
+        .syncThreads("ch-p1p2")
+        .events.some((e) => e.run_id === runId && e.event_type === "run_completed"),
+    );
+    expect(seenPrompts.length).toBe(2);
+    expect(seenPrompts[1]).toContain('type="choice_response"');
+    expect(seenPrompts[1]).toContain("Safe");
+  });
+
   it("channel-mode FIFO, approval park anti-wedge, approval_resume without PK collision, cancel drop, stall watchdog, and notification P2P metadata", async () => {
     const dir = createTestTempDir("p2p-chan-fifo-");
     const deliveredMeta: Array<{ content: string; meta: Record<string, string> }> = [];
