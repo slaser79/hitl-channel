@@ -37,6 +37,7 @@ import type {
   HostRunEventOption,
   P2pChannelManifestFrame,
   P2pChannelMember,
+  P2pRunContext,
   P2pThreadEventFrame,
   QuestionAnswer,
   QuestionSpec,
@@ -53,6 +54,7 @@ export const DEFAULT_P2P_SYNC_LIMIT = 100;
 export const MAX_P2P_SYNC_LIMIT = 500;
 export const DEFAULT_CHANNEL_THREAD_TITLE_MAX_LENGTH = 72;
 export const P2P_RETRY_BACKOFF_SCHEDULE_MS = [2_000, 4_000, 8_000, 30_000] as const;
+export const DEFAULT_CHANNEL_MODE_TURN_TIMEOUT_MS = 900_000;
 
 export const P2P_HEADER_CHANNEL = "x-hitl-p2p-channel";
 export const P2P_HEADER_SENDER = "x-hitl-p2p-sender";
@@ -725,6 +727,26 @@ export interface LocalChannelModeQueueEntry {
   started_at: string | null;
 }
 
+export interface ChannelModeTurnContext {
+  queueId: number;
+  runId: string;
+  channelId: string;
+  threadId: string;
+  stopGeneration: number;
+  ownerAgentId: string;
+  ownerUrl: string | null;
+  agentId: string;
+  isSelfOwned: boolean;
+}
+
+export interface ChannelModeConfig {
+  sendNotification: (
+    content: string,
+    meta: Record<string, unknown>,
+  ) => Promise<void>;
+  turnTimeoutMs?: number;
+}
+
 export interface LocalDispatchCallbacks {
   onRunStart?(payload: Record<string, unknown>): void | Promise<void>;
   onRunMessage?(payload: Record<string, unknown>): void | Promise<void>;
@@ -739,6 +761,7 @@ export interface P2pThreadOwnerOptions {
   nowMs?: () => number;
   fetchFn?: typeof fetch;
   localDispatch?: LocalDispatchCallbacks;
+  channelMode?: ChannelModeConfig;
   retryPollMs?: number;
   throwOnInitError?: boolean;
 }
@@ -830,6 +853,15 @@ export class P2pThreadOwner {
     retried: number;
     dropped: number;
   }> | null = null;
+  private channelModeSendNotification:
+    | ((content: string, meta: Record<string, unknown>) => Promise<void>)
+    | null = null;
+  private channelModeTurnTimeoutMs: number;
+  private readonly p2pContextByMessageId = new Map<string, ChannelModeTurnContext>();
+  private activeChannelTurn: ChannelModeTurnContext | null = null;
+  private channelTurnWatchdog: ReturnType<typeof setTimeout> | null = null;
+  private pumpingChannelQueue = false;
+  private pumpPendingAgain = false;
   private closed = false;
 
   constructor(opts: P2pThreadOwnerOptions) {
@@ -840,6 +872,10 @@ export class P2pThreadOwner {
     this.nowMs = opts.nowMs ?? (() => Date.now());
     this.fetchFn = opts.fetchFn ?? globalThis.fetch;
     this.localDispatch = opts.localDispatch ?? {};
+    this.channelModeSendNotification = opts.channelMode?.sendNotification ?? null;
+    this.channelModeTurnTimeoutMs = this.resolveChannelModeTurnTimeoutMs(
+      opts.channelMode?.turnTimeoutMs,
+    );
 
     // Always enforce test-path safety BEFORE touching filesystem (never mask
     // test-isolation violations as 503 store errors).
@@ -1206,11 +1242,378 @@ export class P2pThreadOwner {
   }
 
   private resolveSelfAgentIdForManifest(manifest: StoredChannelManifest): string {
-    if (this.selfAgentId) return this.selfAgentId;
+    if (this.selfAgentId) {
+      const exact = manifest.members.find(
+        (m) => m.agent_id === this.selfAgentId,
+      );
+      if (exact) return exact.agent_id;
+    }
     const matched = manifest.members.find(
       (m) => m.instance_id && m.instance_id === this.instanceId,
     );
-    return matched?.agent_id ?? manifest.owner_agent_id;
+    return matched?.agent_id ?? this.selfAgentId ?? manifest.owner_agent_id;
+  }
+
+  private resolveChannelModeTurnTimeoutMs(explicitMs?: number): number {
+    if (typeof explicitMs === "number" && Number.isFinite(explicitMs) && explicitMs > 0) {
+      return Math.floor(explicitMs);
+    }
+    const envRaw = process.env.HITL_P2P_CHANNEL_TURN_TIMEOUT_MS?.trim();
+    if (envRaw) {
+      const parsed = Number(envRaw);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.floor(parsed);
+      }
+    }
+    return DEFAULT_CHANNEL_MODE_TURN_TIMEOUT_MS;
+  }
+
+  configureChannelMode(config: ChannelModeConfig): void {
+    this.channelModeSendNotification = config.sendNotification;
+    if (config.turnTimeoutMs !== undefined) {
+      this.channelModeTurnTimeoutMs = this.resolveChannelModeTurnTimeoutMs(
+        config.turnTimeoutMs,
+      );
+    }
+  }
+
+  isChannelSelfOwned(channelId: string): boolean {
+    const manifest = this.getManifestInternal(channelId);
+    if (!manifest) return false;
+    if (this.selfAgentId && manifest.owner_agent_id === this.selfAgentId) {
+      return true;
+    }
+    const ownerMember = manifest.members.find(
+      (m) => m.agent_id === manifest.owner_agent_id,
+    );
+    return ownerMember ? this.isSelfMember(ownerMember) : false;
+  }
+
+  resolveOwnerUrl(
+    channelId: string,
+    overrideOwnerUrl?: string | null,
+  ): string | null {
+    const override = overrideOwnerUrl?.trim();
+    if (override) {
+      return override.replace(/\/+$/, "");
+    }
+    const manifest = this.getManifestInternal(channelId);
+    if (!manifest) return null;
+    const ownerMember = manifest.members.find(
+      (m) => m.agent_id === manifest.owner_agent_id,
+    );
+    const peerUrl = ownerMember?.peer_url?.trim();
+    return peerUrl ? peerUrl.replace(/\/+$/, "") : null;
+  }
+
+  async signedRequestToOwner<T>(params: {
+    channelId: string;
+    method: "GET" | "POST";
+    pathAndQuery: string;
+    body?: Record<string, unknown>;
+    ownerUrl?: string | null;
+  }): Promise<T> {
+    const manifest = this.getManifestInternal(params.channelId);
+    if (!manifest) {
+      throw new P2pHttpError(
+        404,
+        "channel_not_found",
+        `Channel "${params.channelId}" not found`,
+      );
+    }
+    const ownerUrl = this.resolveOwnerUrl(params.channelId, params.ownerUrl);
+    if (!ownerUrl) {
+      throw new P2pHttpError(
+        503,
+        "p2p_owner_unreachable",
+        `Thread Owner URL is unavailable for channel "${params.channelId}"`,
+      );
+    }
+    const senderAgentId = this.resolveSelfAgentIdForManifest(manifest);
+    const bodyText =
+      params.body !== undefined ? JSON.stringify(params.body) : "";
+    const bodyBytes = Buffer.from(bodyText, "utf8");
+    const headers = signP2pRequest({
+      channelId: params.channelId,
+      senderAgentId,
+      manifestVersion: manifest.manifest_version,
+      key: manifest.channel_p2p_key,
+      method: params.method,
+      pathAndQuery: params.pathAndQuery,
+      rawBodyBytes: bodyBytes,
+      timestampMs: this.nowMs(),
+    });
+
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${ownerUrl}${params.pathAndQuery}`, {
+        method: params.method,
+        headers: {
+          ...(params.body !== undefined
+            ? { "content-type": "application/json" }
+            : {}),
+          ...headers,
+        },
+        ...(params.body !== undefined ? { body: bodyBytes } : {}),
+      });
+    } catch (err) {
+      throw new P2pHttpError(
+        503,
+        "p2p_owner_unreachable",
+        `Failed to reach Thread Owner at ${ownerUrl}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const respText = await res.text();
+    const parsed = parseJsonSafe<Record<string, unknown>>(respText, {});
+    if (!res.ok) {
+      throw new P2pHttpError(
+        res.status,
+        typeof parsed.error === "string" ? parsed.error : "owner_request_failed",
+        typeof parsed.message === "string"
+          ? parsed.message
+          : `Thread Owner returned HTTP ${res.status}`,
+      );
+    }
+    return parsed as T;
+  }
+
+  private buildWireRunEventPayload(
+    input: RecordRunEventInput,
+  ): Record<string, unknown> {
+    return {
+      run_id: input.runId,
+      event_id: input.eventId?.trim() || crypto.randomUUID(),
+      kind: input.kind,
+      ...(typeof input.stopGeneration === "number"
+        ? { stop_generation: input.stopGeneration }
+        : {}),
+      ...(input.acpSessionId ? { acp_session_id: input.acpSessionId } : {}),
+      ...(input.content !== undefined && input.content !== null
+        ? { content: input.content }
+        : {}),
+      ...(input.output !== undefined && input.output !== null
+        ? { output: input.output }
+        : {}),
+      ...(input.text !== undefined && input.text !== null
+        ? { text: input.text }
+        : {}),
+      ...(input.attachments && input.attachments.length > 0
+        ? { attachments: input.attachments }
+        : {}),
+      ...(input.toolCalls && input.toolCalls.length > 0
+        ? { tool_calls: input.toolCalls }
+        : {}),
+      ...(input.toolResponses && input.toolResponses.length > 0
+        ? { tool_responses: input.toolResponses }
+        : {}),
+      ...(input.activityState !== undefined && input.activityState !== null
+        ? { activity_state: input.activityState }
+        : {}),
+      ...(input.error !== undefined && input.error !== null
+        ? { error: input.error }
+        : {}),
+      ...(input.reason !== undefined && input.reason !== null
+        ? { reason: input.reason }
+        : {}),
+      ...(input.approvalId ? { approval_id: input.approvalId } : {}),
+      ...(input.choicesId ? { choices_id: input.choicesId } : {}),
+      ...(input.toolName ? { tool_name: input.toolName } : {}),
+      ...(input.prompt !== undefined && input.prompt !== null
+        ? { prompt: input.prompt }
+        : {}),
+      ...(input.options && input.options.length > 0
+        ? { options: input.options }
+        : {}),
+      ...(input.questions && input.questions.length > 0
+        ? { questions: input.questions }
+        : {}),
+    };
+  }
+
+  /**
+   * Non-blocking durable event delivery to the Thread Owner (used by ACP
+   * `emitWorkerEvent` and channel-mode timeout watchdogs). Self-owned channels
+   * record locally immediately; remote peers enqueue into `peer_delivery_queue`
+   * (preserving FIFO causal order + backoff retry) and trigger an immediate flush.
+   */
+  dispatchRunEventToOwner(
+    ctx: Pick<
+      P2pRunContext,
+      "channelId" | "runId" | "stopGeneration" | "ownerAgentId" | "ownerUrl" | "isSelfOwned"
+    >,
+    input: RecordRunEventInput,
+  ): void {
+    if (!this.isHealthy()) return;
+    if (ctx.isSelfOwned || this.isChannelSelfOwned(ctx.channelId)) {
+      try {
+        this.recordRunEvent(input);
+      } catch (err) {
+        if (
+          err instanceof P2pHttpError &&
+          (err.status === 409 || err.status === 404)
+        ) {
+          // Stale stop_generation, terminal_already_recorded, or revoked channel: drop cleanly.
+          return;
+        }
+        process.stderr.write(
+          `[hitl-channel] P2P local recordRunEvent error: ${err instanceof Error ? err.message : err}\n`,
+        );
+      }
+      return;
+    }
+
+    const ownerUrl = this.resolveOwnerUrl(ctx.channelId, ctx.ownerUrl) ?? "";
+    const wirePayload = this.buildWireRunEventPayload(input);
+    this.enqueuePeerDelivery({
+      channelId: ctx.channelId,
+      targetAgentId: ctx.ownerAgentId,
+      peerUrl: ownerUrl,
+      kind: "run_event",
+      payload: wirePayload,
+      stopGeneration: ctx.stopGeneration,
+    });
+    void this.flushPeerDeliveryQueue().catch(() => {});
+  }
+
+  /**
+   * Async event delivery returning the Thread Owner's response (used by
+   * channel-mode `reply_to_hitl`, `publish_report`, and approval parking).
+   * On transient network/5xx error to a remote Owner, persists the event into
+   * `peer_delivery_queue` for durable retry so the reply is never lost.
+   */
+  async submitRunEventToOwner(
+    ctx: Pick<
+      P2pRunContext,
+      "channelId" | "runId" | "stopGeneration" | "ownerAgentId" | "ownerUrl" | "isSelfOwned"
+    >,
+    input: RecordRunEventInput,
+  ): Promise<RecordRunEventResult> {
+    if (ctx.isSelfOwned || this.isChannelSelfOwned(ctx.channelId)) {
+      return this.recordRunEvent(input);
+    }
+    const wirePayload = this.buildWireRunEventPayload(input);
+    const pathAndQuery = `/p2p/channels/${encodeURIComponent(ctx.channelId)}/runs/${encodeURIComponent(ctx.runId)}/events`;
+    try {
+      return await this.signedRequestToOwner<RecordRunEventResult>({
+        channelId: ctx.channelId,
+        method: "POST",
+        pathAndQuery,
+        body: wirePayload,
+        ownerUrl: ctx.ownerUrl,
+      });
+    } catch (err) {
+      const isTransient =
+        err instanceof P2pHttpError &&
+        (err.status === 503 || err.status === 502 || err.status === 504 || err.status === 429);
+      if (isTransient) {
+        const ownerUrl = this.resolveOwnerUrl(ctx.channelId, ctx.ownerUrl) ?? "";
+        this.enqueuePeerDelivery({
+          channelId: ctx.channelId,
+          targetAgentId: ctx.ownerAgentId,
+          peerUrl: ownerUrl,
+          kind: "run_event",
+          payload: wirePayload,
+          stopGeneration: ctx.stopGeneration,
+        });
+      }
+      throw err;
+    }
+  }
+
+  // ─── Peer-to-Owner Channel Tool Helpers (mcp_tools.ts) ────────────────────
+
+  async executePeerPostChannelMessage(params: {
+    channelId: string;
+    threadId?: string | null;
+    threadTitle?: string | null;
+    content: string;
+    attachments?: HitlAttachment[];
+    settlingRunId?: string | null;
+    eventId?: string;
+  }): Promise<PostMessageResult> {
+    const manifest = this.getManifestInternal(params.channelId);
+    if (!manifest) {
+      throw new P2pHttpError(
+        404,
+        "channel_not_found",
+        `Channel "${params.channelId}" not found`,
+      );
+    }
+    const senderAgentId = this.resolveSelfAgentIdForManifest(manifest);
+    if (this.isChannelSelfOwned(params.channelId)) {
+      return this.postMessage({
+        channelId: params.channelId,
+        eventId: params.eventId,
+        threadId: params.threadId ?? null,
+        threadTitle: params.threadTitle ?? null,
+        senderAgentId,
+        role: "assistant",
+        content: params.content,
+        attachments: params.attachments,
+        settlingRunId: params.settlingRunId ?? null,
+      });
+    }
+    return this.signedRequestToOwner<PostMessageResult>({
+      channelId: params.channelId,
+      method: "POST",
+      pathAndQuery: `/p2p/channels/${encodeURIComponent(params.channelId)}/messages`,
+      body: {
+        event_id: params.eventId ?? crypto.randomUUID(),
+        ...(params.threadId ? { thread_id: params.threadId } : {}),
+        ...(params.threadTitle ? { thread_title: params.threadTitle } : {}),
+        content: params.content,
+        ...(params.attachments && params.attachments.length > 0
+          ? { attachments: params.attachments }
+          : {}),
+        ...(params.settlingRunId
+          ? { settling_run_id: params.settlingRunId }
+          : {}),
+      },
+    });
+  }
+
+  async executePeerGetChannelState(
+    channelId: string,
+  ): Promise<Record<string, unknown>> {
+    if (this.isChannelSelfOwned(channelId)) {
+      return this.getChannelState(channelId);
+    }
+    return this.signedRequestToOwner<Record<string, unknown>>({
+      channelId,
+      method: "GET",
+      pathAndQuery: `/p2p/channels/${encodeURIComponent(channelId)}/state`,
+    });
+  }
+
+  async executePeerStopThread(params: {
+    channelId: string;
+    threadId?: string | null;
+    reason?: string | null;
+    eventId?: string;
+  }): Promise<StopThreadResult> {
+    if (this.isChannelSelfOwned(params.channelId)) {
+      return this.stopThread({
+        channelId: params.channelId,
+        threadId: params.threadId ?? null,
+        reason: params.reason ?? null,
+        eventId: params.eventId,
+      });
+    }
+    const tid = params.threadId?.trim();
+    const pathAndQuery = tid
+      ? `/p2p/channels/${encodeURIComponent(params.channelId)}/threads/${encodeURIComponent(tid)}/stop`
+      : `/p2p/channels/${encodeURIComponent(params.channelId)}/stop`;
+    return this.signedRequestToOwner<StopThreadResult>({
+      channelId: params.channelId,
+      method: "POST",
+      pathAndQuery,
+      body: {
+        event_id: params.eventId ?? crypto.randomUUID(),
+        ...(tid ? { thread_id: tid } : {}),
+        ...(params.reason ? { reason: params.reason } : {}),
+      },
+    });
   }
 
   // ─── Manifest Management ──────────────────────────────────────────────────
@@ -4391,10 +4794,434 @@ export class P2pThreadOwner {
     });
   }
 
+  private clearChannelTurnWatchdog(): void {
+    if (this.channelTurnWatchdog) {
+      clearTimeout(this.channelTurnWatchdog);
+      this.channelTurnWatchdog = null;
+    }
+  }
+
+  private releaseActiveChannelTurnState(
+    queueId: number,
+    runId: string,
+    nextStatus: "completed" | "paused" | "cancelled" | "failed",
+  ): void {
+    if (this.isHealthy()) {
+      this.releaseLocalChannelModeTurn({ queueId }, nextStatus);
+    }
+    this.p2pContextByMessageId.delete(runId);
+    if (this.activeChannelTurn?.queueId === queueId) {
+      this.clearChannelTurnWatchdog();
+      this.activeChannelTurn = null;
+    }
+  }
+
+  resolveChannelModeTurnContext(
+    messageId?: string | null,
+  ): ChannelModeTurnContext | null {
+    const trimmed = typeof messageId === "string" ? messageId.trim() : "";
+    if (trimmed.length > 0) {
+      return this.p2pContextByMessageId.get(trimmed) ?? null;
+    }
+    return this.activeChannelTurn;
+  }
+
+  getActiveChannelModeTurnForThread(
+    channelId: string,
+    threadId?: string | null,
+  ): ChannelModeTurnContext | null {
+    const active = this.activeChannelTurn;
+    if (!active) return null;
+    if (active.channelId !== channelId) return null;
+    const tid = typeof threadId === "string" ? threadId.trim() : "";
+    if (!tid || active.threadId !== tid) return null;
+    return active;
+  }
+
+  completeSettledChannelModeTurn(queueId: number, runId: string): void {
+    this.releaseActiveChannelTurnState(queueId, runId, "completed");
+    void this.pumpLocalChannelModeQueue();
+  }
+
+  handleChannelModePeerRunStart(
+    payload: Record<string, unknown>,
+  ): { accepted: boolean; run_id: string; queue_id: number } {
+    const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
+    const channelId =
+      typeof payload.channel_id === "string" ? payload.channel_id.trim() : "";
+    const threadId =
+      typeof payload.thread_id === "string" ? payload.thread_id.trim() : "";
+    if (!runId || !channelId || !threadId) {
+      throw new P2pHttpError(
+        400,
+        "invalid_peer_run_start",
+        "Missing run_id, channel_id, or thread_id",
+      );
+    }
+    const stopGeneration =
+      typeof payload.stop_generation === "number" &&
+      Number.isFinite(payload.stop_generation)
+        ? Math.floor(payload.stop_generation)
+        : 0;
+    const ownerUrl =
+      typeof payload.owner_url === "string" && payload.owner_url.trim().length > 0
+        ? payload.owner_url.trim()
+        : null;
+    const prompt = typeof payload.prompt === "string" ? payload.prompt : "";
+    const systemPrompt =
+      typeof payload.system_prompt === "string" ? payload.system_prompt : null;
+
+    const entry = this.enqueueLocalChannelModeTurn({
+      runId,
+      channelId,
+      threadId,
+      stopGeneration,
+      ownerUrl,
+      kind: "turn",
+      prompt,
+      systemPrompt,
+    });
+    void this.pumpLocalChannelModeQueue();
+    return { accepted: true, run_id: runId, queue_id: entry.queue_id };
+  }
+
+  handleChannelModePeerRunMessage(
+    payload: Record<string, unknown>,
+  ): { accepted: boolean; run_id: string; queue_id: number } {
+    const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
+    const channelId =
+      typeof payload.channel_id === "string" ? payload.channel_id.trim() : "";
+    const threadId =
+      typeof payload.thread_id === "string" ? payload.thread_id.trim() : "";
+    if (!runId || !channelId || !threadId) {
+      throw new P2pHttpError(
+        400,
+        "invalid_peer_run_message",
+        "Missing run_id, channel_id, or thread_id",
+      );
+    }
+    const stopGeneration =
+      typeof payload.stop_generation === "number" &&
+      Number.isFinite(payload.stop_generation)
+        ? Math.floor(payload.stop_generation)
+        : 0;
+    const ownerUrl =
+      typeof payload.owner_url === "string" && payload.owner_url.trim().length > 0
+        ? payload.owner_url.trim()
+        : null;
+    const msgKind = typeof payload.kind === "string" ? payload.kind : "agent_message";
+    const choicesId =
+      typeof payload.choices_id === "string" ? payload.choices_id : "";
+    const optionId =
+      typeof payload.option_id === "string" ? payload.option_id : "";
+    const answers = Array.isArray(payload.answers)
+      ? (payload.answers as QuestionAnswer[])
+      : undefined;
+    const cancelled = payload.cancelled === true;
+
+    let formattedPrompt: string;
+    if (msgKind === "permission_response") {
+      if (answers !== undefined) {
+        const structured = JSON.stringify({
+          answers,
+          cancelled,
+          ...(optionId ? { option_id: optionId } : {}),
+        });
+        formattedPrompt = `<hitl_system_event type="questions_batch_response" choices_id="${choicesId}" cancelled="${cancelled ? "true" : "false"}">${structured}</hitl_system_event>`;
+      } else if (cancelled) {
+        formattedPrompt = `<hitl_system_event type="choice_response" choices_id="${choicesId}" cancelled="true">cancelled</hitl_system_event>`;
+      } else {
+        formattedPrompt = `<hitl_system_event type="choice_response" choices_id="${choicesId}">${optionId}</hitl_system_event>`;
+      }
+    } else {
+      const text = typeof payload.text === "string" ? payload.text : "";
+      formattedPrompt = `<hitl_system_event type="agent_message" run_id="${runId}">${text}</hitl_system_event>`;
+    }
+
+    const entry = this.enqueueLocalChannelModeTurn({
+      runId,
+      channelId,
+      threadId,
+      stopGeneration,
+      ownerUrl,
+      kind: "approval_resume",
+      prompt: formattedPrompt,
+      systemPrompt: null,
+    });
+    void this.pumpLocalChannelModeQueue();
+    return { accepted: true, run_id: runId, queue_id: entry.queue_id };
+  }
+
+  handleChannelModePeerRunCancel(
+    payload: Record<string, unknown>,
+  ): { accepted: boolean; run_id?: string; cancelled_count: number } {
+    const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
+    const channelId =
+      typeof payload.channel_id === "string" ? payload.channel_id.trim() : "";
+    const threadId =
+      typeof payload.thread_id === "string" ? payload.thread_id.trim() : "";
+    const stopGeneration =
+      typeof payload.stop_generation === "number" &&
+      Number.isFinite(payload.stop_generation)
+        ? Math.floor(payload.stop_generation)
+        : undefined;
+
+    const cancelledCount = this.runInImmediateTx((db) => {
+      if (runId) {
+        const res = db
+          .query(
+            `UPDATE local_channel_mode_queue
+             SET status = 'cancelled'
+             WHERE run_id = ? AND status IN ('queued', 'active')`,
+          )
+          .run(runId);
+        return res.changes;
+      }
+      if (channelId && threadId) {
+        const res =
+          stopGeneration !== undefined
+            ? db
+                .query(
+                  `UPDATE local_channel_mode_queue
+                   SET status = 'cancelled'
+                   WHERE channel_id = ? AND thread_id = ?
+                     AND stop_generation <= ?
+                     AND status IN ('queued', 'active')`,
+                )
+                .run(channelId, threadId, stopGeneration)
+            : db
+                .query(
+                  `UPDATE local_channel_mode_queue
+                   SET status = 'cancelled'
+                   WHERE channel_id = ? AND thread_id = ?
+                     AND status IN ('queued', 'active')`,
+                )
+                .run(channelId, threadId);
+        return res.changes;
+      }
+      return 0;
+    });
+
+    if (runId) {
+      this.p2pContextByMessageId.delete(runId);
+    }
+
+    let releasedActive = false;
+    if (this.activeChannelTurn) {
+      const matchesRun = runId && this.activeChannelTurn.runId === runId;
+      const matchesThread =
+        !runId &&
+        channelId &&
+        threadId &&
+        this.activeChannelTurn.channelId === channelId &&
+        this.activeChannelTurn.threadId === threadId &&
+        (stopGeneration === undefined ||
+          this.activeChannelTurn.stopGeneration <= stopGeneration);
+      if (matchesRun || matchesThread) {
+        this.p2pContextByMessageId.delete(this.activeChannelTurn.runId);
+        this.clearChannelTurnWatchdog();
+        this.activeChannelTurn = null;
+        releasedActive = true;
+      }
+    }
+
+    if (releasedActive) {
+      void this.pumpLocalChannelModeQueue();
+    }
+
+    return {
+      accepted: true,
+      ...(runId ? { run_id: runId } : {}),
+      cancelled_count: cancelledCount,
+    };
+  }
+
+  async pumpLocalChannelModeQueue(): Promise<void> {
+    if (!this.isHealthy() || !this.channelModeSendNotification) return;
+    if (this.pumpingChannelQueue) {
+      this.pumpPendingAgain = true;
+      return;
+    }
+
+    this.pumpingChannelQueue = true;
+    try {
+      do {
+        this.pumpPendingAgain = false;
+        if (!this.isHealthy() || !this.channelModeSendNotification) break;
+        if (this.activeChannelTurn) break;
+
+        const entry = this.popNextLocalChannelModeTurn();
+        if (!entry) break;
+
+        const manifest = this.getManifestInternal(entry.channel_id);
+        const isSelfOwned = this.isChannelSelfOwned(entry.channel_id);
+        const ownerAgentId = manifest?.owner_agent_id ?? this.selfAgentId ?? this.instanceId;
+        const ownerUrl = this.resolveOwnerUrl(entry.channel_id, entry.owner_url);
+        const agentId = manifest
+          ? this.resolveSelfAgentIdForManifest(manifest)
+          : (this.selfAgentId ?? this.instanceId);
+
+        const ctx: ChannelModeTurnContext = {
+          queueId: entry.queue_id,
+          runId: entry.run_id,
+          channelId: entry.channel_id,
+          threadId: entry.thread_id,
+          stopGeneration: entry.stop_generation,
+          ownerAgentId,
+          ownerUrl,
+          agentId,
+          isSelfOwned,
+        };
+
+        this.activeChannelTurn = ctx;
+        this.p2pContextByMessageId.set(entry.run_id, ctx);
+
+        // Bounded stall watchdog: prevents a silent/stuck turn from wedging
+        // sibling threads indefinitely in channel mode.
+        this.clearChannelTurnWatchdog();
+        const timeoutMs = this.channelModeTurnTimeoutMs;
+        this.channelTurnWatchdog = setTimeout(() => {
+          if (this.activeChannelTurn?.queueId !== ctx.queueId) return;
+          this.releaseActiveChannelTurnState(ctx.queueId, ctx.runId, "failed");
+          this.dispatchRunEventToOwner(ctx, {
+            channelId: ctx.channelId,
+            runId: ctx.runId,
+            kind: "failed",
+            stopGeneration: ctx.stopGeneration,
+            reason: "channel_turn_timeout",
+            error: `Channel-mode turn exceeded ${timeoutMs}ms watchdog timeout`,
+          });
+          void this.pumpLocalChannelModeQueue();
+        }, timeoutMs);
+        if (typeof this.channelTurnWatchdog.unref === "function") {
+          this.channelTurnWatchdog.unref();
+        }
+
+        const content =
+          entry.kind === "turn" &&
+          entry.system_prompt &&
+          entry.system_prompt.trim().length > 0
+            ? `<team_channel_context>\n${entry.system_prompt}\n</team_channel_context>\n\n${entry.prompt}`
+            : entry.prompt;
+
+        try {
+          await this.channelModeSendNotification(content, {
+            sender_id: "p2p-thread-owner",
+            message_id: entry.run_id,
+            p2p_channel_id: entry.channel_id,
+            p2p_thread_id: entry.thread_id,
+            p2p_run_id: entry.run_id,
+            p2p_stop_generation: String(entry.stop_generation),
+            type:
+              entry.kind === "approval_resume"
+                ? "p2p_approval_resume"
+                : "p2p_channel_turn",
+          });
+        } catch (err) {
+          if (this.activeChannelTurn?.queueId === ctx.queueId) {
+            this.releaseActiveChannelTurnState(ctx.queueId, ctx.runId, "failed");
+            this.dispatchRunEventToOwner(ctx, {
+              channelId: ctx.channelId,
+              runId: ctx.runId,
+              kind: "failed",
+              stopGeneration: ctx.stopGeneration,
+              reason: "channel_notification_failed",
+              error: err instanceof Error ? err.message : String(err),
+            });
+            this.pumpPendingAgain = true;
+          }
+        }
+      } while (this.pumpPendingAgain && !this.activeChannelTurn);
+    } finally {
+      this.pumpingChannelQueue = false;
+    }
+  }
+
+  async handleChannelModeReply(params: {
+    messageId?: string;
+    text: string;
+    attachments?: HitlAttachment[];
+  }): Promise<{
+    handled: boolean;
+    result?: RecordRunEventResult;
+    error?: string;
+    errorMessage?: string;
+  }> {
+    const ctx = this.resolveChannelModeTurnContext(params.messageId);
+    if (!ctx) return { handled: false };
+
+    try {
+      const result = await this.submitRunEventToOwner(ctx, {
+        channelId: ctx.channelId,
+        runId: ctx.runId,
+        kind: "completed",
+        stopGeneration: ctx.stopGeneration,
+        output: params.text,
+        attachments: params.attachments,
+      });
+      this.releaseActiveChannelTurnState(ctx.queueId, ctx.runId, "completed");
+      void this.pumpLocalChannelModeQueue();
+      return { handled: true, result };
+    } catch (err) {
+      this.releaseActiveChannelTurnState(ctx.queueId, ctx.runId, "failed");
+      void this.pumpLocalChannelModeQueue();
+      return {
+        handled: true,
+        error: err instanceof P2pHttpError ? err.code : "p2p_delivery_failed",
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async handleChannelModeParkApproval(params: {
+    messageId?: string;
+    choicesId: string;
+    toolName: string;
+    prompt: string;
+    options?: HostRunEventOption[];
+    questions?: QuestionSpec[];
+  }): Promise<{
+    handled: boolean;
+    approvalId?: string;
+    error?: string;
+    errorMessage?: string;
+  }> {
+    const ctx = this.resolveChannelModeTurnContext(params.messageId);
+    if (!ctx) return { handled: false };
+
+    try {
+      const result = await this.submitRunEventToOwner(ctx, {
+        channelId: ctx.channelId,
+        runId: ctx.runId,
+        kind: "permission_request",
+        stopGeneration: ctx.stopGeneration,
+        choicesId: params.choicesId,
+        toolName: params.toolName,
+        prompt: params.prompt,
+        options: params.options,
+        questions: params.questions,
+      });
+      // Immediately release active local_channel_mode_queue slot so sibling
+      // threads are never head-of-line blocked while waiting for human input!
+      this.releaseActiveChannelTurnState(ctx.queueId, ctx.runId, "paused");
+      void this.pumpLocalChannelModeQueue();
+      return { handled: true, approvalId: result.approval_id };
+    } catch (err) {
+      return {
+        handled: true,
+        error: err instanceof P2pHttpError ? err.code : "p2p_park_failed",
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   // ─── Lifecycle ────────────────────────────────────────────────────────────
 
   close(): void {
     this.closed = true;
+    this.clearChannelTurnWatchdog();
+    this.activeChannelTurn = null;
+    this.p2pContextByMessageId.clear();
     if (this.retryTimer) {
       clearInterval(this.retryTimer);
       this.retryTimer = null;

@@ -1239,6 +1239,18 @@ function optionalString(value: unknown): string | undefined {
     : undefined;
 }
 
+function decodePathSegment(raw: string, name: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new P2pHttpError(
+      400,
+      "invalid_path_param",
+      `Invalid URL-encoded path parameter '${name}'`,
+    );
+  }
+}
+
 export function startHttpBridge(
   target: Server | InboundHandlers,
   opts?: HttpBridgeOptions,
@@ -1259,6 +1271,7 @@ export function startHttpBridge(
   const isDaemon = isInboundHandlers(target);
   const mode = opts?.mode ?? (isDaemon ? "daemon" : "channel");
   const harness = opts?.harness ?? (isDaemon ? "agy" : "claude-code");
+  const p2pOwner = opts?.p2pOwner ?? null;
   const capabilities: InstanceCapabilities = {
     sessions: opts?.capabilities?.sessions ?? (mode === "daemon"),
     streaming: opts?.capabilities?.streaming ?? false,
@@ -1270,9 +1283,8 @@ export function startHttpBridge(
     ...(opts?.capabilities?.midTurnSteering !== undefined
       ? { midTurnSteering: opts.capabilities.midTurnSteering }
       : {}),
-    p2pChannels: opts?.capabilities?.p2pChannels ?? true,
+    p2pChannels: opts?.capabilities?.p2pChannels ?? Boolean(p2pOwner),
   };
-  const p2pOwner = opts?.p2pOwner ?? null;
   let boundServerPort = port;
   const resolveEffectivePeerUrl = (effectivePort: number): string | null => {
     if (opts?.peerUrl !== undefined) {
@@ -1443,7 +1455,7 @@ export function startHttpBridge(
             url.pathname,
           );
           if (channelMatch) {
-            const channelId = decodeURIComponent(channelMatch[1]!);
+            const channelId = decodePathSegment(channelMatch[1]!, "channelId");
             const subpath = channelMatch[2]!;
 
             if (!p2pOwner || !p2pOwner.isHealthy()) {
@@ -1556,7 +1568,7 @@ export function startHttpBridge(
             // POST /p2p/channels/:id/threads/:tid/stop
             const stopMatch = /^\/threads\/([^/]+)\/stop$/.exec(subpath);
             if (req.method === "POST" && stopMatch) {
-              const threadId = decodeURIComponent(stopMatch[1]!);
+              const threadId = decodePathSegment(stopMatch[1]!, "threadId");
               const body = parseP2pJsonBody(text);
               const stopped = p2pOwner.stopThread({
                 channelId,
@@ -1591,7 +1603,10 @@ export function startHttpBridge(
                   "Only paired phone clients may resolve human approvals",
                 );
               }
-              const approvalId = decodeURIComponent(resolveMatch[1]!);
+              const approvalId = decodePathSegment(
+                resolveMatch[1]!,
+                "approvalId",
+              );
               const body = parseP2pJsonBody(text);
               const resolved = p2pOwner.resolveApproval({
                 channelId,
@@ -1610,7 +1625,7 @@ export function startHttpBridge(
             // POST /p2p/channels/:id/runs/:runId/events
             const eventsMatch = /^\/runs\/([^/]+)\/events$/.exec(subpath);
             if (req.method === "POST" && eventsMatch) {
-              const runId = decodeURIComponent(eventsMatch[1]!);
+              const runId = decodePathSegment(eventsMatch[1]!, "runId");
               const body = parseP2pJsonBody(text);
               const rawKind = body.kind;
               if (
@@ -1684,7 +1699,7 @@ export function startHttpBridge(
                   "Only paired phone clients may claim phone-local hops",
                 );
               }
-              const runId = decodeURIComponent(claimMatch[1]!);
+              const runId = decodePathSegment(claimMatch[1]!, "runId");
               const claimed = p2pOwner.claimPhoneHop({ channelId, runId });
               return p2pJsonResponse(claimed, 200);
             }

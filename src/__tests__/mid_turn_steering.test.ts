@@ -1910,8 +1910,16 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
       async (guard) => {
         const h = worker(guard === "codex" || guard === "hermes" ? guard : "agy");
         await h.start("run-1");
+        let pendingChoiceId: string | undefined;
         if (guard === "permission") h.permission();
-        if (guard === "choice") h.manager.handleWorkerChoicesTool(h.sessionId, "Pick one", ["Yes"], false);
+        if (guard === "choice") {
+          pendingChoiceId = h.manager.handleWorkerChoicesTool(
+            h.sessionId,
+            "Pick one",
+            ["Yes"],
+            false,
+          ).frameId;
+        }
         if (guard === "queue") await h.manager.queueTurnForSession(h.sessionId, "Older wake", { runId: "run-1", isFollowUp: true });
         if (guard === "cancelled") await h.cancel("run-1");
         await h.message();
@@ -1934,9 +1942,26 @@ describe("Issue #72 — Mid-turn message steering (Option 2A)", () => {
         await waitFor(() => h.prompts.length === index + 1);
         expect(h.prompts[index]?.text).toBe("run-2");
         expect(h.owner()).toEqual(["run-2", "run-2", "run-2"]);
-        h.finish(index);
+        h.finish(index++);
         await waitFor(() => h.terminal("run-2").length === 1);
-        expect(h.terminal("run-1")).toHaveLength(1);
+        if (guard === "choice") {
+          // SPEC-HITL-APP-10848: settleWorkerTurn suppresses `completed` while
+          // an unresolved MCP choice remains parked for run-1.
+          expect(h.terminal("run-1")).toHaveLength(0);
+          const resumePromise = h.control({
+            type: "host_run_message",
+            kind: "permission_response",
+            run_id: "run-1",
+            choices_id: pendingChoiceId,
+            option_id: "Yes",
+          });
+          await waitFor(() => h.prompts.length === index + 1);
+          h.finish(index);
+          await resumePromise;
+          await waitFor(() => h.terminal("run-1").length === 1);
+        } else {
+          expect(h.terminal("run-1")).toHaveLength(1);
+        }
         h.idle();
       },
     );

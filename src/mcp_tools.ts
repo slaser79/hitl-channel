@@ -33,7 +33,140 @@ import type {
 import {
   PRESENT_QUESTIONS_TOOL_DEFINITION,
   presentQuestionsToHitl,
+  validateQuestionsArgs,
 } from "./questions_batch.js";
+import {
+  P2pHttpError,
+  P2pStoreUnavailableError,
+  type P2pThreadOwner,
+} from "./p2p_thread_owner.js";
+
+const OFFLINE_CHANNEL_TOOL_NAMES = new Set([
+  "post_channel_message",
+  "get_team_channel",
+  "stop_channel_thread",
+  "list_team_channels",
+]);
+
+const CHANNEL_ADMIN_TOOL_NAMES = new Set([
+  "create_team_channel",
+  "update_team_channel",
+  "delete_team_channel",
+]);
+
+const OFFLINE_P2P_CHANNEL_TOOLS = [
+  {
+    name: "post_channel_message",
+    description:
+      "Post a message or handoff directly to a P2P-enabled Team Channel Thread Owner (works offline over LAN/Tailscale).",
+    tier: "free",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel_id: { type: "string", description: "Target P2P Team Channel ID." },
+        content: { type: "string", description: "Message content (may include @mentions)." },
+        thread_id: { type: "string", description: "Optional thread ID to reply within." },
+        thread_title: { type: "string", description: "Optional thread title for new threads." },
+      },
+      required: ["channel_id", "content"],
+    },
+  },
+  {
+    name: "get_team_channel",
+    description:
+      "Fetch live Team Channel configuration, active thread runs, thread_seq cursors, and pending approval count from the P2P Thread Owner.",
+    tier: "free",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel_id: { type: "string", description: "Target P2P Team Channel ID." },
+      },
+      required: ["channel_id"],
+    },
+  },
+  {
+    name: "stop_channel_thread",
+    description:
+      "Stop an active thread (or all threads in a P2P Team Channel) atomically on the Thread Owner, bumping stop_generation.",
+    tier: "free",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel_id: { type: "string", description: "Target P2P Team Channel ID." },
+        thread_id: { type: "string", description: "Optional thread ID (omitting stops all threads)." },
+        reason: { type: "string", description: "Optional stop reason." },
+      },
+      required: ["channel_id"],
+    },
+  },
+  {
+    name: "list_team_channels",
+    description:
+      "List locally cached P2P Team Channel manifests available for offline collaboration.",
+    tier: "free",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+] as const;
+
+function failPhoneOffline(
+  error: "phone_offline_for_device_tool" | "phone_offline_for_channel_admin",
+  tool: string,
+  message: string,
+) {
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(
+          {
+            success: false,
+            error,
+            retryable: true,
+            tool,
+            message,
+          },
+          null,
+          2,
+        ),
+      },
+    ],
+  };
+}
+
+function failP2pChannelTool(tool: string, err: unknown) {
+  const errorCode =
+    err instanceof P2pStoreUnavailableError
+      ? "p2p_store_unavailable"
+      : err instanceof P2pHttpError
+        ? err.code
+        : "p2p_channel_tool_failed";
+  const retryable =
+    err instanceof P2pStoreUnavailableError ||
+    (err instanceof P2pHttpError && (err.status === 503 || err.status === 429 || err.status >= 500));
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(
+          {
+            success: false,
+            error: errorCode,
+            retryable,
+            tool,
+            message: err instanceof Error ? err.message : String(err),
+          },
+          null,
+          2,
+        ),
+      },
+    ],
+  };
+}
 
 export type HitlToolsMode = "channel" | "daemon";
 
@@ -61,6 +194,7 @@ export interface RegisterHitlToolsOptions {
   ) => { handled: boolean; requestId?: string; error?: string };
   onChoicesPresented?: (choiceId: string, acpSessionId?: string | null) => void;
   onReplySent?: (acpSessionId?: string | null) => void;
+  getP2pOwner?: () => P2pThreadOwner | null;
 }
 
 export type HitlToolsOptions = RegisterHitlToolsOptions;
@@ -869,7 +1003,41 @@ export function registerHitlTools(
         acpSessionId.length > 0 &&
         options.onWorkerReply?.(acpSessionId, text, attachments) === true;
 
-      if (!handledByWorker) {
+      let handledByP2pChannelMode = false;
+      if (!handledByWorker && options.mode === "channel") {
+        const p2pOwner = options.getP2pOwner?.() ?? null;
+        if (p2pOwner && p2pOwner.isHealthy()) {
+          const p2pRes = await p2pOwner.handleChannelModeReply({
+            messageId,
+            text,
+            attachments,
+          });
+          if (p2pRes.handled) {
+            if (p2pRes.error) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text" as const,
+                    text: JSON.stringify(
+                      {
+                        success: false,
+                        error: p2pRes.error,
+                        message: p2pRes.errorMessage ?? p2pRes.error,
+                      },
+                      null,
+                      2,
+                    ),
+                  },
+                ],
+              };
+            }
+            handledByP2pChannelMode = true;
+          }
+        }
+      }
+
+      if (!handledByWorker && !handledByP2pChannelMode) {
         broadcastReply(text, messageId, agentId, attachments, {
           acpSessionId: options.mode === "daemon" ? acpSessionId : undefined,
           ...(options.mode === "daemon" && turnId ? { turnId } : {}),
@@ -1063,7 +1231,28 @@ export function registerHitlTools(
         acpSessionId.length > 0 &&
         options.onWorkerReply?.(acpSessionId, payloadText, [reportAttachment]) === true;
 
-      if (!handledByWorker) {
+      let handledByP2pChannelMode = false;
+      if (!handledByWorker && options.mode === "channel") {
+        const p2pOwner = options.getP2pOwner?.() ?? null;
+        if (p2pOwner && p2pOwner.isHealthy()) {
+          const p2pRes = await p2pOwner.handleChannelModeReply({
+            messageId,
+            text: payloadText,
+            attachments: [reportAttachment],
+          });
+          if (p2pRes.handled) {
+            if (p2pRes.error) {
+              return failReport(
+                p2pRes.error,
+                p2pRes.errorMessage ?? p2pRes.error,
+              );
+            }
+            handledByP2pChannelMode = true;
+          }
+        }
+      }
+
+      if (!handledByWorker && !handledByP2pChannelMode) {
         broadcastReply(payloadText, messageId, undefined, [reportAttachment], {
           acpSessionId: options.mode === "daemon" ? acpSessionId : undefined,
           ...(options.mode === "daemon" && turnId ? { turnId } : {}),
@@ -1183,6 +1372,73 @@ export function registerHitlTools(
         }
       }
 
+      if (options.mode === "channel") {
+        const p2pOwner = options.getP2pOwner?.() ?? null;
+        if (p2pOwner && p2pOwner.isHealthy()) {
+          const choicesId = `c${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const p2pOptions = choices.map((label) => ({
+            optionId: label,
+            name: label,
+            kind: "choice",
+          }));
+          const p2pPark = await p2pOwner.handleChannelModeParkApproval({
+            messageId,
+            choicesId,
+            toolName: "present_choices_to_hitl",
+            prompt,
+            options: p2pOptions,
+          });
+          if (p2pPark.handled) {
+            if (p2pPark.error) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text" as const,
+                    text: JSON.stringify(
+                      {
+                        success: false,
+                        error: p2pPark.error,
+                        message: p2pPark.errorMessage ?? p2pPark.error,
+                      },
+                      null,
+                      2,
+                    ),
+                  },
+                ],
+              };
+            }
+            const identity = await getIdentity();
+            appendAudit({
+              ts: new Date().toISOString(),
+              instance_id: identity.instanceId,
+              direction: "cc_to_phone",
+              kind: "choices",
+              tool_name: null,
+              approval: null,
+              prompt_hash: sha256Hex(prompt ?? ""),
+              duration_ms: null,
+              attachment_count: 0,
+              attachment_bytes: 0,
+              device_id: null,
+              ...acpAuditField,
+            }).catch((err) =>
+              process.stderr.write(
+                `[hitl-channel] audit failed: ${err instanceof Error ? err.message : err}\n`
+              )
+            );
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `Choices parked awaiting user selection (approval_id=${p2pPark.approvalId ?? choicesId}): ${choices.join(", ")}`,
+                },
+              ],
+            };
+          }
+        }
+      }
+
       const frameId = `c${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const frame: Record<string, unknown> = {
         type: "choices",
@@ -1247,18 +1503,35 @@ export function registerHitlTools(
 
     // ─── SPEC-HITL-CC-001 Phase 1 ─────────────────────────────────────────
     if (req.params.name === "list_phone_tools") {
-      if (clients.size === 0) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text" as const,
-              text: "No paired HITL phone is currently connected.",
-            },
-          ],
-        };
-      }
       const filter = (args.filter as string | undefined) ?? undefined;
+      if (clients.size === 0) {
+        const p2pOwner = options.getP2pOwner?.() ?? null;
+        if (p2pOwner && p2pOwner.isHealthy() && p2pOwner.listManifests().length >= 1) {
+          const normalizedFilter = filter?.trim().toLowerCase() ?? "";
+          const tools = normalizedFilter
+            ? OFFLINE_P2P_CHANNEL_TOOLS.filter((t) =>
+                t.name.toLowerCase().includes(normalizedFilter),
+              )
+            : [...OFFLINE_P2P_CHANNEL_TOOLS];
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: JSON.stringify(
+                  { offline_mode: true, tools },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+        return failPhoneOffline(
+          "phone_offline_for_device_tool",
+          "list_phone_tools",
+          "No paired HITL phone is currently connected and no local P2P channel manifests are cached.",
+        );
+      }
       const targetDevice = resolveUnicastTargetDevice(
         args.device,
         acpSessionId,
@@ -1336,17 +1609,6 @@ export function registerHitlTools(
           ],
         };
       }
-      if (clients.size === 0) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text" as const,
-              text: "No paired HITL phone is currently connected.",
-            },
-          ],
-        };
-      }
       if (!name || typeof name !== "string") {
         return {
           isError: true,
@@ -1359,6 +1621,186 @@ export function registerHitlTools(
         };
       }
       const toolArgs = (args.arguments as Record<string, unknown> | undefined) ?? {};
+
+      // SPEC-HITL-APP-10848: route P2P channel tools BEFORE clients.size === 0,
+      // and fail closed cleanly for channel admin vs device tools when offline.
+      if (CHANNEL_ADMIN_TOOL_NAMES.has(name) && clients.size === 0) {
+        return failPhoneOffline(
+          "phone_offline_for_channel_admin",
+          name,
+          `Phone is offline; '${name}' requires a connected paired phone to manage channel membership and P2P keys.`,
+        );
+      }
+
+      if (OFFLINE_CHANNEL_TOOL_NAMES.has(name)) {
+        const p2pOwner = options.getP2pOwner?.() ?? null;
+        if (p2pOwner && p2pOwner.isHealthy()) {
+          if (name === "list_team_channels" && clients.size === 0) {
+            try {
+              const channels = p2pOwner.listManifests();
+              return {
+                content: [
+                  {
+                    type: "text" as const,
+                    text: JSON.stringify(
+                      {
+                        success: true,
+                        output: `Listed ${channels.length} locally cached P2P channel(s) (offline mode).`,
+                        data: { channels, offline_mode: true },
+                        approval: "auto",
+                      },
+                      null,
+                      2,
+                    ),
+                  },
+                ],
+              };
+            } catch (err) {
+              return failP2pChannelTool(name, err);
+            }
+          }
+
+          if (name !== "list_team_channels") {
+            const channelId =
+              typeof toolArgs.channel_id === "string"
+                ? toolArgs.channel_id.trim()
+                : "";
+            const manifest = channelId
+              ? p2pOwner.getManifestInternal(channelId)
+              : null;
+            if (manifest) {
+              try {
+                if (name === "post_channel_message") {
+                  const content =
+                    typeof toolArgs.content === "string"
+                      ? toolArgs.content
+                      : typeof toolArgs.message === "string"
+                        ? toolArgs.message
+                        : "";
+                  const threadId =
+                    typeof toolArgs.thread_id === "string" &&
+                    toolArgs.thread_id.trim().length > 0
+                      ? toolArgs.thread_id.trim()
+                      : null;
+                  const threadTitle =
+                    typeof toolArgs.thread_title === "string" &&
+                    toolArgs.thread_title.trim().length > 0
+                      ? toolArgs.thread_title.trim()
+                      : null;
+
+                  const activeChannelTurn =
+                    options.mode === "channel"
+                      ? p2pOwner.getActiveChannelModeTurnForThread(
+                          channelId,
+                          threadId,
+                        )
+                      : null;
+                  const settlingRunId = activeChannelTurn?.runId ?? null;
+
+                  const posted = await p2pOwner.executePeerPostChannelMessage({
+                    channelId,
+                    threadId,
+                    threadTitle,
+                    content,
+                    settlingRunId,
+                  });
+
+                  if (activeChannelTurn && settlingRunId) {
+                    p2pOwner.completeSettledChannelModeTurn(
+                      activeChannelTurn.queueId,
+                      activeChannelTurn.runId,
+                    );
+                  }
+
+                  return {
+                    content: [
+                      {
+                        type: "text" as const,
+                        text: JSON.stringify(
+                          {
+                            success: true,
+                            output: `Posted message to P2P channel '${channelId}' (thread_id=${posted.thread_id}, thread_seq=${posted.thread_seq}).`,
+                            data: posted,
+                            approval: "auto",
+                          },
+                          null,
+                          2,
+                        ),
+                      },
+                    ],
+                  };
+                }
+
+                if (name === "get_team_channel") {
+                  const state = await p2pOwner.executePeerGetChannelState(channelId);
+                  return {
+                    content: [
+                      {
+                        type: "text" as const,
+                        text: JSON.stringify(
+                          {
+                            success: true,
+                            output: `Retrieved P2P channel '${channelId}' state from Thread Owner.`,
+                            data: state,
+                            approval: "auto",
+                          },
+                          null,
+                          2,
+                        ),
+                      },
+                    ],
+                  };
+                }
+
+                if (name === "stop_channel_thread") {
+                  const threadId =
+                    typeof toolArgs.thread_id === "string" &&
+                    toolArgs.thread_id.trim().length > 0
+                      ? toolArgs.thread_id.trim()
+                      : null;
+                  const reason =
+                    typeof toolArgs.reason === "string" &&
+                    toolArgs.reason.trim().length > 0
+                      ? toolArgs.reason.trim()
+                      : null;
+                  const stopped = await p2pOwner.executePeerStopThread({
+                    channelId,
+                    threadId,
+                    reason,
+                  });
+                  return {
+                    content: [
+                      {
+                        type: "text" as const,
+                        text: JSON.stringify(
+                          {
+                            success: true,
+                            output: `Stopped thread on P2P channel '${channelId}' (stop_generation=${stopped.stop_generation}).`,
+                            data: stopped,
+                            approval: "auto",
+                          },
+                          null,
+                          2,
+                        ),
+                      },
+                    ],
+                  };
+                }
+              } catch (err) {
+                return failP2pChannelTool(name, err);
+              }
+            }
+          }
+        }
+      }
+
+      if (clients.size === 0) {
+        return failPhoneOffline(
+          "phone_offline_for_device_tool",
+          name,
+          `Phone is offline; device tool '${name}' requires a connected paired phone.`,
+        );
+      }
       const rawTimeout = Number(args.timeout_seconds ?? 60);
       const timeoutSeconds = Math.min(
         300,
@@ -1670,15 +2112,11 @@ export function registerHitlTools(
       }
 
       if (clients.size === 0) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text" as const,
-              text: "No paired HITL phone is currently connected.",
-            },
-          ],
-        };
+        return failPhoneOffline(
+          "phone_offline_for_device_tool",
+          "push_file",
+          "Phone is offline; 'push_file' requires a connected paired phone.",
+        );
       }
 
       // Read the local file content as text
@@ -1932,6 +2370,80 @@ export function registerHitlTools(
           };
         }
       }
+      if (options.mode === "channel") {
+        const p2pOwner = options.getP2pOwner?.() ?? null;
+        if (
+          p2pOwner &&
+          p2pOwner.isHealthy() &&
+          p2pOwner.resolveChannelModeTurnContext(messageId) !== null
+        ) {
+          const v = validateQuestionsArgs(args);
+          if (!v.ok) {
+            return {
+              isError: true,
+              content: [{ type: "text" as const, text: v.error }],
+            };
+          }
+          const requestId = generateRequestId();
+          const promptLines = v.questions.map((q) => `${q.header}: ${q.question}`);
+          const p2pPark = await p2pOwner.handleChannelModeParkApproval({
+            messageId,
+            choicesId: requestId,
+            toolName: "present_questions_to_hitl",
+            prompt: promptLines.join("\n"),
+            questions: v.questions,
+          });
+          if (p2pPark.handled) {
+            if (p2pPark.error) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text" as const,
+                    text: JSON.stringify(
+                      {
+                        success: false,
+                        error: p2pPark.error,
+                        message: p2pPark.errorMessage ?? p2pPark.error,
+                      },
+                      null,
+                      2,
+                    ),
+                  },
+                ],
+              };
+            }
+            appendAudit({
+              ts: new Date().toISOString(),
+              instance_id: identity.instanceId,
+              direction: "cc_to_phone",
+              kind: "questions_batch",
+              tool_name: null,
+              approval: null,
+              prompt_hash: sha256Hex(stableStringify(v.questions)),
+              duration_ms: null,
+              attachment_count: 0,
+              attachment_bytes: 0,
+              device_id: null,
+              ...acpAuditField,
+            }).catch((err) =>
+              process.stderr.write(
+                `[hitl-channel] audit failed: ${err instanceof Error ? err.message : err}\n`
+              )
+            );
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text:
+                    `Survey parked awaiting user input (${v.questions.length} question${v.questions.length === 1 ? "" : "s"}, ` +
+                    `request_id=${requestId}, approval_id=${p2pPark.approvalId ?? requestId}).`,
+                },
+              ],
+            };
+          }
+        }
+      }
       const targetDevice = resolveUnicastTargetDevice(
         args.device,
         acpSessionId,
@@ -2169,15 +2681,11 @@ export function registerHitlTools(
       }
 
       if (clients.size === 0) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text" as const,
-              text: "No paired HITL phone is currently connected.",
-            },
-          ],
-        };
+        return failPhoneOffline(
+          "phone_offline_for_device_tool",
+          toolName,
+          `Phone is offline; '${toolName}' requires a connected paired phone.`,
+        );
       }
 
       const rawTimeout = Number(args.timeout_seconds ?? defaultTimeout);
