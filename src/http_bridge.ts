@@ -1689,6 +1689,12 @@ export function startHttpBridge(
                 questions: Array.isArray(body.questions)
                   ? (body.questions as QuestionSpec[])
                   : undefined,
+                segmentFinal:
+                  body.segment_final === true ? true : undefined,
+                segmentId: optionalString(body.segment_id) ?? null,
+                turnId: optionalString(body.turn_id) ?? null,
+                segmentsFlushed:
+                  body.segments_flushed === true ? true : undefined,
               });
               return p2pJsonResponse(recorded, 200);
             }

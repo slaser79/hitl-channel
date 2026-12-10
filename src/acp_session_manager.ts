@@ -554,6 +554,7 @@ const MAX_SESSION_LIST_SIZE = 50;
 const MAX_RECENT_CWDS = 8;
 const DEFAULT_SESSION_LOAD_TIMEOUT_MS = 10_000;
 const DEFAULT_STREAM_COALESCE_MS = 75;
+const DEFAULT_REACTIVE_SEGMENT_QUIET_MS = 8_000;
 const MAX_STREAM_DELTA_FRAME_BYTES = 16 * 1024;
 const MAX_TURN_DELTA_BYTES = 256 * 1024;
 const MAX_RECONNECT_SNAPSHOT_BYTES = 128 * 1024;
@@ -623,6 +624,10 @@ interface ReplayCaptureBuffer {
   turns: RecentTurnSummary[];
   title?: string;
   detached: boolean;
+}
+
+function hasUnclosedCodeFence(text: string): boolean {
+  return ((text.match(/```/g)?.length ?? 0) % 2) !== 0;
 }
 
 function truncateChars(text: string, maxChars: number): string {
@@ -1008,6 +1013,7 @@ interface WorkerRunState {
   terminalEmitted: boolean;
   ws?: HitlWebSocket;
   lastDeltaSeq: number;
+  flushedSegmentCount: number;
   accumulatedReplyTexts: string[];
   accumulatedAttachments: HitlAttachment[];
   p2pContext?: P2pRunContext;
@@ -1067,6 +1073,11 @@ interface RunningTurn {
   deltaSeq: number;
   pendingDeltaText: string;
   deltaTimer: ReturnType<typeof setTimeout> | null;
+  segmentTimer: ReturnType<typeof setTimeout> | null;
+  lastChunkAtMs: number | null;
+  flushedSegmentCount: number;
+  segmentRunningEmitted: boolean;
+  lastFlushedReplyId: string | null;
   emittedDeltaBytes: number;
   deltaTruncated: boolean;
   toolSteps: Map<string, ToolStepSummary>;
@@ -1109,6 +1120,7 @@ export interface AcpSessionManagerOptions {
   crashWindowMs?: number;
   sessionLoadTimeoutMs?: number;
   streamCoalesceMs?: number;
+  reactiveSegmentQuietMs?: number;
   nowMs?: () => number;
   agyConversationsDir?: string | null;
   concurrentSessions?: boolean;
@@ -1147,6 +1159,7 @@ export class AcpSessionManager {
   private readonly crashWindowMs: number;
   private readonly sessionLoadTimeoutMs: number;
   private readonly streamCoalesceMs: number;
+  private readonly reactiveSegmentQuietMs: number;
   private readonly nowMs: () => number;
   private readonly agyConversationsDir: string | null;
   private readonly concurrentSessions: boolean;
@@ -1182,6 +1195,7 @@ export class AcpSessionManager {
   private legacyChoiceSeq = 0;
   private permSeq = 0;
   private turnSeq = 0;
+  private segmentSeq = 0;
   private workerProcessSeq = 0;
 
   private readonly workerOutbox: WorkerOutbox;
@@ -1268,6 +1282,11 @@ export class AcpSessionManager {
       opts.streamCoalesceMs !== undefined && Number.isFinite(opts.streamCoalesceMs)
         ? Math.max(0, opts.streamCoalesceMs)
         : DEFAULT_STREAM_COALESCE_MS;
+    this.reactiveSegmentQuietMs =
+      opts.reactiveSegmentQuietMs !== undefined &&
+      Number.isFinite(opts.reactiveSegmentQuietMs)
+        ? Math.max(0, opts.reactiveSegmentQuietMs)
+        : DEFAULT_REACTIVE_SEGMENT_QUIET_MS;
     this.nowMs = opts.nowMs ?? (() => Date.now());
     this.concurrentSessions = opts.concurrentSessions ?? def.concurrentSessions;
     this.maxWorkerSessions = opts.maxWorkerSessions ?? DEFAULT_MAX_WORKER_SESSIONS;
@@ -1488,6 +1507,10 @@ export class AcpSessionManager {
       prompt: frame.prompt,
       options: frame.options,
       questions: frame.questions,
+      segmentFinal: frame.segment_final,
+      segmentId: frame.segment_id ?? null,
+      turnId: frame.turn_id ?? null,
+      segmentsFlushed: frame.segments_flushed,
     });
   }
 
@@ -1927,6 +1950,171 @@ export class AcpSessionManager {
     }
   }
 
+  private clearTurnSegmentTimer(turn: RunningTurn): void {
+    if (turn.segmentTimer) {
+      clearTimeout(turn.segmentTimer);
+      turn.segmentTimer = null;
+    }
+  }
+
+  private hasPendingSessionApproval(sessionId: string): boolean {
+    const sessPerms = this.pendingPermissionsBySession.get(sessionId);
+    if (sessPerms && sessPerms.some((p) => !p.resolved)) return true;
+    for (const choice of this.pendingWorkerMcpChoices.values()) {
+      if (choice.acpSessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  private resetReactiveSegmentTimer(turn: RunningTurn): void {
+    this.clearTurnSegmentTimer(turn);
+    if (
+      this.reactiveSegmentQuietMs <= 0 ||
+      this.shuttingDown ||
+      turn.settled ||
+      turn.supersededByTurnId !== null ||
+      turn.cancelledByCommand ||
+      turn.chunks.length === 0
+    ) {
+      return;
+    }
+    turn.segmentTimer = setTimeout(() => {
+      turn.segmentTimer = null;
+      this.maybeFlushReactiveSegment(turn);
+    }, this.reactiveSegmentQuietMs);
+  }
+
+  private ensure1on1SegmentRunningEmitted(turn: RunningTurn): void {
+    if (turn.isWorker || turn.segmentRunningEmitted) return;
+    turn.segmentRunningEmitted = true;
+    this.emitTurnState({
+      sessionId: turn.sessionId,
+      turnId: turn.turnId,
+      state: "running",
+    });
+    if (turn.toolSteps.size > 0) {
+      this.emitToolProgressSnapshot(turn);
+    }
+  }
+
+  private emitWorkerSegmentFinal(
+    runState: WorkerRunState,
+    turn: RunningTurn,
+    text: string,
+  ): void {
+    const segmentId = `seg-${this.nowMs()}-${++this.segmentSeq}-${globalThis.crypto.randomUUID().slice(0, 8)}`;
+    runState.flushedSegmentCount++;
+    this.emitWorkerEvent({
+      type: "host_run_event",
+      event_id: globalThis.crypto.randomUUID(),
+      run_id: runState.runId,
+      acp_session_id: turn.sessionId,
+      kind: "agent_message",
+      pinned: false,
+      segment_final: true,
+      segment_id: segmentId,
+      turn_id: turn.turnId,
+      text,
+      ts: new Date(this.nowMs()).toISOString(),
+    });
+  }
+
+  private maybeFlushReactiveSegment(turn: RunningTurn): boolean {
+    this.clearTurnSegmentTimer(turn);
+    if (
+      this.shuttingDown ||
+      turn.settled ||
+      turn.supersededByTurnId !== null ||
+      turn.cancelledByCommand ||
+      turn.chunks.length === 0
+    ) {
+      return false;
+    }
+    if (this.runningTurns.get(turn.sessionId) !== turn) {
+      return false;
+    }
+    if (!turn.isWorker && this.runningTurn !== turn) {
+      return false;
+    }
+    if (this.hasPendingSessionApproval(turn.sessionId)) {
+      return false;
+    }
+
+    const collected = turn.chunks.join("");
+    if (collected.trim().length === 0 || hasUnclosedCodeFence(collected)) {
+      return false;
+    }
+
+    this.flushPendingTurnDelta(turn);
+
+    const completedToolSteps: ToolStepSummary[] = [];
+    const carriedToolSteps = new Map<string, ToolStepSummary>();
+    for (const [toolCallId, step] of turn.toolSteps.entries()) {
+      if (step.status === "completed" || step.status === "failed") {
+        completedToolSteps.push({ ...step });
+      } else {
+        carriedToolSteps.set(toolCallId, { ...step });
+      }
+    }
+
+    if (turn.isWorker) {
+      const runState = turn.workerRunId
+        ? this.workerRunsById.get(turn.workerRunId)
+        : undefined;
+      if (!runState || runState.cancelled || runState.terminalEmitted) {
+        return false;
+      }
+      this.emitWorkerSegmentFinal(runState, turn, collected);
+      turn.chunks.length = 0;
+      turn.lastChunkAtMs = null;
+      turn.flushedSegmentCount++;
+      turn.toolSteps = carriedToolSteps;
+      turn.turnId = `wturn-${this.nowMs()}-${++this.turnSeq}`;
+      turn.deltaSeq = Math.max(turn.deltaSeq, runState.lastDeltaSeq);
+      turn.emittedDeltaBytes = 0;
+      turn.deltaTruncated = false;
+      turn.pendingDeltaText = "";
+      return true;
+    }
+
+    const prevTurnId = turn.turnId;
+    const targetMsgId =
+      turn.delegationMessageId ?? turn.clientMessageId ?? undefined;
+    const flushedReplyId = this.sendStandaloneReply(
+      collected,
+      turn.sessionId,
+      targetMsgId,
+      {
+        turnId: prevTurnId,
+        isTurnFinal: true,
+        ...(completedToolSteps.length > 0
+          ? { toolSteps: completedToolSteps }
+          : {}),
+      },
+    );
+    turn.chunks.length = 0;
+    turn.lastChunkAtMs = null;
+    turn.flushedSegmentCount++;
+    turn.lastFlushedReplyId = flushedReplyId;
+    turn.toolSteps = carriedToolSteps;
+    turn.turnId = `turn-${this.nowMs()}-${++this.turnSeq}`;
+    turn.deltaSeq = 0;
+    turn.emittedDeltaBytes = 0;
+    turn.deltaTruncated = false;
+    turn.pendingDeltaText = "";
+    turn.segmentRunningEmitted = false;
+
+    if (carriedToolSteps.size === 0) {
+      this.emitTurnState({
+        sessionId: turn.sessionId,
+        turnId: prevTurnId,
+        state: "idle",
+        finalReplyId: flushedReplyId,
+      });
+    }
+    return true;
+  }
+
   private emitStreamDeltaFrame(
     turn: RunningTurn,
     delta: string,
@@ -2150,6 +2338,11 @@ export class AcpSessionManager {
       deltaSeq: params.deltaSeq ?? 0,
       pendingDeltaText: "",
       deltaTimer: null,
+      segmentTimer: null,
+      lastChunkAtMs: null,
+      flushedSegmentCount: 0,
+      segmentRunningEmitted: true,
+      lastFlushedReplyId: null,
       emittedDeltaBytes: 0,
       deltaTruncated: false,
       toolSteps: params.toolSteps ?? new Map(),
@@ -2573,13 +2766,26 @@ export class AcpSessionManager {
         }
       }
 
+      const isQuietBetweenSegments =
+        turn !== null &&
+        !turn.segmentRunningEmitted &&
+        turn.chunks.length === 0 &&
+        turn.toolSteps.size === 0 &&
+        !this.pendingPermissions.some((p) => !p.resolved);
+
       this.sendControlToClientFn(
         ws,
-        this.buildTurnStateFrame() as unknown as Record<string, unknown>,
+        (isQuietBetweenSegments
+          ? this.buildTurnStateFrame({
+              sessionId: turn.sessionId,
+              state: "idle",
+              finalReplyId: null,
+            })
+          : this.buildTurnStateFrame()) as unknown as Record<string, unknown>,
         "streaming",
       );
 
-      if (turn) {
+      if (turn && !isQuietBetweenSegments) {
         const accumulated = turn.chunks.join("");
         const totalBytes = Buffer.byteLength(accumulated, "utf8");
         const truncated = totalBytes > MAX_RECONNECT_SNAPSHOT_BYTES;
@@ -3481,8 +3687,13 @@ export class AcpSessionManager {
       ) {
         this.recordSeenToolCall(params.sessionId, update.toolCallId, update);
         const workerTurn = this.runningTurns.get(params.sessionId);
-        if (workerTurn && workerTurn.isWorker && workerTurn.streamDeltas) {
-          this.handleRunningTurnToolUpdate(workerTurn, update);
+        if (workerTurn && workerTurn.isWorker) {
+          if (workerTurn.streamDeltas) {
+            this.handleRunningTurnToolUpdate(workerTurn, update);
+          }
+          if (workerTurn.chunks.length > 0) {
+            this.resetReactiveSegmentTimer(workerTurn);
+          }
         }
         return;
       }
@@ -3492,10 +3703,20 @@ export class AcpSessionManager {
         if (!chunkText) return;
         const workerTurn = this.runningTurns.get(params.sessionId);
         if (workerTurn && workerTurn.isWorker) {
+          if (
+            workerTurn.chunks.length > 0 &&
+            workerTurn.lastChunkAtMs !== null &&
+            this.reactiveSegmentQuietMs > 0 &&
+            this.nowMs() - workerTurn.lastChunkAtMs >= this.reactiveSegmentQuietMs
+          ) {
+            this.maybeFlushReactiveSegment(workerTurn);
+          }
           workerTurn.chunks.push(chunkText);
+          workerTurn.lastChunkAtMs = this.nowMs();
           if (workerTurn.streamDeltas) {
             this.queueStreamDelta(workerTurn, chunkText);
           }
+          this.resetReactiveSegmentTimer(workerTurn);
         }
       }
       return;
@@ -3546,7 +3767,11 @@ export class AcpSessionManager {
         this.runningTurn &&
         this.runningTurn.sessionId === params.sessionId
       ) {
+        this.ensure1on1SegmentRunningEmitted(this.runningTurn);
         this.handleRunningTurnToolUpdate(this.runningTurn, update);
+        if (this.runningTurn.chunks.length > 0) {
+          this.resetReactiveSegmentTimer(this.runningTurn);
+        }
       }
       return;
     }
@@ -3575,8 +3800,20 @@ export class AcpSessionManager {
         this.runningTurn &&
         this.runningTurn.sessionId === params.sessionId
       ) {
+        if (
+          this.runningTurn.chunks.length > 0 &&
+          this.runningTurn.lastChunkAtMs !== null &&
+          this.reactiveSegmentQuietMs > 0 &&
+          this.nowMs() - this.runningTurn.lastChunkAtMs >=
+            this.reactiveSegmentQuietMs
+        ) {
+          this.maybeFlushReactiveSegment(this.runningTurn);
+        }
+        this.ensure1on1SegmentRunningEmitted(this.runningTurn);
         this.runningTurn.chunks.push(chunkText);
+        this.runningTurn.lastChunkAtMs = this.nowMs();
         this.queueStreamDelta(this.runningTurn, chunkText);
+        this.resetReactiveSegmentTimer(this.runningTurn);
       } else {
         if (
           this.outOfTurnSessionId &&
@@ -3857,6 +4094,8 @@ export class AcpSessionManager {
       this.cancelWorkerPendingPermissions(sid, false);
       const turn = this.runningTurns.get(sid);
       if (turn) {
+        this.clearTurnDeltaTimer(turn);
+        this.clearTurnSegmentTimer(turn);
         this.runningTurns.delete(sid);
       }
       this.sessionQueues.delete(sid);
@@ -3915,7 +4154,12 @@ export class AcpSessionManager {
     if (abortedTurn) {
       this.flushPendingTurnDelta(abortedTurn);
       this.clearTurnDeltaTimer(abortedTurn);
+      this.clearTurnSegmentTimer(abortedTurn);
       this.runningTurns.delete(abortedTurn.sessionId);
+    }
+    for (const activeTurn of this.runningTurns.values()) {
+      this.clearTurnDeltaTimer(activeTurn);
+      this.clearTurnSegmentTimer(activeTurn);
     }
 
     this.cancelAllPendingPermissions(false);
@@ -4784,6 +5028,7 @@ export class AcpSessionManager {
 
     const client = this.client!;
     this.recordSessionDevice(prevTurn.sessionId, input.senderDeviceId);
+    this.clearTurnSegmentTimer(prevTurn);
     this.flushPendingTurnDelta(prevTurn);
 
     const prevText = prevTurn.chunks.join("");
@@ -4851,12 +5096,14 @@ export class AcpSessionManager {
     failedTurn: RunningTurn,
     requeueItem: QueuedTurn,
   ): void {
+    this.clearTurnSegmentTimer(failedTurn);
     if (failedTurn.pendingDeltaText.length > 0) {
       prevTurn.pendingDeltaText += failedTurn.pendingDeltaText;
       failedTurn.pendingDeltaText = "";
     }
     if (failedTurn.chunks.length > 0) {
       prevTurn.chunks.push(...failedTurn.chunks);
+      prevTurn.lastChunkAtMs = this.nowMs();
     }
     for (const [toolCallId, step] of failedTurn.toolSteps.entries()) {
       if (
@@ -4891,6 +5138,9 @@ export class AcpSessionManager {
     this.emitToolProgressSnapshot(prevTurn);
     if (prevTurn.pendingDeltaText.length > 0) {
       this.flushPendingTurnDelta(prevTurn);
+    }
+    if (prevTurn.chunks.length > 0) {
+      this.resetReactiveSegmentTimer(prevTurn);
     }
   }
 
@@ -5176,6 +5426,7 @@ export class AcpSessionManager {
       }
 
       // Flush any coalesced deltas BEFORE emitting terminal reply or turn_state(idle).
+      this.clearTurnSegmentTimer(turn);
       this.flushPendingTurnDelta(turn);
 
       const targetMsgId =
@@ -5200,13 +5451,20 @@ export class AcpSessionManager {
           targetMsgId,
           finalReplyOpts,
         );
-      } else if (collected.length > 0) {
+      } else if (
+        collected.trim().length > 0 ||
+        (collected.length > 0 && turn.flushedSegmentCount === 0)
+      ) {
         finalReplyId = this.sendStandaloneReply(
           collected,
           turn.sessionId,
           targetMsgId,
           finalReplyOpts,
         );
+      } else if (turn.flushedSegmentCount > 0) {
+        // Segments already flushed & finalized; settle cleanly without emitting
+        // a duplicate or empty reply.
+        finalReplyId = null;
       } else {
         const fallbackText = resolveEmptyTurnFallbackText({
           isDelegation: turn.delegationMessageId !== null,
@@ -5250,6 +5508,7 @@ export class AcpSessionManager {
       ) {
         rolledBack = true;
         this.clearTurnDeltaTimer(turn);
+        this.clearTurnSegmentTimer(turn);
         this.rollbackSteeredTurn(prevTurn, turn, {
           input: opts.input,
           isChoiceResponse: Boolean(opts.isChoiceResponse),
@@ -5283,6 +5542,7 @@ export class AcpSessionManager {
       }
     } finally {
       this.clearTurnDeltaTimer(turn);
+      this.clearTurnSegmentTimer(turn);
       if (rolledBack || turn.supersededByTurnId !== null) {
         return;
       }
@@ -5438,6 +5698,11 @@ export class AcpSessionManager {
     if (abortedTurn) {
       this.flushPendingTurnDelta(abortedTurn);
       this.clearTurnDeltaTimer(abortedTurn);
+      this.clearTurnSegmentTimer(abortedTurn);
+    }
+    for (const activeTurn of this.runningTurns.values()) {
+      this.clearTurnDeltaTimer(activeTurn);
+      this.clearTurnSegmentTimer(activeTurn);
     }
     this.runningTurn = null;
     this.runningTurns.clear();
@@ -6069,6 +6334,7 @@ export class AcpSessionManager {
       cancelled: false,
       terminalEmitted: false,
       lastDeltaSeq: 0,
+      flushedSegmentCount: 0,
       accumulatedReplyTexts: [],
       accumulatedAttachments: [],
       p2pContext,
@@ -6272,6 +6538,7 @@ export class AcpSessionManager {
       terminalEmitted: false,
       ws,
       lastDeltaSeq: 0,
+      flushedSegmentCount: 0,
       accumulatedReplyTexts: [],
       accumulatedAttachments: [],
     };
@@ -7028,12 +7295,22 @@ export class AcpSessionManager {
   ): Promise<void> {
     const { sessionId, client } = entry;
     if (prevTurn) {
+      this.clearTurnSegmentTimer(prevTurn);
       this.flushPendingTurnDelta(prevTurn);
     }
     const sameRunSteer =
       prevTurn !== undefined &&
       prevTurn.workerRunId !== undefined &&
       prevTurn.workerRunId === runState?.runId;
+    if (sameRunSteer && prevTurn && runState) {
+      const prevCollected = prevTurn.chunks.join("");
+      if (prevCollected.trim().length > 0) {
+        this.emitWorkerSegmentFinal(runState, prevTurn, prevCollected);
+        prevTurn.chunks.length = 0;
+        prevTurn.lastChunkAtMs = null;
+        prevTurn.flushedSegmentCount++;
+      }
+    }
     const initialDeltaSeq = runState
       ? Math.max(
           runState.lastDeltaSeq,
@@ -7052,15 +7329,11 @@ export class AcpSessionManager {
 
     if (prevTurn) {
       for (const [id, step] of prevTurn.toolSteps) {
-        if (sameRunSteer || step.status === "in_progress") {
+        if (step.status === "in_progress" || step.status === "pending") {
           turn.toolSteps.set(id, step);
         }
       }
       prevTurn.workerSteeredWithinRun = sameRunSteer;
-      if (prevTurn.workerSteeredWithinRun) {
-        // Both prompts contribute to the same terminal output, even on rollback.
-        turn.chunks = prevTurn.chunks;
-      }
       prevTurn.supersededByTurnId = turn.turnId;
     }
 
@@ -7102,9 +7375,14 @@ export class AcpSessionManager {
           this.runningTurns.get(sessionId) === turn &&
           (err instanceof AcpRpcError || isConcurrencyBusyError(err))
         ) {
+          this.clearTurnSegmentTimer(turn);
           if (prevTurn.workerSteeredWithinRun) {
             this.flushPendingTurnDelta(turn);
             prevTurn.deltaSeq = Math.max(prevTurn.deltaSeq, turn.deltaSeq);
+            if (turn.chunks.length > 0) {
+              prevTurn.chunks.push(...turn.chunks);
+              prevTurn.lastChunkAtMs = this.nowMs();
+            }
           }
           for (const [id, updated] of turn.toolSteps) {
             if (prevTurn.workerSteeredWithinRun || prevTurn.toolSteps.has(id)) {
@@ -7125,6 +7403,9 @@ export class AcpSessionManager {
           queued.unshift(item);
           this.sessionQueues.set(sessionId, queued);
           this.emitToolProgressSnapshot(prevTurn);
+          if (prevTurn.chunks.length > 0) {
+            this.resetReactiveSegmentTimer(prevTurn);
+          }
           return;
         }
 
@@ -7159,6 +7440,7 @@ export class AcpSessionManager {
       }
     } finally {
       this.clearTurnDeltaTimer(turn);
+      this.clearTurnSegmentTimer(turn);
       // Superseded and rolled-back prompts no longer own the session or its lock.
       if (this.runningTurns.get(sessionId) === turn) {
         this.runningTurns.delete(sessionId);
@@ -7179,6 +7461,7 @@ export class AcpSessionManager {
   }
 
   private settleWorkerTurn(runState: WorkerRunState, turn: RunningTurn, stopReason: string): void {
+    this.clearTurnSegmentTimer(turn);
     if (this.isSupersededWithinWorkerRun(turn)) return;
 
     const sessionId = turn.sessionId;
@@ -7215,11 +7498,13 @@ export class AcpSessionManager {
       !runState.terminalEmitted &&
       !hasPendingMcpChoice &&
       (superseded || !hasQueuedFollowUp);
+    const segmentsFlushed = runState.flushedSegmentCount > 0;
     const includeReports = completed || runState.terminalEmitted;
     const parts = includeReports ? runState.accumulatedReplyTexts : [];
     if (rawOutput.trim()) parts.push(rawOutput);
     const attachments = includeReports ? runState.accumulatedAttachments : [];
-    const output = parts.length > 0 ? parts.join("\n\n") : rawOutput;
+    const output =
+      parts.length > 0 ? parts.join("\n\n") : segmentsFlushed ? "" : rawOutput;
     if (includeReports) {
       runState.accumulatedReplyTexts = [];
       runState.accumulatedAttachments = [];
@@ -7234,9 +7519,11 @@ export class AcpSessionManager {
         acp_session_id: sessionId,
         kind: "completed",
         pinned: true,
-        output: superseded && !output.trim() && !attachments.length
-          ? "Steered by follow-up message."
-          : output,
+        output:
+          superseded && !segmentsFlushed && !output.trim() && !attachments.length
+            ? "Steered by follow-up message."
+            : output,
+        ...(segmentsFlushed ? { segments_flushed: true } : {}),
         ...(attachments.length ? { attachments } : {}),
         ts: new Date(this.nowMs()).toISOString(),
       });
