@@ -1,0 +1,204 @@
+{
+  "$comment": "SPEC-HITL-APP-10848 AV10 Cross-Repo Golden Vectors (TypeScript hitl-channel <-> Dart hitl-app). Key bytes for HMAC-SHA256 are UTF-8 bytes of channel_p2p_key.",
+  "schema_version": 1,
+  "parse_mentions": {
+    "members": [
+      {
+        "id": "claude-code:inst-mac",
+        "name": "Foreground_hitl@mac",
+        "systemAlias": "foreground"
+      },
+      {
+        "id": "claude-code:inst-beta",
+        "name": "Beta PM",
+        "systemAlias": null
+      },
+      {
+        "id": "claude-code:inst-xo",
+        "name": "XO operator",
+        "systemAlias": "xo"
+      },
+      {
+        "id": "local-researcher-1",
+        "name": "Deep Researcher",
+        "systemAlias": "researcher"
+      }
+    ],
+    "cases": [
+      {
+        "name": "host_handle_with_internal_at_and_compact_name",
+        "text": "@Foreground_hitl@mac audit the diff and loop in @BetaPM.",
+        "leadAgentId": "claude-code:inst-mac",
+        "expected": {
+          "mentionedAgentIds": [
+            "claude-code:inst-mac",
+            "claude-code:inst-beta"
+          ],
+          "targetAgentId": "claude-code:inst-mac",
+          "isDirectMention": true,
+          "rawMentions": [
+            "@Foreground_hitl@mac",
+            "@BetaPM"
+          ]
+        }
+      },
+      {
+        "name": "quoted_multiword_and_underscore_and_hyphen_dedup",
+        "text": "@\"Beta PM\" please check with @beta_pm, @beta-pm, and @xo!",
+        "leadAgentId": "claude-code:inst-mac",
+        "expected": {
+          "mentionedAgentIds": [
+            "claude-code:inst-beta",
+            "claude-code:inst-xo"
+          ],
+          "targetAgentId": "claude-code:inst-beta",
+          "isDirectMention": true,
+          "rawMentions": [
+            "@Beta PM",
+            "@beta_pm",
+            "@beta-pm",
+            "@xo"
+          ]
+        }
+      },
+      {
+        "name": "email_exclusion_and_markdown_wrappers",
+        "text": "Email alice@example.com or ops@xo.internal; cc `@xo` and (*@researcher*).",
+        "leadAgentId": "claude-code:inst-mac",
+        "expected": {
+          "mentionedAgentIds": [
+            "claude-code:inst-xo",
+            "local-researcher-1"
+          ],
+          "targetAgentId": "claude-code:inst-xo",
+          "isDirectMention": true,
+          "rawMentions": [
+            "@xo",
+            "@researcher"
+          ]
+        }
+      },
+      {
+        "name": "untargeted_falls_back_to_lead",
+        "text": "Summarize today's release blockers without pinging anyone.",
+        "leadAgentId": "claude-code:inst-xo",
+        "expected": {
+          "mentionedAgentIds": [],
+          "targetAgentId": "claude-code:inst-xo",
+          "isDirectMention": false,
+          "rawMentions": []
+        }
+      },
+      {
+        "name": "untargeted_without_lead_falls_back_to_first_member",
+        "text": "General check-in with unknown @ghost_agent",
+        "leadAgentId": null,
+        "expected": {
+          "mentionedAgentIds": [],
+          "targetAgentId": "claude-code:inst-mac",
+          "isDirectMention": false,
+          "rawMentions": [
+            "@ghost_agent"
+          ]
+        }
+      }
+    ]
+  },
+  "compile_team_prompt": [
+    {
+      "name": "full_three_tier_with_charter_and_thread",
+      "input": {
+        "baseAgentSoul": "  You are Foreground_hitl@mac, the engineering lead.  ",
+        "channelName": "empire-leads",
+        "channelId": "channel-a1b2c3d4",
+        "channelCharter": "Always cite verified files.\nKeep handoffs crisp.",
+        "currentThreadId": "thr-10848",
+        "isDepthExceeded": false,
+        "turnDepthLimit": 4,
+        "roster": [
+          {
+            "id": "claude-code:inst-mac",
+            "name": "Foreground_hitl@mac",
+            "systemAlias": "foreground",
+            "roleOrDescription": "Engineering Lead\nOwns architecture",
+            "isLead": true
+          },
+          {
+            "id": "claude-code:inst-beta",
+            "name": "Beta PM",
+            "systemAlias": null,
+            "roleOrDescription": "",
+            "isLead": false
+          }
+        ]
+      },
+      "expected": "# TIER 1: AGENT IDENTITY & CORE CAPABILITIES\nYou are Foreground_hitl@mac, the engineering lead.\n\n# TIER 2: TEAM CHANNEL COLLABORATION PROTOCOL\nYou are collaborating as a teammate in the \"#empire-leads\" channel.\nChannel ID: `channel-a1b2c3d4`\n\n## Channel Teammates & Roster:\n| Teammate | Mention Handle | Role & Specialty | Assignment |\n| :--- | :--- | :--- | :--- |\n| Foreground_hitl@mac | @foreground | Engineering Lead Owns architecture | **Channel Lead** |\n| Beta PM | @BetaPM | Specialist | Member |\n\n## Team Communication Etiquette:\n1. **Turn Discipline:** Focus strictly on your assigned task or subtask. Do not generate unprompted banter, generic greetings, or filler acknowledgment turns.\n2. **Peer Handoff Syntax:** When you complete your part of the work and require another specialist to continue or verify, hand off by @mentioning them with explicit deliverables in plain text (never wrap @mention handles in backticks or code spans):\n   @<TeammateHandle> [Action]: <context and clear deliverable expectation>\n   Do not echo @mentions in passive acknowledgments or repeat handoffs already posted in the thread when no new peer action is required.\n3. **Signal Density:** Keep all channel responses concise, structured, and actionable.\n4. **Proactive Posts:** Share updates or handoffs with your channel via `post_channel_message(channel_id, content, thread_id?)` within the channel's autonomous turn limit.\n\n# TIER 3: CHANNEL CHARTER & RULES OF ENGAGEMENT\nThe user has defined specific rules for \"#empire-leads\":\nAlways cite verified files.\nKeep handoffs crisp.\n\n## Active Task Thread Context\nThread ID: `thr-10848`"
+    },
+    {
+      "name": "depth_exceeded_without_charter_and_empty_roster",
+      "input": {
+        "baseAgentSoul": "You are XO operator.",
+        "channelName": "ops",
+        "channelId": null,
+        "channelCharter": "   ",
+        "currentThreadId": "thr-99",
+        "isDepthExceeded": true,
+        "turnDepthLimit": 4,
+        "roster": []
+      },
+      "expected": "# TIER 1: AGENT IDENTITY & CORE CAPABILITIES\nYou are XO operator.\n\n# TIER 2: TEAM CHANNEL COLLABORATION PROTOCOL\nYou are collaborating as a teammate in the \"#ops\" channel.\n\n## Channel Teammates & Roster:\n(No other members in channel)\n\n## Team Communication Etiquette:\n1. **Turn Discipline:** Focus strictly on your assigned task or subtask. Do not generate unprompted banter, generic greetings, or filler acknowledgment turns.\n2. **Peer Handoff Syntax:** When you complete your part of the work and require another specialist to continue or verify, hand off by @mentioning them with explicit deliverables in plain text (never wrap @mention handles in backticks or code spans):\n   @<TeammateHandle> [Action]: <context and clear deliverable expectation>\n   Do not echo @mentions in passive acknowledgments or repeat handoffs already posted in the thread when no new peer action is required.\n3. **Signal Density:** Keep all channel responses concise, structured, and actionable.\n4. **Proactive Posts:** Share updates or handoffs with your channel via `post_channel_message(channel_id, content, thread_id?)` within the channel's autonomous turn limit.\n\n## Active Task Thread Context\nThread ID: `thr-99`\n\n[SYSTEM LIMIT EVENT]: Autonomous delegation limit (4 turns) reached for this thread. Synthesize all findings from your teammates and provide a final deliverable back to the human user. DO NOT emit further peer @mentions."
+    }
+  ],
+  "derive_channel_thread_title": [
+    {
+      "name": "strips_quoted_mention_heading_fence_and_trailing_noise",
+      "rawPrompt": "@\"Beta PM\", ## Fix crash:\n```dart\nvoid main() {}\n```\nCheck null safety —",
+      "maxLength": 72,
+      "expected": "Fix crash: Check null safety"
+    },
+    {
+      "name": "truncates_long_prompt_at_word_boundary_with_ellipsis",
+      "rawPrompt": "@Foreground_hitl@mac Please investigate the intermittent SQLite WAL lock contention during concurrent multi-host peer handoffs and report back.",
+      "maxLength": 72,
+      "expected": "Please investigate the intermittent SQLite WAL lock contention during…"
+    },
+    {
+      "name": "mention_only_falls_back_to_collapsed_original",
+      "rawPrompt": "@xo",
+      "maxLength": 72,
+      "expected": "@xo"
+    },
+    {
+      "name": "empty_or_whitespace_returns_empty",
+      "rawPrompt": "   \n\t  ",
+      "maxLength": 72,
+      "expected": ""
+    }
+  ],
+  "hmac_sign": [
+    {
+      "name": "post_channel_message_json_body",
+      "key": "b7Y8x2K9mQ4pR1vN6wT0zC3fH5jL8sD2aE4gU7iO9kM",
+      "method": "POST",
+      "pathAndQuery": "/p2p/channels/channel-a1b2c3d4/messages",
+      "timestampMs": 1796886000000,
+      "nonce": "550e8400-e29b-41d4-a716-446655440000",
+      "body": "{\"event_id\":\"evt-001\",\"thread_id\":\"thr-001\",\"content\":\"@BetaPM audit & hand off to @XO\"}",
+      "expectedBodySha256": "cde5508a33faee4dd34003ea00f15ffa3419d27bbfddf99db5babf08bfa0382e",
+      "expectedCanonicalString": "POST\n/p2p/channels/channel-a1b2c3d4/messages\n1796886000000\n550e8400-e29b-41d4-a716-446655440000\ncde5508a33faee4dd34003ea00f15ffa3419d27bbfddf99db5babf08bfa0382e",
+      "expectedSignature": "v1=dc19251f9753bdc4112b8b5b5f7ccf747d43f28f61bab55b338d11790a1b60cd"
+    },
+    {
+      "name": "get_channel_state_empty_body_with_query",
+      "key": "b7Y8x2K9mQ4pR1vN6wT0zC3fH5jL8sD2aE4gU7iO9kM",
+      "method": "GET",
+      "pathAndQuery": "/p2p/channels/channel-a1b2c3d4/state?verbose=1",
+      "timestampMs": 1796886005000,
+      "nonce": "660e8400-e29b-41d4-a716-446655440001",
+      "body": "",
+      "expectedBodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "expectedCanonicalString": "GET\n/p2p/channels/channel-a1b2c3d4/state?verbose=1\n1796886005000\n660e8400-e29b-41d4-a716-446655440001\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "expectedSignature": "v1=4930bb63d72cc41f38586c53e4fdeeaf90319fb8d1e616f4efe215d9aa7233e9"
+    }
+  ]
+}

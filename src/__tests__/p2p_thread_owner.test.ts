@@ -1,0 +1,1342 @@
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import type { NetworkInterfaceInfo } from "node:os";
+import { join } from "node:path";
+import { Bonjour } from "bonjour-service";
+import { resolveAdvertisedPeerUrl } from "../identity.js";
+import { startMDNS, stopMDNS } from "../mdns.js";
+import {
+  buildP2pCanonicalString,
+  compileTeamPrompt,
+  computeP2pSignature,
+  deriveChannelThreadTitle,
+  MAX_P2P_PAYLOAD_BYTES,
+  P2pHttpError,
+  P2pStoreUnavailableError,
+  P2pThreadOwner,
+  parseMentions,
+  readBoundedBody,
+  sha256HexBytes,
+  signP2pRequest,
+  stripMentions,
+} from "../p2p_thread_owner.js";
+import type { P2pChannelMember, QuestionAnswer, QuestionSpec } from "../types.js";
+import { createTestTempDir } from "./test_temp_dir.js";
+
+const GOLDEN_VECTORS_PATH = join(
+  import.meta.dir,
+  "fixtures",
+  "p2p_golden_vectors.json",
+);
+
+const TEST_KEY_V1 = "b7Y8x2K9mQ4pR1vN6wT0zC3fH5jL8sD2aE4gU7iO9kM";
+const TEST_KEY_V2 = "z9X8c7V6b5N4m3L2k1J0h9G8f7D6s5A4p3O2i1U0y9T";
+
+function makeDefaultMembers(): P2pChannelMember[] {
+  return [
+    {
+      agent_id: "claude-code:inst-mac",
+      name: "Foreground_hitl@mac",
+      system_alias: "foreground",
+      kind: "hostAgent",
+      harness: "agy",
+      mode: "daemon",
+      instance_id: "inst-mac",
+      peer_url: "http://100.64.10.2:8790",
+      base_agent_soul: "You are Foreground_hitl@mac, engineering lead.",
+      role_or_description: "Engineering Lead",
+    },
+    {
+      agent_id: "claude-code:inst-beta",
+      name: "Beta PM",
+      system_alias: "betapm",
+      kind: "hostAgent",
+      harness: "claude-code",
+      mode: "channel",
+      instance_id: "inst-beta",
+      peer_url: "http://100.64.10.3:8789",
+      base_agent_soul: "You are Beta PM.",
+      role_or_description: "Product Manager",
+    },
+    {
+      agent_id: "claude-code:inst-xo",
+      name: "XO operator",
+      system_alias: "xo",
+      kind: "hostAgent",
+      harness: "claude-code",
+      mode: "channel",
+      instance_id: "inst-xo",
+      peer_url: "http://100.64.10.4:8789",
+      base_agent_soul: "You are XO operator.",
+      role_or_description: "Server Operations",
+    },
+    {
+      agent_id: "local-researcher-1",
+      name: "Deep Researcher",
+      system_alias: "researcher",
+      kind: "local",
+      harness: null,
+      mode: null,
+      instance_id: null,
+      peer_url: null,
+      base_agent_soul: "You are Deep Researcher.",
+      role_or_description: "Phone-local Research Specialist",
+    },
+  ];
+}
+
+function makeManifest(overrides?: Partial<Parameters<P2pThreadOwner["upsertManifest"]>[0]>) {
+  return {
+    channel_id: "channel-a1b2c3d4",
+    manifest_version: 1,
+    name: "empire-leads",
+    description: "Cross-host engineering leads",
+    charter: "Always cite verified files.",
+    lead_agent_id: "claude-code:inst-mac",
+    owner_agent_id: "claude-code:inst-mac",
+    turn_depth_limit: 4,
+    channel_p2p_key: TEST_KEY_V1,
+    members: makeDefaultMembers(),
+    ...overrides,
+  };
+}
+
+describe("SPEC-HITL-APP-10848 Slice 1A — P2pThreadOwner, Golden Vectors & Peer URL Discovery", () => {
+  const owners: P2pThreadOwner[] = [];
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (owners.length > 0) {
+      owners.pop()!.close();
+    }
+    while (cleanups.length > 0) {
+      cleanups.pop()!();
+    }
+  });
+
+  function createOwner(opts?: Partial<ConstructorParameters<typeof P2pThreadOwner>[0]>) {
+    const dir = createTestTempDir("p2p-owner-");
+    const owner = new P2pThreadOwner({
+      instanceId: "inst-mac",
+      dbPath: join(dir, "p2p-channels-inst-mac.db"),
+      selfAgentId: "claude-code:inst-mac",
+      peerUrl: "http://100.64.10.2:8790",
+      retryPollMs: 0,
+      ...opts,
+    });
+    owners.push(owner);
+    return { owner, dir };
+  }
+
+  // ─── AV10: Shared Cross-Repo Golden Vectors ──────────────────────────────
+
+  describe("AV10: Shared Cross-Repo Golden Vectors (p2p_golden_vectors.json)", () => {
+    const fixture = JSON.parse(readFileSync(GOLDEN_VECTORS_PATH, "utf8")) as {
+      parse_mentions: {
+        members: Array<{ id: string; name: string; systemAlias?: string | null }>;
+        cases: Array<{
+          name: string;
+          text: string;
+          leadAgentId: string | null;
+          expected: {
+            mentionedAgentIds: string[];
+            targetAgentId: string;
+            isDirectMention: boolean;
+            rawMentions: string[];
+          };
+        }>;
+      };
+      compile_team_prompt: Array<{
+        name: string;
+        input: Parameters<typeof compileTeamPrompt>[0];
+        expected: string;
+      }>;
+      derive_channel_thread_title: Array<{
+        name: string;
+        rawPrompt: string;
+        maxLength: number;
+        expected: string;
+      }>;
+      hmac_sign: Array<{
+        name: string;
+        key: string;
+        method: string;
+        pathAndQuery: string;
+        timestampMs: number;
+        nonce: string;
+        body: string;
+        expectedBodySha256: string;
+        expectedCanonicalString: string;
+        expectedSignature: string;
+      }>;
+    };
+
+    it("matches every parse_mentions golden vector", () => {
+      for (const tc of fixture.parse_mentions.cases) {
+        const res = parseMentions(tc.text, {
+          members: fixture.parse_mentions.members,
+          leadAgentId: tc.leadAgentId,
+        });
+        expect(res).toEqual(tc.expected);
+      }
+      expect(stripMentions("@xo check status please")).toBe("check status please");
+    });
+
+    it("matches every compile_team_prompt golden vector byte-for-byte", () => {
+      for (const tc of fixture.compile_team_prompt) {
+        const compiled = compileTeamPrompt(tc.input);
+        expect(compiled).toBe(tc.expected);
+      }
+    });
+
+    it("matches every derive_channel_thread_title golden vector byte-for-byte", () => {
+      for (const tc of fixture.derive_channel_thread_title) {
+        expect(deriveChannelThreadTitle(tc.rawPrompt, tc.maxLength)).toBe(
+          tc.expected,
+        );
+      }
+    });
+
+    it("matches every hmac_sign canonical digest golden vector byte-for-byte", () => {
+      for (const tc of fixture.hmac_sign) {
+        const bodyBytes = Buffer.from(tc.body, "utf8");
+        expect(sha256HexBytes(bodyBytes)).toBe(tc.expectedBodySha256);
+        expect(
+          buildP2pCanonicalString({
+            method: tc.method,
+            pathAndQuery: tc.pathAndQuery,
+            timestampMs: tc.timestampMs,
+            nonce: tc.nonce,
+            rawBodyBytes: bodyBytes,
+          }),
+        ).toBe(tc.expectedCanonicalString);
+        expect(
+          computeP2pSignature({
+            key: tc.key,
+            method: tc.method,
+            pathAndQuery: tc.pathAndQuery,
+            timestampMs: tc.timestampMs,
+            nonce: tc.nonce,
+            rawBodyBytes: bodyBytes,
+          }),
+        ).toBe(tc.expectedSignature);
+      }
+    });
+  });
+
+  // ─── AV13: SQLite WAL Schema, 0o600 Permissions & Fail-Closed Integrity ──
+
+  describe("AV13: SQLite WAL schema, 0o600 perms, and fail-closed 503 store error", () => {
+    it("opens SQLite in WAL mode with 0o600 perms and creates all 8 tables + partial unique index", () => {
+      const { owner } = createOwner();
+      expect(owner.isHealthy()).toBe(true);
+
+      const st = statSync(owner.dbPath);
+      expect(st.mode & 0o777).toBe(0o600);
+
+      const db = owner.requireDb();
+      const modeRow = db.query("PRAGMA journal_mode;").get() as {
+        journal_mode: string;
+      };
+      expect(modeRow.journal_mode.toLowerCase()).toBe("wal");
+
+      const fkRow = db.query("PRAGMA foreign_keys;").get() as {
+        foreign_keys: number;
+      };
+      expect(fkRow.foreign_keys).toBe(1);
+
+      const tables = (
+        db
+          .query(
+            `SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+
+      for (const expected of [
+        "channel_manifests",
+        "threads",
+        "thread_events",
+        "thread_runs",
+        "pending_approvals",
+        "processed_events",
+        "replay_nonces",
+        "peer_delivery_queue",
+        "local_channel_mode_queue",
+      ]) {
+        expect(tables).toContain(expected);
+      }
+
+      const indexes = (
+        db
+          .query(
+            `SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name ASC`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(indexes).toContain("idx_thread_events_single_terminal");
+      expect(indexes).toContain("idx_local_channel_mode_queue_run_id");
+    });
+
+    it("fails closed with P2pStoreUnavailableError (503) on corrupted DB file with zero in-memory fallback", () => {
+      const dir = createTestTempDir("p2p-corrupt-");
+      const corruptPath = join(dir, "corrupt.db");
+      writeFileSync(corruptPath, "NOT A VALID SQLITE DATABASE HEADER!!!", {
+        mode: 0o600,
+      });
+
+      const owner = new P2pThreadOwner({
+        instanceId: "inst-corrupt",
+        dbPath: corruptPath,
+        retryPollMs: 0,
+      });
+      owners.push(owner);
+
+      expect(owner.isHealthy()).toBe(false);
+      expect(() => owner.listManifests()).toThrow(P2pStoreUnavailableError);
+      expect(() => owner.upsertManifest(makeManifest())).toThrow(
+        P2pStoreUnavailableError,
+      );
+      try {
+        owner.getChannelState("channel-a1b2c3d4");
+        throw new Error("Expected P2pStoreUnavailableError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(P2pStoreUnavailableError);
+        expect((err as P2pStoreUnavailableError).status).toBe(503);
+        expect((err as P2pStoreUnavailableError).code).toBe(
+          "p2p_store_unavailable",
+        );
+      }
+
+      // Also verify throwOnInitError=true throws immediately
+      expect(
+        () =>
+          new P2pThreadOwner({
+            instanceId: "inst-corrupt-2",
+            dbPath: corruptPath,
+            retryPollMs: 0,
+            throwOnInitError: true,
+          }),
+      ).toThrow(P2pStoreUnavailableError);
+    });
+
+    it("fails closed when DB parent directory is unwritable", () => {
+      const dir = createTestTempDir("p2p-readonly-");
+      const lockedDir = join(dir, "locked");
+      mkdirSync(lockedDir, { recursive: true });
+      chmodSync(lockedDir, 0o500);
+      cleanups.push(() => {
+        try {
+          chmodSync(lockedDir, 0o700);
+        } catch {
+          // ignore
+        }
+      });
+
+      const owner = new P2pThreadOwner({
+        instanceId: "inst-unopenable",
+        dbPath: join(lockedDir, "sub.db"),
+        retryPollMs: 0,
+      });
+      owners.push(owner);
+      expect(owner.isHealthy()).toBe(false);
+      expect(() => owner.listManifests()).toThrow(P2pStoreUnavailableError);
+    });
+  });
+
+  // ─── AV2: HMAC-SHA256 Auth, Skew, Nonce Replay, Key Rotation & 2 MiB Cap ─
+
+  describe("AV2: HMAC verification, replay protection, key rotation, and 2 MiB streaming cap", () => {
+    it("enforces valid signature, 60s skew, 120s nonce replay, active membership, and manifest version", () => {
+      let fakeNow = 1_800_000_000_000;
+      const { owner } = createOwner({ nowMs: () => fakeNow });
+      owner.upsertManifest(makeManifest({ manifest_version: 3 }));
+
+      const body = JSON.stringify({ content: "hello" });
+      const pathAndQuery = "/p2p/channels/channel-a1b2c3d4/messages";
+      const validHeaders = signP2pRequest({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "claude-code:inst-beta",
+        manifestVersion: 3,
+        key: TEST_KEY_V1,
+        method: "POST",
+        pathAndQuery,
+        rawBodyBytes: body,
+        timestampMs: fakeNow,
+        nonce: "nonce-1",
+      });
+
+      const verified = owner.verifyP2pRequest({
+        method: "POST",
+        pathAndQuery,
+        headers: validHeaders,
+        rawBodyBytes: body,
+        expectedChannelId: "channel-a1b2c3d4",
+      });
+      expect(verified.senderAgentId).toBe("claude-code:inst-beta");
+
+      // Replaying the same nonce within 120s fails with 401 replay_detected
+      expect(() =>
+        owner.verifyP2pRequest({
+          method: "POST",
+          pathAndQuery,
+          headers: validHeaders,
+          rawBodyBytes: body,
+        }),
+      ).toThrow(/already been used/i);
+      try {
+        owner.verifyP2pRequest({
+          method: "POST",
+          pathAndQuery,
+          headers: validHeaders,
+          rawBodyBytes: body,
+        });
+      } catch (err) {
+        expect(err).toBeInstanceOf(P2pHttpError);
+        expect((err as P2pHttpError).status).toBe(401);
+        expect((err as P2pHttpError).code).toBe("replay_detected");
+      }
+
+      // Timestamp skew > 60s fails with 401 timestamp_skew
+      const skewedHeaders = signP2pRequest({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "claude-code:inst-beta",
+        manifestVersion: 3,
+        key: TEST_KEY_V1,
+        method: "POST",
+        pathAndQuery,
+        rawBodyBytes: body,
+        timestampMs: fakeNow - 61_000,
+        nonce: "nonce-skew",
+      });
+      try {
+        owner.verifyP2pRequest({
+          method: "POST",
+          pathAndQuery,
+          headers: skewedHeaders,
+          rawBodyBytes: body,
+        });
+        throw new Error("Expected timestamp_skew");
+      } catch (err) {
+        expect((err as P2pHttpError).status).toBe(401);
+        expect((err as P2pHttpError).code).toBe("timestamp_skew");
+      }
+
+      // Non-member fails with 403 non_member
+      const intruderHeaders = signP2pRequest({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "claude-code:inst-intruder",
+        manifestVersion: 3,
+        key: TEST_KEY_V1,
+        method: "POST",
+        pathAndQuery,
+        rawBodyBytes: body,
+        timestampMs: fakeNow,
+        nonce: "nonce-intruder",
+      });
+      try {
+        owner.verifyP2pRequest({
+          method: "POST",
+          pathAndQuery,
+          headers: intruderHeaders,
+          rawBodyBytes: body,
+        });
+        throw new Error("Expected non_member");
+      } catch (err) {
+        expect((err as P2pHttpError).status).toBe(403);
+        expect((err as P2pHttpError).code).toBe("non_member");
+      }
+
+      // Stale manifest_version (< current - 1) fails with 409 stale_manifest_version
+      const staleVerHeaders = signP2pRequest({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "claude-code:inst-beta",
+        manifestVersion: 1,
+        key: TEST_KEY_V1,
+        method: "POST",
+        pathAndQuery,
+        rawBodyBytes: body,
+        timestampMs: fakeNow,
+        nonce: "nonce-stale-v",
+      });
+      try {
+        owner.verifyP2pRequest({
+          method: "POST",
+          pathAndQuery,
+          headers: staleVerHeaders,
+          rawBodyBytes: body,
+        });
+        throw new Error("Expected stale_manifest_version");
+      } catch (err) {
+        expect((err as P2pHttpError).status).toBe(409);
+        expect((err as P2pHttpError).code).toBe("stale_manifest_version");
+      }
+
+      // Bad signature fails with 401 invalid_signature
+      try {
+        owner.verifyP2pRequest({
+          method: "POST",
+          pathAndQuery,
+          headers: {
+            ...validHeaders,
+            "X-HITL-P2P-Nonce": "nonce-bad-sig",
+            "X-HITL-P2P-Signature": "v1=" + "0".repeat(64),
+          },
+          rawBodyBytes: body,
+        });
+        throw new Error("Expected invalid_signature");
+      } catch (err) {
+        expect((err as P2pHttpError).status).toBe(401);
+        expect((err as P2pHttpError).code).toBe("invalid_signature");
+      }
+    });
+
+    it("honors 60s prev_p2p_key grace for remaining members while immediately rejecting removed members", () => {
+      let fakeNow = 1_800_000_000_000;
+      const { owner } = createOwner({ nowMs: () => fakeNow });
+      owner.upsertManifest(makeManifest({ manifest_version: 1, channel_p2p_key: TEST_KEY_V1 }));
+
+      // Rotate key & remove inst-xo at version 2
+      const remainingMembers = makeDefaultMembers().filter(
+        (m) => m.agent_id !== "claude-code:inst-xo",
+      );
+      owner.upsertManifest(
+        makeManifest({
+          manifest_version: 2,
+          channel_p2p_key: TEST_KEY_V2,
+          members: remainingMembers,
+        }),
+      );
+
+      const pathAndQuery = "/p2p/channels/channel-a1b2c3d4/state";
+
+      // 1. Removed member (inst-xo) using OLD key is IMMEDIATELY rejected (403 non_member)
+      const removedHeaders = signP2pRequest({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "claude-code:inst-xo",
+        manifestVersion: 1,
+        key: TEST_KEY_V1,
+        method: "GET",
+        pathAndQuery,
+        rawBodyBytes: "",
+        timestampMs: fakeNow,
+        nonce: "nonce-removed",
+      });
+      try {
+        owner.verifyP2pRequest({
+          method: "GET",
+          pathAndQuery,
+          headers: removedHeaders,
+          rawBodyBytes: "",
+        });
+        throw new Error("Expected non_member");
+      } catch (err) {
+        expect((err as P2pHttpError).status).toBe(403);
+        expect((err as P2pHttpError).code).toBe("non_member");
+      }
+
+      // 2. Remaining member (inst-beta) with OLD key succeeds within 60s grace window
+      fakeNow += 30_000;
+      const graceHeaders = signP2pRequest({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "claude-code:inst-beta",
+        manifestVersion: 1,
+        key: TEST_KEY_V1,
+        method: "GET",
+        pathAndQuery,
+        rawBodyBytes: "",
+        timestampMs: fakeNow,
+        nonce: "nonce-grace-ok",
+      });
+      const verifiedGrace = owner.verifyP2pRequest({
+        method: "GET",
+        pathAndQuery,
+        headers: graceHeaders,
+        rawBodyBytes: "",
+      });
+      expect(verifiedGrace.senderAgentId).toBe("claude-code:inst-beta");
+
+      // 3. After 60s grace window expires, OLD key is rejected (401 invalid_signature)
+      fakeNow += 31_000;
+      const expiredGraceHeaders = signP2pRequest({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "claude-code:inst-beta",
+        manifestVersion: 1,
+        key: TEST_KEY_V1,
+        method: "GET",
+        pathAndQuery,
+        rawBodyBytes: "",
+        timestampMs: fakeNow,
+        nonce: "nonce-grace-expired",
+      });
+      try {
+        owner.verifyP2pRequest({
+          method: "GET",
+          pathAndQuery,
+          headers: expiredGraceHeaders,
+          rawBodyBytes: "",
+        });
+        throw new Error("Expected invalid_signature after grace window");
+      } catch (err) {
+        expect((err as P2pHttpError).status).toBe(401);
+        expect((err as P2pHttpError).code).toBe("invalid_signature");
+      }
+
+      // 4. New key works after grace window
+      const newKeyHeaders = signP2pRequest({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "claude-code:inst-beta",
+        manifestVersion: 2,
+        key: TEST_KEY_V2,
+        method: "GET",
+        pathAndQuery,
+        rawBodyBytes: "",
+        timestampMs: fakeNow,
+        nonce: "nonce-new-key",
+      });
+      expect(
+        owner.verifyP2pRequest({
+          method: "GET",
+          pathAndQuery,
+          headers: newKeyHeaders,
+          rawBodyBytes: "",
+        }).manifestVersion,
+      ).toBe(2);
+    });
+
+    it("readBoundedBody enforces streaming 2 MiB cap without buffering past limit", async () => {
+      let chunksProduced = 0;
+      let cancelled = false;
+      const chunkSize = 512 * 1024; // 512 KiB
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunksProduced++;
+          controller.enqueue(new Uint8Array(chunkSize));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const req = new Request("http://localhost/p2p/test", {
+        method: "POST",
+        body: stream,
+      });
+
+      try {
+        await readBoundedBody(req, MAX_P2P_PAYLOAD_BYTES);
+        throw new Error("Expected 413 payload_too_large");
+      } catch (err) {
+        expect(err).toBeInstanceOf(P2pHttpError);
+        expect((err as P2pHttpError).status).toBe(413);
+        expect((err as P2pHttpError).code).toBe("payload_too_large");
+      }
+      // 4 chunks = 2 MiB; 5th chunk triggers overflow & immediate cancel
+      expect(chunksProduced).toBe(5);
+      expect(cancelled).toBe(true);
+    });
+  });
+
+  // ─── AV1: Atomic Depth Limit, Cap 4, Pair Queuing, Single Terminal & Settling ─
+
+  describe("AV1: Atomic depth limit, cap 4, pair queuing, single terminal, and settling_run_id", () => {
+    it("enforces turn_depth_limit + [SYSTEM LIMIT EVENT] and suppresses handoffs beyond cap", () => {
+      const dispatched: Array<Record<string, unknown>> = [];
+      const { owner } = createOwner({
+        localDispatch: {
+          onRunStart(payload) {
+            dispatched.push(payload);
+          },
+        },
+      });
+      // Use turn_depth_limit = 2 to test depth 0 -> 1 -> 2 (limit banner) -> suppressed at 3
+      owner.upsertManifest(makeManifest({ turn_depth_limit: 2 }));
+
+      // Hop 0: user -> @foreground (self)
+      const postRes = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@foreground start audit",
+      });
+      expect(postRes.spawned_run_ids.length).toBe(1);
+      const run0 = postRes.spawned_run_ids[0]!;
+      expect(String(dispatched[0]!.system_prompt)).not.toContain(
+        "[SYSTEM LIMIT EVENT]",
+      );
+
+      // Hop 0 completes -> mentions @betapm (depth 1 < 2, no limit banner)
+      const ev0 = owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: run0,
+        kind: "completed",
+        output: "@betapm please verify metrics",
+      });
+      expect(ev0.spawned_run_ids?.length).toBe(1);
+      const run1 = ev0.spawned_run_ids![0]!;
+      const run1Row = owner
+        .requireDb()
+        .query("SELECT depth, system_prompt_override FROM thread_runs WHERE run_id = ?")
+        .get(run1) as { depth: number; system_prompt_override: string };
+      expect(run1Row.depth).toBe(1);
+      expect(run1Row.system_prompt_override).not.toContain("[SYSTEM LIMIT EVENT]");
+
+      // Hop 1 completes -> mentions @xo (depth 2 == turn_depth_limit -> [SYSTEM LIMIT EVENT] injected!)
+      const ev1 = owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: run1,
+        kind: "completed",
+        output: "@xo synthesize final status",
+      });
+      expect(ev1.spawned_run_ids?.length).toBe(1);
+      const run2 = ev1.spawned_run_ids![0]!;
+      const run2Row = owner
+        .requireDb()
+        .query("SELECT depth, system_prompt_override FROM thread_runs WHERE run_id = ?")
+        .get(run2) as { depth: number; system_prompt_override: string };
+      expect(run2Row.depth).toBe(2);
+      expect(run2Row.system_prompt_override).toContain(
+        "[SYSTEM LIMIT EVENT]: Autonomous delegation limit (2 turns) reached for this thread.",
+      );
+
+      // Hop 2 tries to @mention @foreground anyway -> depth 3 > 2 -> ZERO new runs spawned!
+      const ev2 = owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: run2,
+        kind: "completed",
+        output: "@foreground trying to keep going",
+      });
+      expect(ev2.spawned_run_ids).toEqual([]);
+    });
+
+    it("caps fan-out at 4 unique non-self members per message", () => {
+      const { owner } = createOwner();
+      const manyMembers: P2pChannelMember[] = Array.from({ length: 6 }, (_, i) => ({
+        agent_id: `claude-code:inst-${i}`,
+        name: `Agent${i}`,
+        system_alias: `a${i}`,
+        kind: "hostAgent",
+        harness: "agy",
+        mode: "daemon",
+        instance_id: `inst-${i}`,
+        peer_url: `http://100.64.10.${10 + i}:8790`,
+        base_agent_soul: `Agent ${i}`,
+      }));
+      owner.upsertManifest(
+        makeManifest({
+          owner_agent_id: "claude-code:inst-0",
+          lead_agent_id: "claude-code:inst-0",
+          members: manyMembers,
+        }),
+      );
+
+      // User mentions 6 distinct members -> capped at 4
+      const res = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@a0 @a1 @a2 @a3 @a4 @a5 run checks",
+      });
+      expect(res.spawned_run_ids.length).toBe(4);
+
+      // Agent self-mention is filtered (anti-echo) and still capped at 4
+      const agentRes = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: res.thread_id,
+        senderAgentId: "claude-code:inst-0",
+        content: "@a0 @a1 @a2 @a3 @a4 @a5 handoff",
+      });
+      expect(agentRes.spawned_run_ids.length).toBe(4);
+      const spawnedAgents = agentRes.spawned_run_ids.map(
+        (id) =>
+          (
+            owner
+              .requireDb()
+              .query("SELECT agent_id FROM thread_runs WHERE run_id = ?")
+              .get(id) as { agent_id: string }
+          ).agent_id,
+      );
+      expect(spawnedAgents).not.toContain("claude-code:inst-0");
+    });
+
+    it("serializes per-(thread_id, agent_id) runs, coalesces non-user queued handoffs, and promotes on completion", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest());
+
+      // Start initial run for @betapm
+      const first = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@betapm task 1",
+      });
+      const r1 = first.spawned_run_ids[0]!;
+      const threadId = first.thread_id;
+
+      // While r1 is running, two agent handoffs mention @betapm -> queued and coalesced into ONE queued run!
+      const h1 = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "claude-code:inst-mac",
+        content: "@betapm follow-up A",
+      });
+      const h2 = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "claude-code:inst-xo",
+        content: "@betapm follow-up B",
+      });
+
+      expect(h1.spawned_run_ids.length).toBe(1);
+      expect(h2.spawned_run_ids).toEqual(h1.spawned_run_ids); // coalesced!
+      const queuedRunId = h1.spawned_run_ids[0]!;
+      const queuedRow = owner
+        .requireDb()
+        .query("SELECT status, queued_coalesced_prompt FROM thread_runs WHERE run_id = ?")
+        .get(queuedRunId) as { status: string; queued_coalesced_prompt: string };
+      expect(queuedRow.status).toBe("queued");
+      expect(queuedRow.queued_coalesced_prompt).toContain("follow-up A");
+      expect(queuedRow.queued_coalesced_prompt).toContain("follow-up B");
+
+      // Completing r1 promotes queuedRunId -> running!
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: r1,
+        kind: "completed",
+        output: "Task 1 done.",
+      });
+      const promotedRow = owner
+        .requireDb()
+        .query("SELECT status FROM thread_runs WHERE run_id = ?")
+        .get(queuedRunId) as { status: string };
+      expect(promotedRow.status).toBe("running");
+    });
+
+    it("enforces single-terminal partial unique index (409) and idempotent duplicate event_id (200)", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest());
+
+      const post = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@betapm check logs",
+      });
+      const runId = post.spawned_run_ids[0]!;
+
+      const first = owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId,
+        eventId: "term-evt-1",
+        kind: "completed",
+        output: "All green",
+      });
+      expect(first.status).toBe("accepted");
+
+      // Same event_id -> 200 duplicate without error or side effect
+      const dup = owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId,
+        eventId: "term-evt-1",
+        kind: "completed",
+        output: "All green",
+      });
+      expect(dup.status).toBe("duplicate");
+
+      // Different event_id attempting a second terminal event -> 409 terminal_already_recorded
+      try {
+        owner.recordRunEvent({
+          channelId: "channel-a1b2c3d4",
+          runId,
+          eventId: "term-evt-2",
+          kind: "failed",
+          error: "late failure",
+        });
+        throw new Error("Expected terminal_already_recorded");
+      } catch (err) {
+        expect(err).toBeInstanceOf(P2pHttpError);
+        expect((err as P2pHttpError).status).toBe(409);
+        expect((err as P2pHttpError).code).toBe("terminal_already_recorded");
+      }
+    });
+
+    it("atomically settles an active channel-mode run via postMessage(settlingRunId) without duplicating the message", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest());
+
+      const post = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@betapm investigate and hand off to @xo",
+      });
+      const runId = post.spawned_run_ids[0]!;
+
+      const settled = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: post.thread_id,
+        senderAgentId: "claude-code:inst-beta",
+        content: "Done! @xo please deploy.",
+        settlingRunId: runId,
+      });
+
+      expect(settled.settled_run_id).toBe(runId);
+      expect(settled.spawned_run_ids.length).toBe(1);
+
+      const runRow = owner
+        .requireDb()
+        .query("SELECT status FROM thread_runs WHERE run_id = ?")
+        .get(runId) as { status: string };
+      expect(runRow.status).toBe("completed");
+
+      const termEvents = owner
+        .requireDb()
+        .query("SELECT event_id, content FROM thread_events WHERE run_id = ? AND is_terminal = 1")
+        .all(runId) as Array<{ event_id: string; content: string }>;
+      expect(termEvents.length).toBe(1);
+      expect(termEvents[0]!.content).toBe("Done! @xo please deploy.");
+
+      // Attempting a second terminal event on that settled run fails with 409
+      expect(() =>
+        owner.recordRunEvent({
+          channelId: "channel-a1b2c3d4",
+          runId,
+          kind: "completed",
+          output: "duplicate",
+        }),
+      ).toThrow(/Terminal event already recorded/i);
+    });
+  });
+
+  // ─── AV6: Monotonic stop_generation & Cancel Tombstones ──────────────────
+
+  describe("AV6: Monotonic stop_generation, stale rejection, and durable cancel tombstones", () => {
+    it("bumps stop_generation, rejects stale completions (409), and delivers cancel tombstones with exponential backoff on peer recovery", async () => {
+      let fakeNow = 1_800_000_000_000;
+      let peerOnline = false;
+      const deliveredPaths: string[] = [];
+
+      const { owner } = createOwner({
+        nowMs: () => fakeNow,
+        fetchFn: (async (url: string | URL | Request) => {
+          const u = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+          if (!peerOnline) {
+            throw new Error("ECONNREFUSED");
+          }
+          deliveredPaths.push(new URL(u).pathname);
+          return new Response(JSON.stringify({ accepted: true }), { status: 200 });
+        }) as typeof fetch,
+      });
+      owner.upsertManifest(makeManifest());
+
+      const post = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@betapm run long migration",
+      });
+      const runId = post.spawned_run_ids[0]!;
+
+      // Stop thread while peer is offline
+      const stopped = owner.stopThread({
+        channelId: "channel-a1b2c3d4",
+        threadId: post.thread_id,
+        reason: "user_tapped_stop",
+      });
+      expect(stopped.stop_generation).toBe(1);
+      expect(stopped.cancelled_run_ids).toEqual([runId]);
+
+      // Late completion carrying old stop_generation = 0 -> 409 stale_stop_generation
+      try {
+        owner.recordRunEvent({
+          channelId: "channel-a1b2c3d4",
+          runId,
+          kind: "completed",
+          stopGeneration: 0,
+          output: "ghost reply @xo",
+        });
+        throw new Error("Expected stale_stop_generation");
+      } catch (err) {
+        expect(err).toBeInstanceOf(P2pHttpError);
+        expect((err as P2pHttpError).status).toBe(409);
+        expect((err as P2pHttpError).code).toBe("stale_stop_generation");
+      }
+
+      // Verify cancel tombstone persisted & old run_start purged
+      const pendingBefore = owner.getPendingPeerDeliveries("channel-a1b2c3d4");
+      expect(pendingBefore.length).toBe(1);
+      expect(pendingBefore[0]!.kind).toBe("run_cancel");
+      expect(pendingBefore[0]!.stop_generation).toBe(1);
+
+      // Flush while peer offline -> retry backoff 2s -> 4s -> 8s -> 30s cap
+      await owner.flushPeerDeliveryQueue(fakeNow);
+      let row = owner.getPendingPeerDeliveries("channel-a1b2c3d4")[0]!;
+      expect(row.attempts).toBe(1);
+      expect(row.next_attempt_at - fakeNow).toBe(2_000);
+
+      fakeNow += 2_000;
+      await owner.flushPeerDeliveryQueue(fakeNow);
+      row = owner.getPendingPeerDeliveries("channel-a1b2c3d4")[0]!;
+      expect(row.attempts).toBe(2);
+      expect(row.next_attempt_at - fakeNow).toBe(4_000);
+
+      fakeNow += 4_000;
+      await owner.flushPeerDeliveryQueue(fakeNow);
+      row = owner.getPendingPeerDeliveries("channel-a1b2c3d4")[0]!;
+      expect(row.attempts).toBe(3);
+      expect(row.next_attempt_at - fakeNow).toBe(8_000);
+
+      fakeNow += 8_000;
+      await owner.flushPeerDeliveryQueue(fakeNow);
+      row = owner.getPendingPeerDeliveries("channel-a1b2c3d4")[0]!;
+      expect(row.attempts).toBe(4);
+      expect(row.next_attempt_at - fakeNow).toBe(30_000);
+
+      // Peer comes back online -> tombstone delivered & removed from queue
+      peerOnline = true;
+      fakeNow += 30_000;
+      const flushRes = await owner.flushPeerDeliveryQueue(fakeNow);
+      expect(flushRes.delivered).toBe(1);
+      expect(deliveredPaths).toEqual(["/p2p/peers/run_cancel"]);
+      expect(owner.getPendingPeerDeliveries("channel-a1b2c3d4").length).toBe(0);
+    });
+  });
+
+  // ─── AV7 & AV9: Lossless Survey Approval Parking, Local Hop & Paginated Sync ─
+
+  describe("AV7 & AV9: Lossless survey parking, single-resolution, local-hop isolation, and paginated sync", () => {
+    it("parks lossless multi-question survey, rejects duplicate resolutions, and preserves answers on dispatch", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest());
+
+      const post = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@betapm plan release",
+      });
+      const runId = post.spawned_run_ids[0]!;
+
+      const questions: QuestionSpec[] = [
+        {
+          header: "Platform",
+          question: "Which platforms should ship?",
+          choices: ["iOS", "Android", "Both"],
+          multi_select: false,
+        },
+        {
+          header: "Checks",
+          question: "Select required checks",
+          choices: ["Unit", "E2E", "CV"],
+          multi_select: true,
+        },
+      ];
+
+      const parked = owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId,
+        kind: "permission_request",
+        choicesId: "batch-42",
+        prompt: "Release survey",
+        questions,
+      });
+      expect(parked.status).toBe("parked");
+      expect(parked.approval_id).toBeTruthy();
+
+      // Sync surfaces full lossless questions[]
+      const synced = owner.syncThreads("channel-a1b2c3d4");
+      expect(synced.pending_approvals.length).toBe(1);
+      expect(synced.pending_approvals[0]!.questions).toEqual(questions);
+
+      // Resolve with full answers[]
+      const answers: QuestionAnswer[] = [
+        { header: "Platform", selected: ["Both"] },
+        { header: "Checks", selected: ["Unit", "CV"] },
+      ];
+      const resolved = owner.resolveApproval({
+        channelId: "channel-a1b2c3d4",
+        approvalId: parked.approval_id!,
+        answers,
+        cancelled: false,
+      });
+      expect(resolved.status).toBe("resolved");
+
+      // Queued peer run_message carries full lossless answers[]
+      const runMsg = owner
+        .getPendingPeerDeliveries("channel-a1b2c3d4")
+        .find((d) => d.kind === "run_message");
+      expect(runMsg).toBeDefined();
+      expect(runMsg!.payload.answers).toEqual(answers);
+      expect(runMsg!.payload.cancelled).toBe(false);
+      expect(runMsg!.payload.choices_id).toBe("batch-42");
+
+      // Second resolution attempt fails atomically with 409 approval_already_resolved
+      try {
+        owner.resolveApproval({
+          channelId: "channel-a1b2c3d4",
+          approvalId: parked.approval_id!,
+          answers,
+        });
+        throw new Error("Expected approval_already_resolved");
+      } catch (err) {
+        expect(err).toBeInstanceOf(P2pHttpError);
+        expect((err as P2pHttpError).status).toBe(409);
+        expect((err as P2pHttpError).code).toBe("approval_already_resolved");
+      }
+    });
+
+    it("isolates queued_awaiting_phone local hop while sibling host hop runs, then allows atomic claim", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest());
+
+      // Mention both host (@betapm) and phone-local (@researcher) in one message
+      const post = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@betapm and @researcher analyze Q4",
+      });
+      expect(post.spawned_run_ids.length).toBe(2);
+
+      const sync1 = owner.syncThreads("channel-a1b2c3d4");
+      expect(sync1.queued_phone_hops.length).toBe(1);
+      const localHopId = String(sync1.queued_phone_hops[0]!.run_id);
+      expect(sync1.queued_phone_hops[0]!.agent_id).toBe("local-researcher-1");
+
+      // Sibling host run is already running (not blocked by phone-local hop)
+      const hostRunId = post.spawned_run_ids.find((id) => id !== localHopId)!;
+      const hostRunRow = owner
+        .requireDb()
+        .query("SELECT status FROM thread_runs WHERE run_id = ?")
+        .get(hostRunId) as { status: string };
+      expect(hostRunRow.status).toBe("running");
+
+      // Phone reconnects and claims local hop
+      const claimed = owner.claimPhoneHop({
+        channelId: "channel-a1b2c3d4",
+        runId: localHopId,
+      });
+      expect(claimed.status).toBe("claimed");
+      expect(claimed.agent_id).toBe("local-researcher-1");
+      expect(claimed.system_prompt_override).toContain("Deep Researcher");
+
+      // Duplicate claim rejected with 409 hop_already_claimed
+      try {
+        owner.claimPhoneHop({
+          channelId: "channel-a1b2c3d4",
+          runId: localHopId,
+        });
+        throw new Error("Expected hop_already_claimed");
+      } catch (err) {
+        expect((err as P2pHttpError).status).toBe(409);
+        expect((err as P2pHttpError).code).toBe("hop_already_claimed");
+      }
+    });
+
+    it("paginates syncThreads cleanly and never leaks channel_p2p_key in sync, state, or listManifests", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest());
+
+      const p1 = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@betapm msg 1",
+      });
+      owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: p1.thread_id,
+        senderAgentId: "user",
+        content: "msg 2",
+      });
+      owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: p1.thread_id,
+        senderAgentId: "user",
+        content: "msg 3",
+      });
+
+      const page1 = owner.syncThreads("channel-a1b2c3d4", { limit: 2 });
+      expect(page1.events.length).toBe(2);
+      expect(page1.has_more).toBe(true);
+      expect(page1.next_cursors[p1.thread_id]).toBe(2);
+
+      const page2 = owner.syncThreads("channel-a1b2c3d4", {
+        cursors: page1.next_cursors,
+        limit: 100,
+      });
+      expect(page2.has_more).toBe(false);
+      expect(page2.events.length).toBeGreaterThan(0);
+      expect(page2.events[0]!.thread_seq).toBe(3);
+
+      // Secret redaction check across all public read surfaces
+      const serialized = JSON.stringify({
+        manifests: owner.listManifests(),
+        state: owner.getChannelState("channel-a1b2c3d4"),
+        sync: page1,
+      });
+      expect(serialized).not.toContain(TEST_KEY_V1);
+      expect(serialized).not.toContain("channel_p2p_key");
+      expect(serialized).not.toContain("prev_p2p_key");
+    });
+
+    it("local_channel_mode_queue allows multiple entries for the same run_id (turn + approval_resume) and FIFO slot release", () => {
+      const { owner } = createOwner();
+      const t1 = owner.enqueueLocalChannelModeTurn({
+        runId: "run-shared",
+        channelId: "ch-1",
+        threadId: "thr-1",
+        stopGeneration: 0,
+        ownerUrl: "http://100.64.10.2:8790",
+        kind: "turn",
+        prompt: "Initial turn",
+      });
+      const t2 = owner.enqueueLocalChannelModeTurn({
+        runId: "run-sibling",
+        channelId: "ch-1",
+        threadId: "thr-2",
+        stopGeneration: 0,
+        ownerUrl: "http://100.64.10.2:8790",
+        kind: "turn",
+        prompt: "Sibling thread turn",
+      });
+
+      const active1 = owner.popNextLocalChannelModeTurn();
+      expect(active1?.queue_id).toBe(t1.queue_id);
+      // While t1 is active, pop returns null (strict single-session serialization)
+      expect(owner.popNextLocalChannelModeTurn()).toBeNull();
+
+      // Park t1 -> immediately releases slot so sibling t2 can run without head-of-line blocking!
+      expect(owner.releaseLocalChannelModeTurn({ queueId: t1.queue_id }, "paused")).toBe(true);
+      const active2 = owner.popNextLocalChannelModeTurn();
+      expect(active2?.queue_id).toBe(t2.queue_id);
+
+      // Re-enqueue approval_resume for the SAME run_id ("run-shared") without PK collision!
+      const resume = owner.enqueueLocalChannelModeTurn({
+        runId: "run-shared",
+        channelId: "ch-1",
+        threadId: "thr-1",
+        stopGeneration: 0,
+        ownerUrl: "http://100.64.10.2:8790",
+        kind: "approval_resume",
+        prompt: "User approved option A",
+      });
+      expect(resume.queue_id).toBeGreaterThan(t2.queue_id);
+
+      owner.releaseLocalChannelModeTurn({ queueId: t2.queue_id }, "completed");
+      const activeResume = owner.popNextLocalChannelModeTurn();
+      expect(activeResume?.queue_id).toBe(resume.queue_id);
+      expect(activeResume?.kind).toBe("approval_resume");
+      expect(activeResume?.run_id).toBe("run-shared");
+    });
+  });
+
+  // ─── AV4: Reachable peerUrl Discovery & mDNS TXT ─────────────────────────
+
+  describe("AV4: resolveAdvertisedPeerUrl precedence & mDNS TXT peerUrl", () => {
+    function iface(address: string, internal = false, family: "IPv4" | "IPv6" = "IPv4"): NetworkInterfaceInfo {
+      return {
+        address,
+        netmask: family === "IPv4" ? "255.255.255.0" : "ffff:ffff:ffff:ffff::",
+        family,
+        mac: "00:00:00:00:00:00",
+        internal,
+        cidr: `${address}/24`,
+      } as NetworkInterfaceInfo;
+    }
+
+    it("follows exact precedence: HITL_CHANNEL_PEER_URL -> Tailscale 100.64.0.0/10 -> private LAN -> null (never loopback)", () => {
+      const mixedIfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = {
+        lo0: [iface("127.0.0.1", true), iface("::1", true, "IPv6")],
+        en0: [iface("192.168.1.42", false)],
+        utun4: [iface("100.88.12.7", false)],
+      };
+
+      // 1. Explicit env override wins & strips trailing slash
+      expect(
+        resolveAdvertisedPeerUrl(8790, {
+          env: { HITL_CHANNEL_PEER_URL: "https://mac.tail123.ts.net:8790///" },
+          interfaces: mixedIfaces,
+        }),
+      ).toBe("https://mac.tail123.ts.net:8790");
+
+      // 2. Tailscale CGNAT (100.64.0.0/10) wins over private LAN
+      expect(
+        resolveAdvertisedPeerUrl(8790, { env: {}, interfaces: mixedIfaces }),
+      ).toBe("http://100.88.12.7:8790");
+
+      // 3. Private LAN ranges (192.168/16, 172.16/12, 10/8) when no Tailscale
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            lo0: [iface("127.0.0.1", true)],
+            en0: [iface("192.168.1.42", false)],
+          },
+        }),
+      ).toBe("http://192.168.1.42:8789");
+
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            en0: [iface("172.20.5.9", false)],
+          },
+        }),
+      ).toBe("http://172.20.5.9:8789");
+
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            en0: [iface("10.0.4.15", false)],
+          },
+        }),
+      ).toBe("http://10.0.4.15:8789");
+
+      // 4. Loopback-only or non-CGNAT 100.x (e.g. 100.128.0.1) returns null — NEVER 127.0.0.1/::1/0.0.0.0
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            lo0: [iface("127.0.0.1", true), iface("::1", true, "IPv6")],
+            eth0: [iface("100.128.0.1", false), iface("0.0.0.0", false)],
+          },
+        }),
+      ).toBeNull();
+
+      // 5. Loopback env override is rejected and falls back cleanly
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: { HITL_CHANNEL_PEER_URL: "http://127.0.0.1:8789" },
+          interfaces: {
+            lo0: [iface("127.0.0.1", true)],
+          },
+        }),
+      ).toBeNull();
+    });
+
+    it("includes peerUrl in mDNS TXT records when non-null and omits when null", () => {
+      const published: Array<Record<string, unknown>> = [];
+      const publishSpy = spyOn(Bonjour.prototype, "publish").mockImplementation(
+        (opts: unknown) => {
+          published.push(opts as Record<string, unknown>);
+          return { stop: () => {} } as unknown as ReturnType<Bonjour["publish"]>;
+        },
+      );
+      const destroySpy = spyOn(Bonjour.prototype, "destroy").mockImplementation(() => {});
+      cleanups.push(() => {
+        stopMDNS();
+        publishSpy.mockRestore();
+        destroySpy.mockRestore();
+      });
+
+      startMDNS(8790, "inst-mac-1234", "agy@Mac", {
+        mode: "daemon",
+        harness: "agy",
+        peerUrl: "http://100.64.10.2:8790",
+      });
+      expect((published[0]!.txt as Record<string, string>).peerUrl).toBe(
+        "http://100.64.10.2:8790",
+      );
+
+      stopMDNS();
+      startMDNS(8790, "inst-mac-5678", "agy@Mac", {
+        mode: "daemon",
+        harness: "agy",
+        peerUrl: null,
+      });
+      expect("peerUrl" in (published[1]!.txt as Record<string, string>)).toBe(false);
+    });
+  });
+});

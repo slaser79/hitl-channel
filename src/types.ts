@@ -104,6 +104,15 @@ export interface InstanceCapabilities {
   peerOrchestration?: boolean;
   concurrentSessions?: boolean;
   midTurnSteering?: boolean;
+  p2pChannels?: boolean;
+}
+
+export interface ServerHelloFrame {
+  type: "hello";
+  mode: "daemon" | "channel";
+  harness: string;
+  capabilities: InstanceCapabilities;
+  peer_url: string | null;
 }
 
 export interface ToolCallOrigin {
@@ -446,6 +455,8 @@ export interface HostRunMessageFrame {
   message_hop?: number;
   choices_id?: string;
   option_id?: string;
+  answers?: QuestionAnswer[];
+  cancelled?: boolean;
 }
 
 export interface HostRunCancelFrame {
@@ -511,6 +522,7 @@ export interface HostRunEventFrame {
   tool_name?: string;
   prompt?: string;
   options?: HostRunEventOption[];
+  questions?: QuestionSpec[];
   attachments?: HitlAttachment[];
   ts: string;
 }
@@ -524,4 +536,88 @@ export interface WorkerSessionContext {
   messageHop: number;
   externalSessionKey?: string;
   cwd: string;
+}
+
+// ─── SPEC-HITL-APP-10848 — Zero-Daemon P2P Thread-Owner Team Channels ────
+
+export type P2pMemberKind = "hostAgent" | "local" | "remote" | "openclaw";
+
+export interface P2pChannelMember {
+  agent_id: string;
+  name: string;
+  system_alias?: string | null;
+  kind: P2pMemberKind;
+  harness?: string | null;
+  mode?: "daemon" | "channel" | null;
+  instance_id?: string | null;
+  hostname?: string | null;
+  peer_url?: string | null;
+  base_agent_soul?: string | null;
+  role_or_description?: string | null;
+}
+
+export interface P2pChannelManifestFrame {
+  type: "p2p_channel_manifest";
+  channel_id: string;
+  manifest_version: number;
+  name: string;
+  description?: string | null;
+  charter?: string | null;
+  lead_agent_id?: string | null;
+  owner_agent_id: string;
+  turn_depth_limit: number;
+  channel_p2p_key: string;
+  members: P2pChannelMember[];
+}
+
+export interface P2pChannelManifestAckFrame {
+  type: "p2p_channel_manifest_ack";
+  channel_id: string;
+  manifest_version: number;
+  peer_url: string | null;
+  instance_id?: string;
+}
+
+export interface P2pChannelManifestRevokeFrame {
+  type: "p2p_channel_manifest_revoke";
+  channel_id: string;
+  manifest_version: number;
+}
+
+export interface P2pThreadEventFrame {
+  type: "p2p_thread_event";
+  channel_id: string;
+  thread_id: string;
+  thread_title?: string | null;
+  thread_seq: number;
+  event_id: string;
+  event_type: string;
+  is_terminal?: boolean;
+  message_id?: string | null;
+  run_id?: string | null;
+  agent_id?: string | null;
+  role?: string | null;
+  content?: string | null;
+  mentions?: string[];
+  attachments?: HitlAttachment[];
+  tool_calls?: Record<string, unknown>[];
+  tool_responses?: Record<string, unknown>[];
+  activity_state?: Record<string, unknown> | null;
+  status?: string | null;
+  error_message?: string | null;
+  stop_generation: number;
+  approval?: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface P2pRunContext {
+  channelId: string;
+  threadId: string;
+  runId: string;
+  agentId: string;
+  stopGeneration: number;
+  ownerAgentId: string;
+  ownerUrl: string | null;
+  isSelfOwned: boolean;
+  manifestVersion: number;
 }

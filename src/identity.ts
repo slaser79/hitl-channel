@@ -9,7 +9,11 @@
  */
 
 import { mkdir } from "node:fs/promises";
-import { hostname as osHostname } from "node:os";
+import {
+  hostname as osHostname,
+  networkInterfaces as osNetworkInterfaces,
+  type NetworkInterfaceInfo,
+} from "node:os";
 import { dirname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 
@@ -151,4 +155,130 @@ export async function getHostname(): Promise<string> {
   }
 
   return "unknown";
+}
+
+function parseIpv4Octets(address: string): [number, number, number, number] | null {
+  const parts = address.split(".");
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    octets.push(n);
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
+}
+
+function isTailscaleCgnatIpv4(address: string): boolean {
+  const o = parseIpv4Octets(address);
+  if (!o) return false;
+  // 100.64.0.0/10 -> 100.64.0.0 - 100.127.255.255
+  return o[0] === 100 && o[1] >= 64 && o[1] <= 127;
+}
+
+function isPrivateLanIpv4(address: string): boolean {
+  const o = parseIpv4Octets(address);
+  if (!o) return false;
+  if (o[0] === 10) return true; // 10.0.0.0/8
+  if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true; // 172.16.0.0/12
+  if (o[0] === 192 && o[1] === 168) return true; // 192.168.0.0/16
+  return false;
+}
+
+function isDisallowedPeerHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!normalized) return true;
+  if (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "0.0.0.0" ||
+    normalized === "::1" ||
+    normalized === "::" ||
+    normalized === "0:0:0:0:0:0:0:1" ||
+    normalized === "0:0:0:0:0:0:0:0"
+  ) {
+    return true;
+  }
+  const o = parseIpv4Octets(normalized);
+  if (o && (o[0] === 127 || (o[0] === 0 && o[1] === 0 && o[2] === 0 && o[3] === 0))) {
+    return true;
+  }
+  return false;
+}
+
+export interface ResolvePeerUrlOptions {
+  env?: Record<string, string | undefined>;
+  interfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>;
+}
+
+/**
+ * SPEC-HITL-APP-10848 §4.1.4 #3 — Resolve the reachable LAN or Tailscale peer URL
+ * advertised by this hitl-channel instance.
+ *
+ * Precedence:
+ * 1. Explicit `HITL_CHANNEL_PEER_URL` env override (validated `http://` or `https://`,
+ *    trailing slash stripped, never loopback/unspecified).
+ * 2. Non-internal IPv4 in Tailscale CGNAT range `100.64.0.0/10` (`http://<ip>:<port>`).
+ * 3. Non-internal private LAN IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
+ * 4. `null` (NEVER advertises `127.0.0.1`, `::1`, or `0.0.0.0`).
+ */
+export function resolveAdvertisedPeerUrl(
+  port: number,
+  opts?: ResolvePeerUrlOptions,
+): string | null {
+  const env = opts?.env ?? process.env;
+  const rawOverride = env.HITL_CHANNEL_PEER_URL?.trim();
+  if (rawOverride) {
+    try {
+      const parsed = new URL(rawOverride);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        !isDisallowedPeerHostname(parsed.hostname)
+      ) {
+        return rawOverride.replace(/\/+$/, "");
+      }
+    } catch {
+      // Fall through to network interface discovery if env override is invalid
+    }
+  }
+
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    return null;
+  }
+
+  let ifaces: NodeJS.Dict<NetworkInterfaceInfo[]>;
+  try {
+    ifaces = opts?.interfaces ?? osNetworkInterfaces();
+  } catch {
+    return null;
+  }
+
+  const tailscaleIps: string[] = [];
+  const privateLanIps: string[] = [];
+
+  for (const name of Object.keys(ifaces).sort()) {
+    const entries = ifaces[name];
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (!entry || entry.internal) continue;
+      const isV4 = entry.family === "IPv4" || (entry.family as unknown) === 4;
+      if (!isV4 || typeof entry.address !== "string") continue;
+      const addr = entry.address.trim();
+      if (!addr || isDisallowedPeerHostname(addr)) continue;
+      if (isTailscaleCgnatIpv4(addr)) {
+        tailscaleIps.push(addr);
+      } else if (isPrivateLanIpv4(addr)) {
+        privateLanIps.push(addr);
+      }
+    }
+  }
+
+  if (tailscaleIps.length > 0) {
+    return `http://${tailscaleIps[0]}:${port}`;
+  }
+  if (privateLanIps.length > 0) {
+    return `http://${privateLanIps[0]}:${port}`;
+  }
+  return null;
 }
