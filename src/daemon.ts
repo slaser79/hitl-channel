@@ -489,6 +489,7 @@ export async function startDaemon(
     concurrentSessions,
     midTurnSteering: harnessDef.midTurnSteerStrategy === "concurrent_prompt",
     p2pChannels: p2pOwner.isHealthy(),
+    p2pWakePush: p2pOwner.isHealthy(),
   };
 
   const httpServer = startHttpBridge(manager.getInboundHandlers(), {

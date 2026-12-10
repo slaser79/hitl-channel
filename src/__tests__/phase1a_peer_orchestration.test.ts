@@ -1663,6 +1663,7 @@ describe("SPEC-HITL-APP-10832 Phase 1a — Peer Orchestration (AV1, AV1b, AV4, A
       peerOrchestration: false,
       concurrentSessions: false,
       p2pChannels: true,
+      p2pWakePush: true,
     });
   });
 

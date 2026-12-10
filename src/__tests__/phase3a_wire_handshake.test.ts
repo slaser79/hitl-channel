@@ -141,6 +141,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3a AV1: /instance, mDNS, client_hello fe
       peerOrchestration: false,
       concurrentSessions: false,
       p2pChannels: true,
+      p2pWakePush: true,
     });
     expect("defaultCwd" in channelInst!).toBe(false);
 
@@ -174,6 +175,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3a AV1: /instance, mDNS, client_hello fe
       concurrentSessions: true,
       midTurnSteering: false,
       p2pChannels: true,
+      p2pWakePush: true,
     });
     expect("defaultCwd" in daemonInst).toBe(false);
     expect(JSON.stringify(daemonInst)).not.toContain(dir);
@@ -196,6 +198,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3a AV1: /instance, mDNS, client_hello fe
       peerOrchestration: false,
       concurrentSessions: false,
       p2pChannels: false,
+      p2pWakePush: false,
     });
     expect("defaultCwd" in bridgeInst).toBe(false);
   });
