@@ -1,5 +1,5 @@
 {
-  "$comment": "SPEC-HITL-APP-10848 AV10 Cross-Repo Golden Vectors (TypeScript hitl-channel <-> Dart hitl-app). Key bytes for HMAC-SHA256 are UTF-8 bytes of channel_p2p_key.",
+  "$comment": "SPEC-HITL-APP-10848 AV10 & SPEC-HITL-APP-10849 AV3 Cross-Repo Golden Vectors (TypeScript hitl-channel <-> Dart hitl-app). Key bytes for HMAC-SHA256 are UTF-8 bytes of channel_p2p_key.",
   "schema_version": 1,
   "parse_mentions": {
     "members": [
@@ -199,6 +199,26 @@
       "expectedBodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "expectedCanonicalString": "GET\n/p2p/channels/channel-a1b2c3d4/state?verbose=1\n1796886005000\n660e8400-e29b-41d4-a716-446655440001\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "expectedSignature": "v1=4930bb63d72cc41f38586c53e4fdeeaf90319fb8d1e616f4efe215d9aa7233e9"
+    }
+  ],
+  "channel_id_hash": [
+    {
+      "name": "default_channel_v1_key",
+      "channelP2pKey": "b7Y8x2K9mQ4pR1vN6wT0zC3fH5jL8sD2aE4gU7iO9kM",
+      "channelId": "channel-a1b2c3d4",
+      "expectedChannelIdHash": "b0bc5fa7ab4758db9b535d2e1c9d26c5"
+    },
+    {
+      "name": "rotated_v2_key_same_channel",
+      "channelP2pKey": "z9X8c7V6b5N4m3L2k1J0h9G8f7D6s5A4p3O2i1U0y9T",
+      "channelId": "channel-a1b2c3d4",
+      "expectedChannelIdHash": "b43ea1ec9795aa52af676e0f5990c15e"
+    },
+    {
+      "name": "uuid_channel_id",
+      "channelP2pKey": "b7Y8x2K9mQ4pR1vN6wT0zC3fH5jL8sD2aE4gU7iO9kM",
+      "channelId": "550e8400-e29b-41d4-a716-446655440000",
+      "expectedChannelIdHash": "4a62e0f6da829683f8d2c6ee18eab7e0"
     }
   ]
 }

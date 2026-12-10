@@ -8,6 +8,7 @@ import { startMDNS, stopMDNS } from "../mdns.js";
 import {
   buildP2pCanonicalString,
   compileTeamPrompt,
+  computeP2pChannelIdHash,
   computeP2pSignature,
   deriveChannelThreadTitle,
   MAX_P2P_PAYLOAD_BYTES,
@@ -169,6 +170,12 @@ describe("SPEC-HITL-APP-10848 Slice 1A — P2pThreadOwner, Golden Vectors & Peer
         expectedCanonicalString: string;
         expectedSignature: string;
       }>;
+      channel_id_hash: Array<{
+        name: string;
+        channelP2pKey: string;
+        channelId: string;
+        expectedChannelIdHash: string;
+      }>;
     };
 
     it("matches every parse_mentions golden vector", () => {
@@ -220,6 +227,14 @@ describe("SPEC-HITL-APP-10848 Slice 1A — P2pThreadOwner, Golden Vectors & Peer
             rawBodyBytes: bodyBytes,
           }),
         ).toBe(tc.expectedSignature);
+      }
+    });
+
+    it("matches every channel_id_hash golden vector byte-for-byte (SPEC-10849 AV3)", () => {
+      for (const tc of fixture.channel_id_hash) {
+        expect(computeP2pChannelIdHash(tc.channelP2pKey, tc.channelId)).toBe(
+          tc.expectedChannelIdHash,
+        );
       }
     });
   });

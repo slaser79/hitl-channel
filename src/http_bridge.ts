@@ -1272,6 +1272,9 @@ export function startHttpBridge(
   const mode = opts?.mode ?? (isDaemon ? "daemon" : "channel");
   const harness = opts?.harness ?? (isDaemon ? "agy" : "claude-code");
   const p2pOwner = opts?.p2pOwner ?? null;
+  if (p2pOwner) {
+    p2pOwner.setHasConnectedPhoneClients(() => clients.size > 0);
+  }
   const capabilities: InstanceCapabilities = {
     sessions: opts?.capabilities?.sessions ?? (mode === "daemon"),
     streaming: opts?.capabilities?.streaming ?? false,
@@ -1284,6 +1287,7 @@ export function startHttpBridge(
       ? { midTurnSteering: opts.capabilities.midTurnSteering }
       : {}),
     p2pChannels: opts?.capabilities?.p2pChannels ?? Boolean(p2pOwner),
+    p2pWakePush: opts?.capabilities?.p2pWakePush ?? Boolean(p2pOwner),
   };
   let boundServerPort = port;
   const resolveEffectivePeerUrl = (effectivePort: number): string | null => {

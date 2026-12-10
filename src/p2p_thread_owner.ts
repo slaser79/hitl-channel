@@ -29,7 +29,10 @@
 
 import { Database } from "bun:sqlite";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import { dirname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 import type {
@@ -39,9 +42,12 @@ import type {
   P2pChannelMember,
   P2pRunContext,
   P2pThreadEventFrame,
+  P2pWakeEventType,
   QuestionAnswer,
   QuestionSpec,
 } from "./types.js";
+
+export type { P2pWakeEventType };
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
@@ -55,6 +61,9 @@ export const MAX_P2P_SYNC_LIMIT = 500;
 export const DEFAULT_CHANNEL_THREAD_TITLE_MAX_LENGTH = 72;
 export const P2P_RETRY_BACKOFF_SCHEDULE_MS = [2_000, 4_000, 8_000, 30_000] as const;
 export const DEFAULT_CHANNEL_MODE_TURN_TIMEOUT_MS = 900_000;
+export const DEFAULT_P2P_WAKE_DEBOUNCE_MS = 30_000;
+export const DEFAULT_P2P_WAKE_TIMEOUT_MS = 5_000;
+const P2P_CHANNEL_ID_HASH_RE = /^[0-9a-f]{32}$/;
 
 export const P2P_HEADER_CHANNEL = "x-hitl-p2p-channel";
 export const P2P_HEADER_SENDER = "x-hitl-p2p-sender";
@@ -540,6 +549,225 @@ function timingSafeSignatureMatch(expected: string, actual: string): boolean {
   return timingSafeEqual(a, b);
 }
 
+// ─── SPEC-HITL-APP-10849 Blind Wake Hash & SSRF Endpoint Validator ─────────
+
+/**
+ * Deterministic opaque channel identifier hash shared across `hitl-channel`
+ * (TypeScript) and `hitl-app` (Dart):
+ * `HMAC-SHA256(channelP2pKey, channelId)` truncated to 32 lowercase hex chars.
+ */
+export function computeP2pChannelIdHash(
+  channelP2pKey: string,
+  channelId: string,
+): string {
+  return createHmac("sha256", Buffer.from(channelP2pKey, "utf8"))
+    .update(channelId, "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return null;
+  const octets = [
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3]),
+    Number(match[4]),
+  ] as [number, number, number, number];
+  for (const n of octets) {
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+  }
+  return octets;
+}
+
+function isDisallowedIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 (unspecified)
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a >= 224) return true; // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved/broadcast)
+  return false;
+}
+
+function parseIpv6Groups(host: string): number[] | null {
+  if (host.includes("%")) return null;
+  const doubleColonParts = host.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegment = (segment: string): number[] | null => {
+    if (segment === "") return [];
+    const parts = segment.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      if (part.includes(".")) {
+        if (i !== parts.length - 1) return null;
+        const v4 = parseIpv4Octets(part);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+        out.push(parseInt(part, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSegment(doubleColonParts[0]!);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseSegment(doubleColonParts[0]!);
+  const right = parseSegment(doubleColonParts[1]!);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isDisallowedIpv6(groups: number[]): boolean {
+  const allZero = groups.every((g) => g === 0);
+  if (allZero) return true; // :: (unspecified)
+
+  const isLoopback =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 1;
+  if (isLoopback) return true; // ::1
+
+  const isIpv4Mapped =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff;
+  if (isIpv4Mapped) return true; // ::ffff:0:0/96
+
+  const isIpv4Compat =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0;
+  if (isIpv4Compat) return true; // ::/96
+
+  const first = groups[0]!;
+  if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
+  if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA)
+  if ((first & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
+  return false;
+}
+
+function isStrictLoopbackHost(host: string): boolean {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+function isLiteralIpHost(host: string): boolean {
+  return host.includes(":") || parseIpv4Octets(host) !== null;
+}
+
+/**
+ * Checks whether a literal IPv4 or IPv6 address falls into any blocked SSRF
+ * range (loopback, RFC1918, link-local, ULA, CGNAT, IPv4-mapped/compat IPv6,
+ * multicast, unspecified, or unparseable fail-closed).
+ */
+export function isBlockedWakeIp(address: string): boolean {
+  if (typeof address !== "string") return true;
+  const raw = address.trim().toLowerCase();
+  const clean =
+    raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (!clean) return true;
+  if (clean.includes(":")) {
+    const groups = parseIpv6Groups(clean);
+    return !groups || isDisallowedIpv6(groups);
+  }
+  const octets = parseIpv4Octets(clean);
+  if (!octets) return true;
+  return isDisallowedIpv4(octets);
+}
+
+function isDisallowedPublicWakeHost(host: string): boolean {
+  if (!host) return true;
+  const trimmed = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (trimmed === "localhost" || trimmed.endsWith(".localhost")) {
+    return true;
+  }
+  if (isLiteralIpHost(host)) {
+    return isBlockedWakeIp(host);
+  }
+  return false;
+}
+
+/**
+ * Validates an outbound blind wake endpoint URL fail-closed against SSRF,
+ * credential embedding, query/fragment injection, invalid paths, and insecure
+ * schemes. Loopback HTTP is permitted ONLY when explicitly opted in via
+ * `opts.allowInsecureLoopback` or `HITL_ALLOW_INSECURE_WAKE_ENDPOINT=1`.
+ */
+export function validateWakeEndpointUrl(
+  rawUrl: string,
+  opts?: { allowInsecureLoopback?: boolean },
+): string | null {
+  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+
+  if (parsed.username !== "" || parsed.password !== "") {
+    return null;
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    return null;
+  }
+  if (!parsed.pathname.endsWith("/api/v1/p2p/wake")) {
+    return null;
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  const host =
+    rawHost.startsWith("[") && rawHost.endsWith("]")
+      ? rawHost.slice(1, -1)
+      : rawHost;
+  if (!host) return null;
+
+  const allowInsecure =
+    opts?.allowInsecureLoopback ??
+    process.env.HITL_ALLOW_INSECURE_WAKE_ENDPOINT === "1";
+
+  if (parsed.protocol === "http:") {
+    return allowInsecure && isStrictLoopbackHost(host)
+      ? parsed.toString()
+      : null;
+  }
+  if (parsed.protocol === "https:") {
+    if (isDisallowedPublicWakeHost(host)) {
+      return allowInsecure && isStrictLoopbackHost(host)
+        ? parsed.toString()
+        : null;
+    }
+    return parsed.toString();
+  }
+  return null;
+}
+
 // ─── Data Types ─────────────────────────────────────────────────────────────
 
 export interface StoredChannelManifest {
@@ -556,6 +784,11 @@ export interface StoredChannelManifest {
   prev_key_expires_at: number | null;
   members: P2pChannelMember[];
   updated_at: string;
+  wake_enabled: boolean;
+  wake_endpoint: string | null;
+  wake_token: string | null;
+  channel_id_hash: string | null;
+  wake_seq: number;
 }
 
 export interface SanitizedChannelManifestSummary {
@@ -571,6 +804,7 @@ export interface SanitizedChannelManifestSummary {
   turn_depth_limit: number;
   member_agent_ids: string[];
   members: P2pChannelMember[];
+  wake_enabled: boolean;
   updated_at: string;
 }
 
@@ -753,6 +987,134 @@ export interface LocalDispatchCallbacks {
   onRunCancel?(payload: Record<string, unknown>): void | Promise<void>;
 }
 
+export type WakeDnsLookupFn = (
+  hostname: string,
+  options: { all: true },
+) => Promise<Array<{ address: string; family?: number }>>;
+
+export interface PinnedWakeAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export interface WakeTransportParams {
+  endpoint: string;
+  wakeToken: string;
+  body: string;
+  signal: AbortSignal;
+  pinnedAddress: PinnedWakeAddress | null;
+}
+
+export type WakeTransportFn = (
+  params: WakeTransportParams,
+) => Promise<{ ok: boolean; status: number }>;
+
+/**
+ * Default production blind-wake HTTP/HTTPS transport that pins the TCP
+ * connection to an already-validated IP address (eliminating DNS rebinding
+ * TOCTOU), preserves TLS SNI (`servername`) and `Host` header, enforces
+ * `AbortSignal` cancellation, and fails closed on `3xx` redirects.
+ */
+export function sendPinnedWakeHttpRequest(
+  params: WakeTransportParams,
+  impl?: {
+    httpsRequest?: typeof https.request;
+    httpRequest?: typeof http.request;
+  },
+): Promise<{ ok: boolean; status: number }> {
+  const parsedUrl = new URL(params.endpoint);
+  const isHttps = parsedUrl.protocol === "https:";
+  const rawHost = parsedUrl.hostname;
+  const unbracketedHost =
+    rawHost.startsWith("[") && rawHost.endsWith("]")
+      ? rawHost.slice(1, -1)
+      : rawHost;
+  const port = parsedUrl.port
+    ? Number(parsedUrl.port)
+    : isHttps
+      ? 443
+      : 80;
+  const bodyBytes = Buffer.from(params.body, "utf8");
+  const pinned = params.pinnedAddress;
+
+  const lookup = pinned
+    ? (
+        _hostname: string,
+        options: unknown,
+        callback?: (
+          err: NodeJS.ErrnoException | null,
+          address: string | Array<{ address: string; family: number }>,
+          family?: number,
+        ) => void,
+      ) => {
+        const cb =
+          typeof options === "function"
+            ? (options as NonNullable<typeof callback>)
+            : callback!;
+        if (
+          typeof options === "object" &&
+          options !== null &&
+          (options as { all?: boolean }).all
+        ) {
+          cb(null, [{ address: pinned.address, family: pinned.family }]);
+        } else {
+          cb(null, pinned.address, pinned.family);
+        }
+      }
+    : undefined;
+
+  const requestOptions: https.RequestOptions = {
+    hostname: unbracketedHost,
+    port,
+    path: parsedUrl.pathname,
+    method: "POST",
+    headers: {
+      Host: parsedUrl.host,
+      "Content-Type": "application/json",
+      "Content-Length": String(bodyBytes.byteLength),
+      Authorization: `Bearer ${params.wakeToken}`,
+    },
+    signal: params.signal,
+    ...(isHttps ? { servername: unbracketedHost } : {}),
+    ...(lookup ? { lookup: lookup as https.RequestOptions["lookup"] } : {}),
+  };
+
+  const requestFn = isHttps
+    ? (impl?.httpsRequest ?? https.request)
+    : (impl?.httpRequest ?? http.request);
+
+  return new Promise<{ ok: boolean; status: number }>((resolve, reject) => {
+    if (params.signal.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    let settled = false;
+    const req = requestFn(requestOptions, (res) => {
+      if (settled) {
+        res.resume();
+        return;
+      }
+      const status = res.statusCode ?? 0;
+      res.resume();
+      if (status >= 300 && status < 400) {
+        settled = true;
+        reject(new TypeError("Redirect blocked"));
+        return;
+      }
+      settled = true;
+      resolve({ ok: status >= 200 && status < 300, status });
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    req.end(params.body);
+  });
+}
+
 export interface P2pThreadOwnerOptions {
   instanceId: string;
   dbPath?: string;
@@ -764,12 +1126,22 @@ export interface P2pThreadOwnerOptions {
   channelMode?: ChannelModeConfig;
   retryPollMs?: number;
   throwOnInitError?: boolean;
+  hasConnectedPhoneClients?: () => boolean;
+  wakeDebounceMs?: number;
+  wakeTimeoutMs?: number;
+  wakeDnsLookupFn?: WakeDnsLookupFn;
+  wakeTransportFn?: WakeTransportFn;
 }
 
 interface OutboundDispatchTask {
   kind: "run_start" | "run_message" | "run_cancel";
   local: boolean;
   payload: Record<string, unknown>;
+}
+
+interface PendingBlindWake {
+  manifest: StoredChannelManifest;
+  eventType: P2pWakeEventType;
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -845,6 +1217,20 @@ export class P2pThreadOwner {
   private peerUrl: string | null;
   private readonly nowMs: () => number;
   private readonly fetchFn: typeof fetch;
+  private readonly hasCustomFetchFn: boolean;
+  private hasConnectedPhoneClients: () => boolean;
+  private readonly wakeDebounceMs: number;
+  private readonly wakeTimeoutMs: number;
+  private readonly wakeDnsLookupFn: WakeDnsLookupFn;
+  private readonly wakeTransportFn: WakeTransportFn | null;
+  private readonly activeWakeControllers = new Map<
+    string,
+    Set<AbortController>
+  >();
+  private readonly lastWakeByChannel = new Map<
+    string,
+    { sentAtMs: number; eventType: P2pWakeEventType }
+  >();
   private localDispatch: LocalDispatchCallbacks;
   private readonly eventListeners = new Set<(event: P2pThreadEventFrame) => void>();
   private retryTimer: ReturnType<typeof setInterval> | null = null;
@@ -871,6 +1257,24 @@ export class P2pThreadOwner {
     this.peerUrl = opts.peerUrl ?? null;
     this.nowMs = opts.nowMs ?? (() => Date.now());
     this.fetchFn = opts.fetchFn ?? globalThis.fetch;
+    this.hasCustomFetchFn = Boolean(opts.fetchFn);
+    this.hasConnectedPhoneClients = opts.hasConnectedPhoneClients ?? (() => false);
+    this.wakeDebounceMs =
+      typeof opts.wakeDebounceMs === "number" &&
+      Number.isFinite(opts.wakeDebounceMs) &&
+      opts.wakeDebounceMs >= 0
+        ? Math.floor(opts.wakeDebounceMs)
+        : DEFAULT_P2P_WAKE_DEBOUNCE_MS;
+    this.wakeTimeoutMs =
+      typeof opts.wakeTimeoutMs === "number" &&
+      Number.isFinite(opts.wakeTimeoutMs) &&
+      opts.wakeTimeoutMs > 0
+        ? Math.floor(opts.wakeTimeoutMs)
+        : DEFAULT_P2P_WAKE_TIMEOUT_MS;
+    this.wakeDnsLookupFn =
+      opts.wakeDnsLookupFn ??
+      ((hostname, options) => dnsLookup(hostname, options));
+    this.wakeTransportFn = opts.wakeTransportFn ?? null;
     this.localDispatch = opts.localDispatch ?? {};
     this.channelModeSendNotification = opts.channelMode?.sendNotification ?? null;
     this.channelModeTurnTimeoutMs = this.resolveChannelModeTurnTimeoutMs(
@@ -945,7 +1349,12 @@ export class P2pThreadOwner {
         prev_p2p_key TEXT,
         prev_key_expires_at INTEGER,
         members_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        wake_enabled INTEGER NOT NULL DEFAULT 0,
+        wake_endpoint TEXT,
+        wake_token TEXT,
+        channel_id_hash TEXT,
+        wake_seq INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS threads (
@@ -1081,6 +1490,29 @@ export class P2pThreadOwner {
         ON local_channel_mode_queue(run_id);
     `);
 
+    // SPEC-HITL-APP-10849 — idempotent additive migration for pre-existing v1 DBs.
+    const existingCols = new Set(
+      (
+        db.query("PRAGMA table_info(channel_manifests);").all() as Array<{
+          name?: unknown;
+        }>
+      ).map((col) => String(col.name)),
+    );
+    const additiveColumns: Array<[string, string]> = [
+      ["wake_enabled", "INTEGER NOT NULL DEFAULT 0"],
+      ["wake_endpoint", "TEXT"],
+      ["wake_token", "TEXT"],
+      ["channel_id_hash", "TEXT"],
+      ["wake_seq", "INTEGER NOT NULL DEFAULT 0"],
+    ];
+    for (const [colName, colDef] of additiveColumns) {
+      if (!existingCols.has(colName)) {
+        db.exec(
+          `ALTER TABLE channel_manifests ADD COLUMN ${colName} ${colDef};`,
+        );
+      }
+    }
+
     // Harden file permissions on DB and any WAL/SHM sidecars.
     chmodSync(this.dbPath, 0o600);
     for (const suffix of ["-wal", "-shm"]) {
@@ -1124,6 +1556,10 @@ export class P2pThreadOwner {
 
   setLocalDispatch(callbacks: LocalDispatchCallbacks): void {
     this.localDispatch = callbacks;
+  }
+
+  setHasConnectedPhoneClients(fn: () => boolean): void {
+    this.hasConnectedPhoneClients = fn;
   }
 
   onThreadEvent(listener: (event: P2pThreadEventFrame) => void): () => void {
@@ -1203,7 +1639,8 @@ export class P2pThreadOwner {
         `SELECT channel_id, manifest_version, name, description, charter,
                 lead_agent_id, owner_agent_id, turn_depth_limit,
                 channel_p2p_key, prev_p2p_key, prev_key_expires_at,
-                members_json, updated_at
+                members_json, updated_at,
+                wake_enabled, wake_endpoint, wake_token, channel_id_hash, wake_seq
          FROM channel_manifests
          WHERE channel_id = ?`,
       )
@@ -1232,6 +1669,13 @@ export class P2pThreadOwner {
         [],
       ),
       updated_at: String(row.updated_at),
+      wake_enabled: Number(row.wake_enabled ?? 0) === 1,
+      wake_endpoint:
+        typeof row.wake_endpoint === "string" ? row.wake_endpoint : null,
+      wake_token: typeof row.wake_token === "string" ? row.wake_token : null,
+      channel_id_hash:
+        typeof row.channel_id_hash === "string" ? row.channel_id_hash : null,
+      wake_seq: Number(row.wake_seq ?? 0),
     };
   }
 
@@ -1239,6 +1683,17 @@ export class P2pThreadOwner {
     if (this.selfAgentId && member.agent_id === this.selfAgentId) return true;
     if (member.instance_id && member.instance_id === this.instanceId) return true;
     return false;
+  }
+
+  private isOwnerForManifestInput(
+    ownerAgentId: string,
+    members: readonly P2pChannelMember[],
+  ): boolean {
+    if (this.selfAgentId && ownerAgentId === this.selfAgentId) {
+      return true;
+    }
+    const ownerMember = members.find((m) => m.agent_id === ownerAgentId);
+    return ownerMember ? this.isSelfMember(ownerMember) : false;
   }
 
   private resolveSelfAgentIdForManifest(manifest: StoredChannelManifest): string {
@@ -1280,13 +1735,10 @@ export class P2pThreadOwner {
   isChannelSelfOwned(channelId: string): boolean {
     const manifest = this.getManifestInternal(channelId);
     if (!manifest) return false;
-    if (this.selfAgentId && manifest.owner_agent_id === this.selfAgentId) {
-      return true;
-    }
-    const ownerMember = manifest.members.find(
-      (m) => m.agent_id === manifest.owner_agent_id,
+    return this.isOwnerForManifestInput(
+      manifest.owner_agent_id,
+      manifest.members,
     );
-    return ownerMember ? this.isSelfMember(ownerMember) : false;
   }
 
   resolveOwnerUrl(
@@ -1658,7 +2110,8 @@ export class P2pThreadOwner {
         ? input.turn_depth_limit
         : 4;
 
-    return this.runInImmediateTx((db) => {
+    let shouldAbortActiveWakes = false;
+    const result = this.runInImmediateTx((db) => {
       const existing = this.loadManifestRow(db, channelId);
       if (existing && existing.manifest_version > input.manifest_version) {
         throw new P2pHttpError(
@@ -1686,13 +2139,63 @@ export class P2pThreadOwner {
         }
       }
 
+      const ownerAgentId = input.owner_agent_id.trim();
+      const isSelfOwner = this.isOwnerForManifestInput(
+        ownerAgentId,
+        input.members,
+      );
+      let wakeEnabled = 0;
+      let wakeEndpoint: string | null = null;
+      let wakeToken: string | null = null;
+      let channelIdHash: string | null = null;
+
+      if (isSelfOwner && input.wake_enabled === true) {
+        const rawToken =
+          typeof input.wake_token === "string" ? input.wake_token.trim() : "";
+        const rawEndpoint =
+          typeof input.wake_endpoint === "string"
+            ? input.wake_endpoint.trim()
+            : "";
+        const rawHash =
+          typeof input.channel_id_hash === "string"
+            ? input.channel_id_hash.trim()
+            : "";
+        const validEndpoint = rawEndpoint
+          ? validateWakeEndpointUrl(rawEndpoint)
+          : null;
+        const validHash = P2P_CHANNEL_ID_HASH_RE.test(rawHash) ? rawHash : null;
+
+        if (rawToken.length > 0 && validEndpoint && validHash) {
+          wakeEnabled = 1;
+          wakeEndpoint = validEndpoint;
+          wakeToken = rawToken;
+          channelIdHash = validHash;
+        } else {
+          process.stderr.write(
+            `[hitl-channel] P2P blind wake disabled for channel ${channelId}: invalid wake configuration\n`,
+          );
+        }
+      }
+
+      if (wakeEnabled === 0) {
+        this.lastWakeByChannel.delete(channelId);
+      }
+      shouldAbortActiveWakes =
+        wakeEnabled === 0 ||
+        (existing !== null &&
+          (existing.owner_agent_id !== ownerAgentId ||
+            existing.wake_token !== wakeToken ||
+            existing.wake_endpoint !== wakeEndpoint ||
+            existing.channel_id_hash !== channelIdHash));
+
       db.query(
         `INSERT INTO channel_manifests (
            channel_id, manifest_version, name, description, charter,
            lead_agent_id, owner_agent_id, turn_depth_limit,
            channel_p2p_key, prev_p2p_key, prev_key_expires_at,
-           members_json, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           members_json, updated_at,
+           wake_enabled, wake_endpoint, wake_token, channel_id_hash, wake_seq
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
          ON CONFLICT(channel_id) DO UPDATE SET
            manifest_version = excluded.manifest_version,
            name = excluded.name,
@@ -1705,7 +2208,11 @@ export class P2pThreadOwner {
            prev_p2p_key = excluded.prev_p2p_key,
            prev_key_expires_at = excluded.prev_key_expires_at,
            members_json = excluded.members_json,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           wake_enabled = excluded.wake_enabled,
+           wake_endpoint = excluded.wake_endpoint,
+           wake_token = excluded.wake_token,
+           channel_id_hash = excluded.channel_id_hash`,
       ).run(
         channelId,
         input.manifest_version,
@@ -1713,13 +2220,17 @@ export class P2pThreadOwner {
         input.description ?? null,
         input.charter ?? null,
         input.lead_agent_id ?? null,
-        input.owner_agent_id.trim(),
+        ownerAgentId,
         turnDepthLimit,
         input.channel_p2p_key,
         prevKey,
         prevKeyExpiresAt,
         JSON.stringify(input.members),
         nowIso,
+        wakeEnabled,
+        wakeEndpoint,
+        wakeToken,
+        channelIdHash,
       );
 
       return {
@@ -1729,6 +2240,11 @@ export class P2pThreadOwner {
         instance_id: this.instanceId,
       };
     });
+
+    if (shouldAbortActiveWakes) {
+      this.abortActiveWakes(channelId);
+    }
+    return result;
   }
 
   revokeManifest(
@@ -1741,7 +2257,7 @@ export class P2pThreadOwner {
     reason?: string;
   } {
     const nowIso = new Date(this.nowMs()).toISOString();
-    return this.runInImmediateTx((db) => {
+    const result = this.runInImmediateTx((db) => {
       const existing = this.loadManifestRow(db, channelId);
       if (!existing) {
         return {
@@ -1766,6 +2282,7 @@ export class P2pThreadOwner {
       db.query(`DELETE FROM channel_manifests WHERE channel_id = ?`).run(
         channelId,
       );
+      this.lastWakeByChannel.delete(channelId);
       db.query(`DELETE FROM peer_delivery_queue WHERE channel_id = ?`).run(
         channelId,
       );
@@ -1794,6 +2311,11 @@ export class P2pThreadOwner {
         manifest_version: manifestVersion ?? existing.manifest_version,
       };
     });
+
+    if (result.revoked) {
+      this.abortActiveWakes(channelId);
+    }
+    return result;
   }
 
   /**
@@ -1806,7 +2328,7 @@ export class P2pThreadOwner {
         .query(
           `SELECT channel_id, manifest_version, name, description, charter,
                   lead_agent_id, owner_agent_id, turn_depth_limit,
-                  members_json, updated_at
+                  members_json, wake_enabled, updated_at
            FROM channel_manifests
            ORDER BY updated_at DESC, channel_id ASC`,
         )
@@ -1832,6 +2354,7 @@ export class P2pThreadOwner {
           turn_depth_limit: Number(row.turn_depth_limit ?? 4),
           member_agent_ids: members.map((m) => m.agent_id),
           members,
+          wake_enabled: Number(row.wake_enabled ?? 0) === 1,
           updated_at: String(row.updated_at),
         };
       });
@@ -2668,6 +3191,7 @@ export class P2pThreadOwner {
 
     const emittedEvents: P2pThreadEventFrame[] = [];
     const outboundDispatches: OutboundDispatchTask[] = [];
+    let pendingWake: PendingBlindWake | null = null;
 
     const result = this.runInImmediateTx<PostMessageResult>((db) => {
       const manifest = this.loadManifestRow(db, input.channelId);
@@ -2779,6 +3303,7 @@ export class P2pThreadOwner {
 
       let messageId: string = crypto.randomUUID();
       let settledRunId: string | null = null;
+      let settledRunDepth: number | null = null;
       let isTerminalEvent = false;
       let eventType = "message";
       let nextDepth = 0;
@@ -2839,6 +3364,7 @@ export class P2pThreadOwner {
         }
 
         settledRunId = reqSettlingId;
+        settledRunDepth = runRow.depth;
         messageId = runRow.placeholder_message_id ?? messageId;
         isTerminalEvent = true;
         eventType = "run_completed";
@@ -2959,6 +3485,31 @@ export class P2pThreadOwner {
         spawnedRunIds.push(spawnedId);
       }
 
+      if (
+        emittedEvents.some(
+          (e) => e.event_type === "run_queued_awaiting_phone",
+        )
+      ) {
+        pendingWake = { manifest, eventType: "action_needed" };
+      } else if (settledRunId !== null) {
+        const remainingRow = db
+          .query(
+            `SELECT COUNT(*) AS cnt FROM thread_runs
+             WHERE channel_id = ? AND thread_id = ?
+               AND status IN ('running', 'queued', 'paused', 'queued_awaiting_phone')`,
+          )
+          .get(input.channelId, effectiveThreadId) as { cnt: number } | null;
+        if (Number(remainingRow?.cnt ?? 0) === 0) {
+          pendingWake = {
+            manifest,
+            eventType:
+              (settledRunDepth ?? 0) >= manifest.turn_depth_limit
+                ? "action_needed"
+                : "thread_complete",
+          };
+        }
+      }
+
       return {
         status: "accepted",
         channel_id: input.channelId,
@@ -2974,6 +3525,7 @@ export class P2pThreadOwner {
 
     this.emitThreadEvents(emittedEvents);
     this.executeOutboundDispatches(outboundDispatches);
+    this.maybeDispatchBlindWake(pendingWake);
     return result;
   }
 
@@ -2983,6 +3535,7 @@ export class P2pThreadOwner {
     const nowIso = new Date(nowMs).toISOString();
     const emittedEvents: P2pThreadEventFrame[] = [];
     const outboundDispatches: OutboundDispatchTask[] = [];
+    let pendingWake: PendingBlindWake | null = null;
 
     const result = this.runInImmediateTx<RecordRunEventResult>((db) => {
       const manifest = this.loadManifestRow(db, input.channelId);
@@ -3199,6 +3752,8 @@ export class P2pThreadOwner {
            VALUES (?, ?, ?)`,
         ).run(input.channelId, eventId, nowIso);
 
+        pendingWake = { manifest, eventType: "approval_needed" };
+
         return {
           status: "parked",
           channel_id: input.channelId,
@@ -3330,6 +3885,31 @@ export class P2pThreadOwner {
           }
         }
 
+        if (
+          emittedEvents.some(
+            (e) => e.event_type === "run_queued_awaiting_phone",
+          )
+        ) {
+          pendingWake = { manifest, eventType: "action_needed" };
+        } else {
+          const remainingRow = db
+            .query(
+              `SELECT COUNT(*) AS cnt FROM thread_runs
+               WHERE channel_id = ? AND thread_id = ?
+                 AND status IN ('running', 'queued', 'paused', 'queued_awaiting_phone')`,
+            )
+            .get(input.channelId, runRow.thread_id) as { cnt: number } | null;
+          if (Number(remainingRow?.cnt ?? 0) === 0) {
+            pendingWake = {
+              manifest,
+              eventType:
+                runRow.depth >= manifest.turn_depth_limit
+                  ? "action_needed"
+                  : "thread_complete",
+            };
+          }
+        }
+
         return {
           status: "accepted",
           channel_id: input.channelId,
@@ -3404,6 +3984,7 @@ export class P2pThreadOwner {
             emittedEvents,
             outboundDispatches,
           });
+          pendingWake = { manifest, eventType: "action_needed" };
         }
 
         return {
@@ -3465,6 +4046,7 @@ export class P2pThreadOwner {
 
     this.emitThreadEvents(emittedEvents);
     this.executeOutboundDispatches(outboundDispatches);
+    this.maybeDispatchBlindWake(pendingWake);
     return result;
   }
 
@@ -4391,6 +4973,7 @@ export class P2pThreadOwner {
         manifest_version: manifest.manifest_version,
         turn_depth_limit: manifest.turn_depth_limit,
         owner_reachable: true,
+        wake_enabled: manifest.wake_enabled,
         member_agent_ids: manifest.members.map((m) => m.agent_id),
         members: manifest.members,
         thread_cursors: threadCursors,
@@ -5215,13 +5798,304 @@ export class P2pThreadOwner {
     }
   }
 
+  // ─── SPEC-HITL-APP-10849 Post-Commit Fail-Open Blind Wake Emitter ─────────
+
+  private abortActiveWakes(channelId?: string): void {
+    const cancelSet = (controllers: Set<AbortController> | undefined) => {
+      if (!controllers) return;
+      for (const ac of controllers) {
+        try {
+          if (!ac.signal.aborted) {
+            const err = new Error("Wake cancelled");
+            err.name = "AbortError";
+            ac.abort(err);
+          }
+        } catch {
+          // Ignore abort errors
+        }
+      }
+      controllers.clear();
+    };
+
+    if (channelId !== undefined) {
+      const existing = this.activeWakeControllers.get(channelId);
+      this.activeWakeControllers.delete(channelId);
+      cancelSet(existing);
+      return;
+    }
+
+    for (const controllers of this.activeWakeControllers.values()) {
+      cancelSet(controllers);
+    }
+    this.activeWakeControllers.clear();
+  }
+
+  private maybeDispatchBlindWake(pendingWake: PendingBlindWake | null): void {
+    if (!pendingWake || this.closed || !this.isHealthy()) return;
+    const { manifest, eventType } = pendingWake;
+    if (!manifest.wake_enabled) return;
+    if (!this.isOwnerForManifestInput(manifest.owner_agent_id, manifest.members)) {
+      return;
+    }
+
+    const wakeToken = manifest.wake_token?.trim();
+    if (!wakeToken) return;
+    const validEndpoint = manifest.wake_endpoint
+      ? validateWakeEndpointUrl(manifest.wake_endpoint)
+      : null;
+    if (!validEndpoint) return;
+    const channelIdHash = manifest.channel_id_hash?.trim();
+    if (!channelIdHash || !P2P_CHANNEL_ID_HASH_RE.test(channelIdHash)) return;
+    if (this.hasConnectedPhoneClients()) return;
+
+    const nowMs = this.nowMs();
+    const prev = this.lastWakeByChannel.get(manifest.channel_id);
+    if (
+      prev &&
+      nowMs >= prev.sentAtMs &&
+      nowMs - prev.sentAtMs < this.wakeDebounceMs
+    ) {
+      const isEscalationToApproval =
+        eventType === "approval_needed" && prev.eventType !== "approval_needed";
+      if (!isEscalationToApproval) {
+        return;
+      }
+    }
+
+    let wakeSeq: number;
+    try {
+      const seqRow = this.runInImmediateTx(
+        (db) =>
+          db
+            .query(
+              `UPDATE channel_manifests
+               SET wake_seq = wake_seq + 1
+               WHERE channel_id = ?
+               RETURNING wake_seq`,
+            )
+            .get(manifest.channel_id) as { wake_seq: number } | null,
+      );
+      if (!seqRow || typeof seqRow.wake_seq !== "number") {
+        return;
+      }
+      wakeSeq = seqRow.wake_seq;
+    } catch {
+      process.stderr.write(
+        `[hitl-channel] P2P blind wake skipped/failed (hash=${channelIdHash.slice(0, 8)}, event=${eventType}, status=seq_error)\n`,
+      );
+      return;
+    }
+
+    this.lastWakeByChannel.set(manifest.channel_id, {
+      sentAtMs: nowMs,
+      eventType,
+    });
+
+    const controller = new AbortController();
+    let activeSet = this.activeWakeControllers.get(manifest.channel_id);
+    if (!activeSet) {
+      activeSet = new Set<AbortController>();
+      this.activeWakeControllers.set(manifest.channel_id, activeSet);
+    }
+    activeSet.add(controller);
+
+    void this.postBlindWake({
+      channelId: manifest.channel_id,
+      controller,
+      endpoint: validEndpoint,
+      wakeToken,
+      channelIdHash,
+      eventType,
+      seq: wakeSeq,
+      sentAtMs: nowMs,
+    });
+  }
+
+  private async postBlindWake(params: {
+    channelId: string;
+    controller: AbortController;
+    endpoint: string;
+    wakeToken: string;
+    channelIdHash: string;
+    eventType: P2pWakeEventType;
+    seq: number;
+    sentAtMs: number;
+  }): Promise<void> {
+    const { controller } = params;
+    const hashPrefix = params.channelIdHash.slice(0, 8);
+    const timeoutTimer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        const err = new Error("Wake request timed out");
+        err.name = "TimeoutError";
+        controller.abort(err);
+      }
+    }, this.wakeTimeoutMs);
+    if (typeof timeoutTimer.unref === "function") {
+      timeoutTimer.unref();
+    }
+
+    try {
+      const allowInsecure =
+        process.env.HITL_ALLOW_INSECURE_WAKE_ENDPOINT === "1";
+      const parsedUrl = new URL(params.endpoint);
+      const rawHost = parsedUrl.hostname.toLowerCase();
+      const host =
+        rawHost.startsWith("[") && rawHost.endsWith("]")
+          ? rawHost.slice(1, -1)
+          : rawHost;
+
+      let pinnedAddress: PinnedWakeAddress | null = null;
+      if (isLiteralIpHost(host)) {
+        pinnedAddress = {
+          address: host,
+          family: host.includes(":") ? 6 : 4,
+        };
+      } else if (!(allowInsecure && isStrictLoopbackHost(host))) {
+        let onAbort: (() => void) | null = null;
+        let resolved: Array<{ address: string; family?: number }>;
+        try {
+          resolved = await Promise.race([
+            this.wakeDnsLookupFn(host, { all: true }),
+            new Promise<never>((_resolve, reject) => {
+              if (controller.signal.aborted) {
+                reject(controller.signal.reason ?? new Error("Aborted"));
+                return;
+              }
+              onAbort = () => {
+                reject(controller.signal.reason ?? new Error("Aborted"));
+              };
+              controller.signal.addEventListener("abort", onAbort, {
+                once: true,
+              });
+            }),
+          ]);
+        } finally {
+          if (onAbort) {
+            controller.signal.removeEventListener("abort", onAbort);
+          }
+        }
+
+        if (!Array.isArray(resolved) || resolved.length === 0) {
+          process.stderr.write(
+            `[hitl-channel] P2P blind wake skipped/failed (hash=${hashPrefix}, event=${params.eventType}, status=dns_empty)\n`,
+          );
+          return;
+        }
+        for (const entry of resolved) {
+          if (
+            !entry ||
+            typeof entry.address !== "string" ||
+            isBlockedWakeIp(entry.address)
+          ) {
+            process.stderr.write(
+              `[hitl-channel] P2P blind wake skipped/failed (hash=${hashPrefix}, event=${params.eventType}, status=dns_ssrf_blocked)\n`,
+            );
+            return;
+          }
+        }
+        const first = resolved[0]!;
+        pinnedAddress = {
+          address: first.address,
+          family:
+            first.family === 6 || first.address.includes(":") ? 6 : 4,
+        };
+      }
+
+      // Re-verify manifest ownership, enabled state, credentials, and abort
+      // status right after DNS resolution and immediately before sending.
+      if (this.closed || !this.isHealthy() || controller.signal.aborted) {
+        return;
+      }
+      const current = this.getManifestInternal(params.channelId);
+      if (
+        !current ||
+        !current.wake_enabled ||
+        !this.isOwnerForManifestInput(
+          current.owner_agent_id,
+          current.members,
+        ) ||
+        current.wake_token?.trim() !== params.wakeToken ||
+        current.wake_endpoint !== params.endpoint ||
+        current.channel_id_hash?.trim() !== params.channelIdHash ||
+        this.hasConnectedPhoneClients()
+      ) {
+        return;
+      }
+
+      const body = JSON.stringify({
+        channel_id_hash: params.channelIdHash,
+        event_type: params.eventType,
+        seq: params.seq,
+        sent_at_ms: params.sentAtMs,
+      });
+
+      let res: { ok: boolean; status: number };
+      if (this.wakeTransportFn) {
+        res = await this.wakeTransportFn({
+          endpoint: params.endpoint,
+          wakeToken: params.wakeToken,
+          body,
+          signal: controller.signal,
+          pinnedAddress,
+        });
+      } else if (this.hasCustomFetchFn) {
+        const fetchRes = await this.fetchFn(params.endpoint, {
+          method: "POST",
+          redirect: "error",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${params.wakeToken}`,
+          },
+          body,
+          signal: controller.signal,
+        });
+        res = { ok: fetchRes.ok, status: fetchRes.status };
+      } else {
+        res = await sendPinnedWakeHttpRequest({
+          endpoint: params.endpoint,
+          wakeToken: params.wakeToken,
+          body,
+          signal: controller.signal,
+          pinnedAddress,
+        });
+      }
+
+      if (!res.ok) {
+        process.stderr.write(
+          `[hitl-channel] P2P blind wake skipped/failed (hash=${hashPrefix}, event=${params.eventType}, status=${res.status})\n`,
+        );
+      }
+    } catch (err) {
+      const reason = controller.signal.aborted ? controller.signal.reason : err;
+      const status = reason instanceof Error ? reason.name : "error";
+      if (controller.signal.aborted && status !== "TimeoutError") {
+        // Intentional revocation / close abort — drop silently.
+        return;
+      }
+      process.stderr.write(
+        `[hitl-channel] P2P blind wake skipped/failed (hash=${hashPrefix}, event=${params.eventType}, status=${status})\n`,
+      );
+    } finally {
+      clearTimeout(timeoutTimer);
+      const set = this.activeWakeControllers.get(params.channelId);
+      if (set) {
+        set.delete(controller);
+        if (set.size === 0) {
+          this.activeWakeControllers.delete(params.channelId);
+        }
+      }
+    }
+  }
+
   // ─── Lifecycle ────────────────────────────────────────────────────────────
 
   close(): void {
     this.closed = true;
+    this.abortActiveWakes();
     this.clearChannelTurnWatchdog();
     this.activeChannelTurn = null;
     this.p2pContextByMessageId.clear();
+    this.lastWakeByChannel.clear();
     if (this.retryTimer) {
       clearInterval(this.retryTimer);
       this.retryTimer = null;

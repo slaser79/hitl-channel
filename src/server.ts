@@ -146,6 +146,7 @@ if (process.env.BUN_ENV !== "test" && process.env.NODE_ENV !== "test") {
     peerOrchestration: false,
     concurrentSessions: false,
     p2pChannels: p2pOwner.isHealthy(),
+    p2pWakePush: p2pOwner.isHealthy(),
   };
 
   // Start mDNS advertising

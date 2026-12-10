@@ -109,6 +109,7 @@ export interface InstanceCapabilities {
   concurrentSessions?: boolean;
   midTurnSteering?: boolean;
   p2pChannels?: boolean;
+  p2pWakePush?: boolean;
 }
 
 export interface ServerHelloFrame {
@@ -560,6 +561,11 @@ export interface P2pChannelMember {
   role_or_description?: string | null;
 }
 
+export type P2pWakeEventType =
+  | "approval_needed"
+  | "thread_complete"
+  | "action_needed";
+
 export interface P2pChannelManifestFrame {
   type: "p2p_channel_manifest";
   channel_id: string;
@@ -572,6 +578,10 @@ export interface P2pChannelManifestFrame {
   turn_depth_limit: number;
   channel_p2p_key: string;
   members: P2pChannelMember[];
+  wake_enabled?: boolean;
+  wake_endpoint?: string | null;
+  wake_token?: string | null;
+  channel_id_hash?: string | null;
 }
 
 export interface P2pChannelManifestAckFrame {

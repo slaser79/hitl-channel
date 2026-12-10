@@ -226,6 +226,7 @@ describe("SPEC-HITL-APP-10831 Phase 2 AV5 & AV6: models, session_set_model, comm
       peerOrchestration: false,
       concurrentSessions: false,
       p2pChannels: true,
+      p2pWakePush: true,
     });
 
     const bridge = startHttpBridge({ notification: async () => {} } as unknown as Server, {
@@ -244,6 +245,7 @@ describe("SPEC-HITL-APP-10831 Phase 2 AV5 & AV6: models, session_set_model, comm
       peerOrchestration: false,
       concurrentSessions: false,
       p2pChannels: false,
+      p2pWakePush: false,
     });
 
     const daemon = await startDaemon({
@@ -269,6 +271,7 @@ describe("SPEC-HITL-APP-10831 Phase 2 AV5 & AV6: models, session_set_model, comm
       concurrentSessions: true,
       midTurnSteering: true,
       p2pChannels: true,
+      p2pWakePush: true,
     });
   });
 

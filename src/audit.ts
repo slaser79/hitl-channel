@@ -150,6 +150,33 @@ export function summariseAttachments(
   return { count: attachments.length, bytes };
 }
 
+const SENSITIVE_AUDIT_KEYS = new Set([
+  "wake_token",
+  "wake_endpoint",
+  "channel_p2p_key",
+  "prev_p2p_key",
+]);
+
+const WAKE_TOKEN_VALUE_RE = /p2p_wk_[A-Za-z0-9_-]+/g;
+
+function sanitizeAuditValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return value.replace(WAKE_TOKEN_VALUE_RE, "[REDACTED]");
+  }
+  if (Array.isArray(value)) {
+    return value.map(sanitizeAuditValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_AUDIT_KEYS.has(k)) continue;
+      out[k] = sanitizeAuditValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 /**
  * Append one event line. Errors are swallowed and logged to stderr — audit
  * IO must never block the WS path.
@@ -158,7 +185,7 @@ export async function appendAudit(event: AuditEvent): Promise<void> {
   const path = currentAuditFile();
   try {
     await mkdir(dirname(path), { recursive: true });
-    const line = JSON.stringify(event) + "\n";
+    const line = JSON.stringify(sanitizeAuditValue(event)) + "\n";
     await appendFile(path, line, { encoding: "utf8" });
   } catch (err) {
     process.stderr.write(
@@ -191,7 +218,7 @@ export async function appendBufferDrainAudit(line: BufferDrainAuditLine): Promis
   const path = currentAuditFile();
   try {
     await mkdir(dirname(path), { recursive: true });
-    const raw = JSON.stringify(line) + "\n";
+    const raw = JSON.stringify(sanitizeAuditValue(line)) + "\n";
     await appendFile(path, raw, { encoding: "utf8" });
   } catch (err) {
     process.stderr.write(
