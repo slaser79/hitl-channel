@@ -1,13 +1,24 @@
 import { basename, join, resolve } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { sendChannelNotification } from "./notification.js";
-import { ChoicesPayload, HitlAttachment, HitlMessage, HitlWebSocket, HitlWebSocketData, InstanceCapabilities, ReplyPayload, ToolStepSummary } from "./types.js";
+import { ChoicesPayload, HitlAttachment, HitlMessage, HitlWebSocket, HitlWebSocketData, HostRunEventOption, InstanceCapabilities, P2pChannelManifestFrame, QuestionAnswer, QuestionSpec, ReplyPayload, ToolStepSummary } from "./types.js";
 import { createPairingRequest, consumePairingCode, validatePairingCode } from "./pairing.js";
 import { addToAllowlist, isTokenAllowed, hashToken } from "./allowlist.js";
-import { getIdentity } from "./identity.js";
+import { getIdentity, resolveAdvertisedPeerUrl } from "./identity.js";
 import { FrameCorrelator } from "./correlator.js";
 import { appendAudit, appendBufferDrainAudit, sha256Hex, stableStringify, summariseAttachments, type BufferDrainAuditLine } from "./audit.js";
 import { ReplyBuffer } from "./reply_buffer.js";
+import {
+  MAX_P2P_PAYLOAD_BYTES,
+  P2P_HEADER_CHANNEL,
+  P2P_HEADER_SIGNATURE,
+  P2pHttpError,
+  P2pStoreUnavailableError,
+  type P2pRunEventKind,
+  type P2pThreadOwner,
+  type P2pVerifiedRequest,
+  readBoundedBody,
+} from "./p2p_thread_owner.js";
 
 export const clients = new Set<HitlWebSocket>();
 
@@ -905,6 +916,9 @@ const INTERACTIVE_CONTROL_FRAMES = new Set([
   "host_run_start",
   "host_run_message",
   "host_run_cancel",
+  "p2p_post_message",
+  "p2p_stop_thread",
+  "p2p_resolve_approval",
 ]);
 
 function touchClientInteraction(tokenHash: string, nowIso: string): void {
@@ -926,6 +940,15 @@ export interface InboundHandlers {
 
 export type { InstanceCapabilities };
 
+export type P2pPeerHandler = (
+  payload: Record<string, unknown>,
+  verified: P2pVerifiedRequest,
+) =>
+  | Promise<Response | Record<string, unknown> | void>
+  | Response
+  | Record<string, unknown>
+  | void;
+
 export interface HttpBridgeOptions {
   port?: number;
   mode?: "channel" | "daemon";
@@ -937,6 +960,14 @@ export interface HttpBridgeOptions {
    * When omitted (isolated unit tests), resets `replyBuffer` in memory.
    */
   replyOutboxInstanceId?: string;
+  /** Optional explicit advertised peer URL override (defaults to resolveAdvertisedPeerUrl). */
+  peerUrl?: string | null;
+  /** Optional SPEC-HITL-APP-10848 SQLite-WAL Thread Owner instance. */
+  p2pOwner?: P2pThreadOwner | null;
+  /** Optional peer execution hooks for `/p2p/peers/*` routes. */
+  onP2pPeerRunStart?: P2pPeerHandler;
+  onP2pPeerRunMessage?: P2pPeerHandler;
+  onP2pPeerRunCancel?: P2pPeerHandler;
 }
 
 export interface NormalizedInbound {
@@ -1146,6 +1177,68 @@ function evictChannelSettledChoice(
   }
 }
 
+const VALID_P2P_RUN_EVENT_KINDS = new Set<P2pRunEventKind>([
+  "started",
+  "delta",
+  "stream_delta",
+  "agent_message",
+  "tool_progress",
+  "permission_request",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+function p2pJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function p2pErrorResponse(err: unknown): Response {
+  if (err instanceof P2pStoreUnavailableError) {
+    return p2pJsonResponse(
+      { error: "p2p_store_unavailable", message: err.message },
+      503,
+    );
+  }
+  if (err instanceof P2pHttpError) {
+    return p2pJsonResponse(
+      { error: err.code, message: err.message, ...(err.details ?? {}) },
+      err.status,
+    );
+  }
+  return p2pJsonResponse(
+    {
+      error: "internal_error",
+      message: err instanceof Error ? err.message : "unknown error",
+    },
+    500,
+  );
+}
+
+function parseP2pJsonBody(text: string): Record<string, unknown> {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new P2pHttpError(400, "invalid_json", "Invalid JSON body");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new P2pHttpError(400, "invalid_json", "Expected JSON object body");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : undefined;
+}
+
 export function startHttpBridge(
   target: Server | InboundHandlers,
   opts?: HttpBridgeOptions,
@@ -1177,7 +1270,28 @@ export function startHttpBridge(
     ...(opts?.capabilities?.midTurnSteering !== undefined
       ? { midTurnSteering: opts.capabilities.midTurnSteering }
       : {}),
+    p2pChannels: opts?.capabilities?.p2pChannels ?? true,
   };
+  const p2pOwner = opts?.p2pOwner ?? null;
+  let boundServerPort = port;
+  const resolveEffectivePeerUrl = (effectivePort: number): string | null => {
+    if (opts?.peerUrl !== undefined) {
+      return opts.peerUrl;
+    }
+    const ownerUrl = p2pOwner?.getPeerUrl();
+    if (ownerUrl) {
+      return ownerUrl;
+    }
+    return resolveAdvertisedPeerUrl(effectivePort);
+  };
+  const unsubscribeP2pEvents = p2pOwner
+    ? p2pOwner.onThreadEvent((frame) => {
+        broadcastToCapable(
+          "p2p_channels",
+          frame as unknown as Record<string, unknown>,
+        );
+      })
+    : null;
   const handlers: InboundHandlers = isDaemon
     ? target
     : {
@@ -1221,18 +1335,19 @@ export function startHttpBridge(
       };
 
   process.stderr.write(`[hitl-channel] Starting HTTP bridge on http://0.0.0.0:${port}\n`);
-  return Bun.serve<HitlWebSocketData>({
+  const bunServer = Bun.serve<HitlWebSocketData>({
     port: port,
     hostname: "0.0.0.0",
     async fetch(req, server) {
       const url = new URL(req.url);
+      const effectivePort = server.port ?? port;
 
       // Health endpoint (no auth required)
       if (url.pathname === "/health") {
         return new Response(
           JSON.stringify({
             status: "ok",
-            port: server.port ?? port,
+            port: effectivePort,
             clients: clients.size,
           }),
           { headers: { "content-type": "application/json" } }
@@ -1251,10 +1366,334 @@ export function startHttpBridge(
               mode,
               harness,
               capabilities,
+              peerUrl: resolveEffectivePeerUrl(effectivePort),
             }),
             { headers: { "content-type": "application/json" } }
           );
         })();
+      }
+
+      // SPEC-HITL-APP-10848 — P2P Thread-Owner & Peer HTTP routes
+      // Placed before Bearer-only auth because peer routes authenticate via
+      // HMAC-SHA256 while phone routes authenticate via paired Bearer token.
+      if (url.pathname.startsWith("/p2p/")) {
+        try {
+          const isBodyMethod =
+            req.method === "POST" ||
+            req.method === "PUT" ||
+            req.method === "PATCH";
+          // Enforce streaming 2 MiB cap BEFORE hashing, HMAC, or JSON.parse.
+          const { rawBytes, text } = isBodyMethod
+            ? await readBoundedBody(req, MAX_P2P_PAYLOAD_BYTES)
+            : { rawBytes: new Uint8Array(0), text: "" };
+
+          // 1. Peer execution routes: /p2p/peers/{run_start,run_message,run_cancel}
+          if (url.pathname.startsWith("/p2p/peers/")) {
+            if (req.method !== "POST") {
+              return p2pJsonResponse({ error: "method_not_allowed" }, 405);
+            }
+            if (!p2pOwner || !p2pOwner.isHealthy()) {
+              throw new P2pStoreUnavailableError();
+            }
+            const verified = p2pOwner.verifyP2pRequest({
+              method: req.method,
+              pathAndQuery: `${url.pathname}${url.search}`,
+              headers: req.headers,
+              rawBodyBytes: rawBytes,
+            });
+            const body = parseP2pJsonBody(text);
+
+            let handler: P2pPeerHandler | undefined;
+            let defaultStatus = 200;
+            if (url.pathname === "/p2p/peers/run_start") {
+              handler = opts?.onP2pPeerRunStart;
+              defaultStatus = 202;
+            } else if (url.pathname === "/p2p/peers/run_message") {
+              handler = opts?.onP2pPeerRunMessage;
+            } else if (url.pathname === "/p2p/peers/run_cancel") {
+              handler = opts?.onP2pPeerRunCancel;
+            } else {
+              return p2pJsonResponse({ error: "not_found" }, 404);
+            }
+
+            if (!handler) {
+              return p2pJsonResponse(
+                { error: "p2p_peer_handler_unavailable" },
+                501,
+              );
+            }
+
+            const result = await handler(body, verified);
+            if (result instanceof Response) {
+              return result;
+            }
+            return p2pJsonResponse(
+              result ?? {
+                accepted: true,
+                ...(typeof body.run_id === "string"
+                  ? { run_id: body.run_id }
+                  : {}),
+              },
+              defaultStatus,
+            );
+          }
+
+          // 2. Channel routes: /p2p/channels/:id/*
+          const channelMatch = /^\/p2p\/channels\/([^/]+)(\/.*)$/.exec(
+            url.pathname,
+          );
+          if (channelMatch) {
+            const channelId = decodeURIComponent(channelMatch[1]!);
+            const subpath = channelMatch[2]!;
+
+            if (!p2pOwner || !p2pOwner.isHealthy()) {
+              throw new P2pStoreUnavailableError();
+            }
+
+            const hasP2pHeaders =
+              req.headers.has(P2P_HEADER_SIGNATURE) ||
+              req.headers.has(P2P_HEADER_CHANNEL);
+            let verifiedPeer: P2pVerifiedRequest | null = null;
+            let isPhoneCaller = false;
+
+            if (hasP2pHeaders) {
+              verifiedPeer = p2pOwner.verifyP2pRequest({
+                method: req.method,
+                pathAndQuery: `${url.pathname}${url.search}`,
+                headers: req.headers,
+                rawBodyBytes: rawBytes,
+                expectedChannelId: channelId,
+              });
+            } else {
+              const phoneAuth = await isAuthenticated(req, url);
+              if (!phoneAuth.valid) {
+                return p2pJsonResponse(
+                  { error: "unauthorized", reason: phoneAuth.reason },
+                  401,
+                );
+              }
+              isPhoneCaller = true;
+            }
+
+            // POST /p2p/channels/:id/messages
+            if (req.method === "POST" && subpath === "/messages") {
+              const body = parseP2pJsonBody(text);
+              const senderAgentId = verifiedPeer
+                ? verifiedPeer.senderAgentId
+                : "user";
+              const res = p2pOwner.postMessage({
+                channelId,
+                eventId: optionalString(body.event_id),
+                threadId: optionalString(body.thread_id) ?? null,
+                senderAgentId,
+                role: verifiedPeer ? "assistant" : "user",
+                content: typeof body.content === "string" ? body.content : "",
+                attachments: Array.isArray(body.attachments)
+                  ? (body.attachments as HitlAttachment[])
+                  : undefined,
+                settlingRunId: verifiedPeer
+                  ? (optionalString(body.settling_run_id) ?? null)
+                  : null,
+                threadTitle: optionalString(body.thread_title) ?? null,
+              });
+              return p2pJsonResponse(res, 200);
+            }
+
+            // GET /p2p/channels/:id/state
+            if (req.method === "GET" && subpath === "/state") {
+              const state = p2pOwner.getChannelState(channelId);
+              return p2pJsonResponse(state, 200);
+            }
+
+            // GET /p2p/channels/:id/threads/sync
+            if (req.method === "GET" && subpath === "/threads/sync") {
+              let cursors: Record<string, number> | undefined;
+              const rawCursors = url.searchParams.get("cursors");
+              if (rawCursors && rawCursors.trim().length > 0) {
+                let parsed: unknown;
+                try {
+                  parsed = JSON.parse(rawCursors);
+                } catch {
+                  throw new P2pHttpError(
+                    400,
+                    "invalid_cursors",
+                    "Query parameter 'cursors' must be valid JSON",
+                  );
+                }
+                if (
+                  !parsed ||
+                  typeof parsed !== "object" ||
+                  Array.isArray(parsed)
+                ) {
+                  throw new P2pHttpError(
+                    400,
+                    "invalid_cursors",
+                    "Query parameter 'cursors' must be a JSON object",
+                  );
+                }
+                cursors = {};
+                for (const [k, v] of Object.entries(
+                  parsed as Record<string, unknown>,
+                )) {
+                  const n = Number(v);
+                  if (Number.isFinite(n) && n >= 0) {
+                    cursors[k] = Math.floor(n);
+                  }
+                }
+              }
+              const rawLimit = url.searchParams.get("limit");
+              const limit =
+                rawLimit !== null && rawLimit.trim().length > 0
+                  ? Number(rawLimit)
+                  : undefined;
+              const synced = p2pOwner.syncThreads(channelId, {
+                cursors,
+                limit,
+              });
+              return p2pJsonResponse(synced, 200);
+            }
+
+            // POST /p2p/channels/:id/threads/:tid/stop
+            const stopMatch = /^\/threads\/([^/]+)\/stop$/.exec(subpath);
+            if (req.method === "POST" && stopMatch) {
+              const threadId = decodeURIComponent(stopMatch[1]!);
+              const body = parseP2pJsonBody(text);
+              const stopped = p2pOwner.stopThread({
+                channelId,
+                threadId,
+                eventId: optionalString(body.event_id),
+                reason: optionalString(body.reason) ?? null,
+              });
+              return p2pJsonResponse(stopped, 200);
+            }
+
+            // POST /p2p/channels/:id/stop (channel-wide stop when thread_id omitted)
+            if (req.method === "POST" && subpath === "/stop") {
+              const body = parseP2pJsonBody(text);
+              const stopped = p2pOwner.stopThread({
+                channelId,
+                threadId: optionalString(body.thread_id) ?? null,
+                eventId: optionalString(body.event_id),
+                reason: optionalString(body.reason) ?? null,
+              });
+              return p2pJsonResponse(stopped, 200);
+            }
+
+            // POST /p2p/channels/:id/approvals/:approvalId/resolve (phone-only)
+            const resolveMatch = /^\/approvals\/([^/]+)\/resolve$/.exec(
+              subpath,
+            );
+            if (req.method === "POST" && resolveMatch) {
+              if (!isPhoneCaller) {
+                throw new P2pHttpError(
+                  403,
+                  "phone_auth_required",
+                  "Only paired phone clients may resolve human approvals",
+                );
+              }
+              const approvalId = decodeURIComponent(resolveMatch[1]!);
+              const body = parseP2pJsonBody(text);
+              const resolved = p2pOwner.resolveApproval({
+                channelId,
+                approvalId,
+                eventId: optionalString(body.event_id),
+                optionId:
+                  typeof body.option_id === "string" ? body.option_id : null,
+                answers: Array.isArray(body.answers)
+                  ? (body.answers as QuestionAnswer[])
+                  : undefined,
+                cancelled: body.cancelled === true,
+              });
+              return p2pJsonResponse(resolved, 200);
+            }
+
+            // POST /p2p/channels/:id/runs/:runId/events
+            const eventsMatch = /^\/runs\/([^/]+)\/events$/.exec(subpath);
+            if (req.method === "POST" && eventsMatch) {
+              const runId = decodeURIComponent(eventsMatch[1]!);
+              const body = parseP2pJsonBody(text);
+              const rawKind = body.kind;
+              if (
+                typeof rawKind !== "string" ||
+                !VALID_P2P_RUN_EVENT_KINDS.has(rawKind as P2pRunEventKind)
+              ) {
+                throw new P2pHttpError(
+                  400,
+                  "invalid_event_kind",
+                  `Unsupported run event kind "${String(rawKind)}"`,
+                );
+              }
+              const recorded = p2pOwner.recordRunEvent({
+                channelId,
+                runId,
+                eventId: optionalString(body.event_id),
+                kind: rawKind as P2pRunEventKind,
+                stopGeneration:
+                  typeof body.stop_generation === "number"
+                    ? body.stop_generation
+                    : undefined,
+                verifiedSenderAgentId: verifiedPeer
+                  ? verifiedPeer.senderAgentId
+                  : null,
+                acpSessionId: optionalString(body.acp_session_id) ?? null,
+                content:
+                  typeof body.content === "string" ? body.content : undefined,
+                output:
+                  typeof body.output === "string" ? body.output : undefined,
+                text: typeof body.text === "string" ? body.text : undefined,
+                attachments: Array.isArray(body.attachments)
+                  ? (body.attachments as HitlAttachment[])
+                  : undefined,
+                toolCalls: Array.isArray(body.tool_calls)
+                  ? (body.tool_calls as Record<string, unknown>[])
+                  : undefined,
+                toolResponses: Array.isArray(body.tool_responses)
+                  ? (body.tool_responses as Record<string, unknown>[])
+                  : undefined,
+                activityState:
+                  body.activity_state &&
+                  typeof body.activity_state === "object" &&
+                  !Array.isArray(body.activity_state)
+                    ? (body.activity_state as Record<string, unknown>)
+                    : undefined,
+                error: typeof body.error === "string" ? body.error : undefined,
+                reason:
+                  typeof body.reason === "string" ? body.reason : undefined,
+                approvalId: optionalString(body.approval_id),
+                choicesId: optionalString(body.choices_id) ?? null,
+                toolName: optionalString(body.tool_name) ?? null,
+                prompt:
+                  typeof body.prompt === "string" ? body.prompt : undefined,
+                options: Array.isArray(body.options)
+                  ? (body.options as HostRunEventOption[])
+                  : undefined,
+                questions: Array.isArray(body.questions)
+                  ? (body.questions as QuestionSpec[])
+                  : undefined,
+              });
+              return p2pJsonResponse(recorded, 200);
+            }
+
+            // POST /p2p/channels/:id/runs/:runId/claim (phone-only)
+            const claimMatch = /^\/runs\/([^/]+)\/claim$/.exec(subpath);
+            if (req.method === "POST" && claimMatch) {
+              if (!isPhoneCaller) {
+                throw new P2pHttpError(
+                  403,
+                  "phone_auth_required",
+                  "Only paired phone clients may claim phone-local hops",
+                );
+              }
+              const runId = decodeURIComponent(claimMatch[1]!);
+              const claimed = p2pOwner.claimPhoneHop({ channelId, runId });
+              return p2pJsonResponse(claimed, 200);
+            }
+          }
+
+          return p2pJsonResponse({ error: "not_found" }, 404);
+        } catch (err) {
+          return p2pErrorResponse(err);
+        }
       }
 
       // Pairing request endpoint - POST /pair/request
@@ -1533,11 +1972,192 @@ export function startHttpBridge(
                 (f): f is string => typeof f === "string" && f.length > 0,
               ),
             );
+            // SPEC-HITL-APP-10848 §4.1.4 #3 — emit server-to-client `hello`
+            // frame carrying mode, harness, capabilities, and reachable peer_url
+            // to clients advertising `p2p_channels` (preserving legacy isolation).
+            if (typedWs.data.features.has("p2p_channels")) {
+              sendControlToClient(typedWs, {
+                type: "hello",
+                mode,
+                harness,
+                capabilities,
+                peer_url: resolveEffectivePeerUrl(boundServerPort),
+              });
+            }
             if (handlers.onClientHello) {
               void Promise.resolve(handlers.onClientHello(typedWs)).catch((err) => {
                 process.stderr.write(
                   `[hitl-channel] onClientHello failed: ${err instanceof Error ? err.message : err}\n`,
                 );
+              });
+            }
+            return;
+          }
+          // SPEC-HITL-APP-10848 — P2P channel WS control frames (never fall
+          // through to chat notifications and never log `channel_p2p_key`).
+          if (
+            frameType === "p2p_channel_manifest" ||
+            frameType === "p2p_channel_manifest_revoke" ||
+            frameType === "p2p_post_message" ||
+            frameType === "p2p_stop_thread" ||
+            frameType === "p2p_resolve_approval"
+          ) {
+            if (INTERACTIVE_CONTROL_FRAMES.has(frameType)) {
+              typedWs.data.lastInteractionAt = nowIso;
+            }
+            const requestId = optionalString(data.request_id);
+            const sendP2pFrame = (payload: Record<string, unknown>) => {
+              if (typedWs.readyState === 1) {
+                wsSendAccepted(typedWs, JSON.stringify(payload));
+              }
+            };
+            try {
+              if (!p2pOwner || !p2pOwner.isHealthy()) {
+                throw new P2pStoreUnavailableError();
+              }
+              if (frameType === "p2p_channel_manifest") {
+                const ack = p2pOwner.upsertManifest(
+                  data as unknown as P2pChannelManifestFrame,
+                );
+                sendP2pFrame({
+                  type: "p2p_channel_manifest_ack",
+                  channel_id: ack.channel_id,
+                  manifest_version: ack.manifest_version,
+                  peer_url:
+                    ack.peer_url ?? resolveEffectivePeerUrl(boundServerPort),
+                  instance_id: ack.instance_id,
+                  ...(requestId ? { request_id: requestId } : {}),
+                });
+                return;
+              }
+              if (frameType === "p2p_channel_manifest_revoke") {
+                const channelId = optionalString(data.channel_id);
+                if (!channelId) {
+                  throw new P2pHttpError(
+                    400,
+                    "invalid_request",
+                    "Missing channel_id",
+                  );
+                }
+                const revoked = p2pOwner.revokeManifest(
+                  channelId,
+                  typeof data.manifest_version === "number"
+                    ? data.manifest_version
+                    : undefined,
+                );
+                sendP2pFrame({
+                  type: "p2p_channel_manifest_revoke_ack",
+                  ...revoked,
+                  ...(requestId ? { request_id: requestId } : {}),
+                });
+                return;
+              }
+              if (frameType === "p2p_post_message") {
+                const channelId = optionalString(data.channel_id);
+                if (!channelId) {
+                  throw new P2pHttpError(
+                    400,
+                    "invalid_request",
+                    "Missing channel_id",
+                  );
+                }
+                const res = p2pOwner.postMessage({
+                  channelId,
+                  eventId: optionalString(data.event_id),
+                  threadId: optionalString(data.thread_id) ?? null,
+                  senderAgentId: "user",
+                  role: "user",
+                  content:
+                    typeof data.content === "string"
+                      ? data.content
+                      : typeof data.message === "string"
+                        ? data.message
+                        : "",
+                  attachments: Array.isArray(data.attachments)
+                    ? (data.attachments as HitlAttachment[])
+                    : undefined,
+                  threadTitle: optionalString(data.thread_title) ?? null,
+                });
+                sendP2pFrame({
+                  type: "p2p_post_message_ack",
+                  ...res,
+                  ...(requestId ? { request_id: requestId } : {}),
+                });
+                return;
+              }
+              if (frameType === "p2p_stop_thread") {
+                const channelId = optionalString(data.channel_id);
+                if (!channelId) {
+                  throw new P2pHttpError(
+                    400,
+                    "invalid_request",
+                    "Missing channel_id",
+                  );
+                }
+                const res = p2pOwner.stopThread({
+                  channelId,
+                  threadId: optionalString(data.thread_id) ?? null,
+                  eventId: optionalString(data.event_id),
+                  reason: optionalString(data.reason) ?? null,
+                });
+                sendP2pFrame({
+                  type: "p2p_stop_thread_ack",
+                  ...res,
+                  ...(requestId ? { request_id: requestId } : {}),
+                });
+                return;
+              }
+              if (frameType === "p2p_resolve_approval") {
+                const channelId = optionalString(data.channel_id);
+                const approvalId = optionalString(data.approval_id);
+                if (!channelId || !approvalId) {
+                  throw new P2pHttpError(
+                    400,
+                    "invalid_request",
+                    "Missing channel_id or approval_id",
+                  );
+                }
+                const res = p2pOwner.resolveApproval({
+                  channelId,
+                  approvalId,
+                  eventId: optionalString(data.event_id),
+                  optionId:
+                    typeof data.option_id === "string" ? data.option_id : null,
+                  answers: Array.isArray(data.answers)
+                    ? (data.answers as QuestionAnswer[])
+                    : undefined,
+                  cancelled: data.cancelled === true,
+                });
+                sendP2pFrame({
+                  type: "p2p_resolve_approval_ack",
+                  ...res,
+                  ...(requestId ? { request_id: requestId } : {}),
+                });
+                return;
+              }
+            } catch (err) {
+              const status =
+                err instanceof P2pStoreUnavailableError
+                  ? 503
+                  : err instanceof P2pHttpError
+                    ? err.status
+                    : 500;
+              const code =
+                err instanceof P2pStoreUnavailableError
+                  ? "p2p_store_unavailable"
+                  : err instanceof P2pHttpError
+                    ? err.code
+                    : "internal_error";
+              sendP2pFrame({
+                type: "p2p_error",
+                action: frameType,
+                status,
+                error: code,
+                message: err instanceof Error ? err.message : String(err),
+                ...(optionalString(data.channel_id)
+                  ? { channel_id: optionalString(data.channel_id) }
+                  : {}),
+                ...(requestId ? { request_id: requestId } : {}),
               });
             }
             return;
@@ -1814,4 +2434,16 @@ export function startHttpBridge(
       },
     },
   });
+
+  boundServerPort = bunServer.port ?? port;
+  if (unsubscribeP2pEvents) {
+    const origStop = bunServer.stop.bind(bunServer);
+    (bunServer as unknown as { stop: typeof bunServer.stop }).stop = (
+      closeActiveConnections?: boolean,
+    ) => {
+      unsubscribeP2pEvents();
+      return origStop(closeActiveConnections);
+    };
+  }
+  return bunServer;
 }

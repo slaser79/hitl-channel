@@ -1055,6 +1055,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
         peerOrchestration?: boolean;
         concurrentSessions?: boolean;
         midTurnSteering?: boolean;
+        p2pChannels?: boolean;
       };
     };
     expect(instJson.capabilities).toEqual({
@@ -1066,6 +1067,7 @@ describe("SPEC-HITL-APP-10827 Milestone 3b AV10: live streaming, tool progress, 
       peerOrchestration: true,
       concurrentSessions: true,
       midTurnSteering: true,
+      p2pChannels: true,
     });
 
     // 2. Connect streaming WS and legacy WS

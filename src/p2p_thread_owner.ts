@@ -1,0 +1,4405 @@
+/**
+ * SPEC-HITL-APP-10848 — Zero-Daemon Peer-to-Peer Thread-Owner Team Channels.
+ *
+ * Sole new source module across both `hitl-channel` and `hitl-app`. Runs inside
+ * existing `daemon.ts` (ACP daemon) and `server.ts` (`claude --channels`)
+ * processes with zero extra daemons, ports, or OS services.
+ *
+ * Responsibilities:
+ * - Per-instance `bun:sqlite` WAL store (`0o600`, `assertTestStatePath`-guarded)
+ *   failing closed with `P2pStoreUnavailableError` (HTTP 503) on any open or
+ *   integrity error — zero silent in-memory fallback.
+ * - Streaming 2 MiB HTTP body reader (`readBoundedBody`) rejecting oversized
+ *   bodies (`413 payload_too_large`) before hashing, HMAC verification, or JSON
+ *   parsing.
+ * - HMAC-SHA256 peer signing & verification (`timingSafeEqual`, 60s skew window,
+ *   120s SQLite WAL nonce replay cache, active-membership check, 60s `prev_p2p_key`
+ *   overlap for remaining members with immediate rejection of removed senders).
+ * - Cross-repo golden-vector pure functions (`parseMentions`, `compileTeamPrompt`,
+ *   `deriveChannelThreadTitle`, `computeP2pSignature`) matching `hitl-app` Dart
+ *   byte-for-byte.
+ * - Atomic Thread Owner state machine: manifest lifecycle, depth & `[SYSTEM LIMIT
+ *   EVENT]`, concurrency cap 4, per-`(thread_id, agent_id)` pair queuing +
+ *   peer-handoff coalescing, single-terminal enforcement, monotonic
+ *   `stop_generation` + cancel tombstones, lossless approval & multi-question
+ *   survey parking, `queued_awaiting_phone` local-hop isolation + claiming,
+ *   paginated `thread_seq` sync, durable `peer_delivery_queue` with exponential
+ *   backoff, and `local_channel_mode_queue` FIFO serialization helpers.
+ */
+
+import { Database } from "bun:sqlite";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { assertTestStatePath, getChannelHome } from "./channel_home.js";
+import type {
+  HitlAttachment,
+  HostRunEventOption,
+  P2pChannelManifestFrame,
+  P2pChannelMember,
+  P2pThreadEventFrame,
+  QuestionAnswer,
+  QuestionSpec,
+} from "./types.js";
+
+// ─── Constants ──────────────────────────────────────────────────────────────
+
+export const MAX_P2P_PAYLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const P2P_HMAC_WINDOW_MS = 60_000;
+export const P2P_NONCE_TTL_MS = 120_000;
+export const P2P_PREV_KEY_GRACE_MS = 60_000;
+export const MAX_CONCURRENT_CHANNEL_THREAD_RUNS = 4;
+export const DEFAULT_P2P_SYNC_LIMIT = 100;
+export const MAX_P2P_SYNC_LIMIT = 500;
+export const DEFAULT_CHANNEL_THREAD_TITLE_MAX_LENGTH = 72;
+export const P2P_RETRY_BACKOFF_SCHEDULE_MS = [2_000, 4_000, 8_000, 30_000] as const;
+
+export const P2P_HEADER_CHANNEL = "x-hitl-p2p-channel";
+export const P2P_HEADER_SENDER = "x-hitl-p2p-sender";
+export const P2P_HEADER_MANIFEST_VERSION = "x-hitl-p2p-manifest-version";
+export const P2P_HEADER_TIMESTAMP = "x-hitl-p2p-timestamp";
+export const P2P_HEADER_NONCE = "x-hitl-p2p-nonce";
+export const P2P_HEADER_SIGNATURE = "x-hitl-p2p-signature";
+
+// ─── Typed Errors ───────────────────────────────────────────────────────────
+
+export class P2pStoreUnavailableError extends Error {
+  readonly status = 503;
+  readonly code = "p2p_store_unavailable";
+
+  constructor(message = "P2P SQLite WAL store is unavailable") {
+    super(message);
+    this.name = "P2pStoreUnavailableError";
+  }
+}
+
+export class P2pHttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    status: number,
+    code: string,
+    message?: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message ?? code);
+    this.name = "P2pHttpError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+// ─── Streaming 2 MiB Body Reader ────────────────────────────────────────────
+
+/**
+ * Reads an HTTP request body incrementally via `req.body.getReader()`,
+ * enforcing `maxBytes` BEFORE hashing, HMAC verification, or JSON parsing.
+ * Throws `P2pHttpError(413, "payload_too_large")` immediately on overflow.
+ */
+export async function readBoundedBody(
+  req: Request,
+  maxBytes: number = MAX_P2P_PAYLOAD_BYTES,
+): Promise<{ rawBytes: Uint8Array; text: string }> {
+  const contentLengthHeader = req.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await req.body?.cancel();
+      } catch {
+        // Ignore stream cancel errors
+      }
+      throw new P2pHttpError(
+        413,
+        "payload_too_large",
+        `Payload exceeds maximum ${maxBytes} bytes`,
+      );
+    }
+  }
+
+  if (!req.body) {
+    return { rawBytes: new Uint8Array(0), text: "" };
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new P2pHttpError(
+          413,
+          "payload_too_large",
+          `Payload exceeds maximum ${maxBytes} bytes`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if already released/cancelled
+    }
+  }
+
+  const rawBytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    rawBytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const text = new TextDecoder().decode(rawBytes);
+  return { rawBytes, text };
+}
+
+// ─── Golden-Vector Pure Functions (Byte-for-Byte Dart Parity) ───────────────
+
+export interface MentionParticipant {
+  id: string;
+  name: string;
+  systemAlias?: string | null;
+}
+
+export interface MentionParseResult {
+  mentionedAgentIds: string[];
+  targetAgentId: string;
+  isDirectMention: boolean;
+  rawMentions: string[];
+}
+
+// Matches packages/hitl_agents/lib/src/domain/mention_parser.dart byte-for-byte.
+const MENTION_REGEX =
+  /(?:^|(?<=[\s`*_~(\[>]))@(?:"([^"]+)"|([a-zA-Z0-9\-](?:[a-zA-Z0-9_\-\.@]*[a-zA-Z0-9\-])?))/gi;
+
+const WHITESPACE_RUN_REGEX = /\s+/g;
+
+export function mentionHandleFor(member: MentionParticipant): string {
+  const alias = member.systemAlias?.trim();
+  if (alias && alias.length > 0) {
+    return alias;
+  }
+  return member.name.trim().replace(WHITESPACE_RUN_REGEX, "");
+}
+
+function findMentionMember(
+  normalizedToken: string,
+  members: readonly MentionParticipant[],
+): MentionParticipant | null {
+  // 1. Match by ID
+  for (const member of members) {
+    if (member.id.toLowerCase() === normalizedToken) {
+      return member;
+    }
+  }
+  // 2. Match by systemAlias (e.g. "coder", "qa", "researcher")
+  for (const member of members) {
+    const alias = member.systemAlias?.trim();
+    if (alias && alias.length > 0 && alias.toLowerCase() === normalizedToken) {
+      return member;
+    }
+  }
+  // 3. Match by exact name
+  for (const member of members) {
+    if (member.name.trim().toLowerCase() === normalizedToken) {
+      return member;
+    }
+  }
+  // 4. Match by space-stripped compact name (e.g. "betapm" for "Beta PM")
+  for (const member of members) {
+    const compactName = member.name
+      .trim()
+      .replace(WHITESPACE_RUN_REGEX, "")
+      .toLowerCase();
+    if (compactName === normalizedToken) {
+      return member;
+    }
+  }
+  // 5. Match by underscore-normalized name (e.g. "beta_pm" for "Beta PM")
+  for (const member of members) {
+    const underscoreName = member.name
+      .trim()
+      .replace(WHITESPACE_RUN_REGEX, "_")
+      .toLowerCase();
+    if (underscoreName === normalizedToken) {
+      return member;
+    }
+  }
+  // 6. Match by hyphen-normalized name (e.g. "beta-pm" for "Beta PM")
+  for (const member of members) {
+    const hyphenName = member.name
+      .trim()
+      .replace(WHITESPACE_RUN_REGEX, "-")
+      .toLowerCase();
+    if (hyphenName === normalizedToken) {
+      return member;
+    }
+  }
+  return null;
+}
+
+export function parseMentions(
+  text: string,
+  opts: {
+    members: readonly MentionParticipant[];
+    leadAgentId?: string | null;
+  },
+): MentionParseResult {
+  const { members, leadAgentId } = opts;
+  const mentionedIds: string[] = [];
+  const rawTokens: string[] = [];
+
+  MENTION_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MENTION_REGEX.exec(text)) !== null) {
+    const token = match[1] ?? match[2];
+    if (!token || token.trim().length === 0) continue;
+
+    const normalizedToken = token.trim().toLowerCase();
+    rawTokens.push(`@${token}`);
+
+    const matchedMember = findMentionMember(normalizedToken, members);
+    if (matchedMember && !mentionedIds.includes(matchedMember.id)) {
+      mentionedIds.push(matchedMember.id);
+    }
+  }
+
+  const isDirect = mentionedIds.length > 0;
+  const fallbackLead =
+    leadAgentId !== undefined && leadAgentId !== null
+      ? leadAgentId
+      : members.length > 0
+        ? members[0]!.id
+        : "";
+  const targetId = isDirect ? mentionedIds[0]! : fallbackLead;
+
+  return {
+    mentionedAgentIds: mentionedIds,
+    targetAgentId: targetId,
+    isDirectMention: isDirect,
+    rawMentions: rawTokens,
+  };
+}
+
+export function stripMentions(text: string): string {
+  return text
+    .replace(MENTION_REGEX, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+export interface ChannelRosterMember {
+  id: string;
+  name: string;
+  systemAlias?: string | null;
+  roleOrDescription?: string | null;
+  isLead?: boolean;
+}
+
+export interface CompileTeamPromptParams {
+  baseAgentSoul: string;
+  channelName: string;
+  roster: readonly ChannelRosterMember[];
+  channelId?: string | null;
+  channelCharter?: string | null;
+  currentThreadId?: string | null;
+  isDepthExceeded?: boolean;
+  turnDepthLimit?: number;
+}
+
+/**
+ * Matches `packages/hitl_squad/lib/src/services/team_prompt_compiler.dart`
+ * and `[SYSTEM LIMIT EVENT]` in `team_channel_orchestrator_service.dart`
+ * byte-for-byte.
+ */
+export function compileTeamPrompt(params: CompileTeamPromptParams): string {
+  const lines: string[] = [];
+
+  // Tier 1: Agent Core Soul
+  lines.push("# TIER 1: AGENT IDENTITY & CORE CAPABILITIES");
+  lines.push(params.baseAgentSoul.trim());
+  lines.push("");
+
+  // Tier 2: Universal Channel Coordination Protocol
+  lines.push("# TIER 2: TEAM CHANNEL COLLABORATION PROTOCOL");
+  lines.push(
+    `You are collaborating as a teammate in the "#${params.channelName}" channel.`,
+  );
+  if (params.channelId && params.channelId.length > 0) {
+    lines.push(`Channel ID: \`${params.channelId}\``);
+  }
+  lines.push("");
+  lines.push("## Channel Teammates & Roster:");
+  if (params.roster.length === 0) {
+    lines.push("(No other members in channel)");
+  } else {
+    lines.push("| Teammate | Mention Handle | Role & Specialty | Assignment |");
+    lines.push("| :--- | :--- | :--- | :--- |");
+    for (const member of params.roster) {
+      const alias = member.systemAlias?.trim();
+      const mentionHandle =
+        alias && alias.length > 0
+          ? `@${alias}`
+          : `@${member.name.trim().replace(/\s+/g, "")}`;
+      const roleTrimmed = member.roleOrDescription?.trim() ?? "";
+      const role =
+        roleTrimmed.length > 0
+          ? roleTrimmed.replace(/\n/g, " ")
+          : "Specialist";
+      const status = member.isLead ? "**Channel Lead**" : "Member";
+      lines.push(
+        `| ${member.name} | ${mentionHandle} | ${role} | ${status} |`,
+      );
+    }
+  }
+  lines.push("");
+  lines.push("## Team Communication Etiquette:");
+  lines.push(
+    "1. **Turn Discipline:** Focus strictly on your assigned task or subtask. Do not generate unprompted banter, generic greetings, or filler acknowledgment turns.",
+  );
+  lines.push(
+    "2. **Peer Handoff Syntax:** When you complete your part of the work and require another specialist to continue or verify, hand off by @mentioning them with explicit deliverables in plain text (never wrap @mention handles in backticks or code spans):",
+  );
+  lines.push(
+    "   @<TeammateHandle> [Action]: <context and clear deliverable expectation>",
+  );
+  lines.push(
+    "   Do not echo @mentions in passive acknowledgments or repeat handoffs already posted in the thread when no new peer action is required.",
+  );
+  lines.push(
+    "3. **Signal Density:** Keep all channel responses concise, structured, and actionable.",
+  );
+  lines.push(
+    "4. **Proactive Posts:** Share updates or handoffs with your channel via " +
+      "`post_channel_message(channel_id, content, thread_id?)` within the " +
+      "channel's autonomous turn limit.",
+  );
+  lines.push("");
+
+  // Tier 3: Channel Charter (if defined)
+  const trimmedCharter = params.channelCharter?.trim() ?? "";
+  if (trimmedCharter.length > 0) {
+    lines.push("# TIER 3: CHANNEL CHARTER & RULES OF ENGAGEMENT");
+    lines.push(
+      `The user has defined specific rules for "#${params.channelName}":`,
+    );
+    lines.push(trimmedCharter);
+    lines.push("");
+  }
+
+  if (params.currentThreadId && params.currentThreadId.length > 0) {
+    lines.push("## Active Task Thread Context");
+    lines.push(`Thread ID: \`${params.currentThreadId}\``);
+    lines.push("");
+  }
+
+  let compiled = lines.join("\n").trim();
+
+  if (params.isDepthExceeded) {
+    const limit = params.turnDepthLimit ?? 4;
+    compiled +=
+      `\n\n[SYSTEM LIMIT EVENT]: Autonomous delegation limit ` +
+      `(${limit} turns) reached for this thread. ` +
+      `Synthesize all findings from your teammates and provide a final deliverable ` +
+      `back to the human user. DO NOT emit further peer @mentions.`;
+  }
+
+  return compiled;
+}
+
+const CHANNEL_THREAD_FENCE_PATTERN = /```[^\n]*\n?[\s\S]*?(?:```|$)/g;
+const CHANNEL_THREAD_LEADING_MENTION_PATTERN =
+  /^(?:@(?:"[^"]+"|[^\s,;]+)\s*[,;:\-–—]?\s*)+/;
+const CHANNEL_THREAD_LEADING_HEADING_PATTERN = /^#{1,6}\s+/;
+const CHANNEL_THREAD_TRAILING_NOISE_PATTERN = /[\s:;\-–—]+$/;
+
+/**
+ * Matches `deriveChannelThreadTitle` in
+ * `packages/hitl_squad/lib/src/application/team_channel_orchestrator_service.dart`
+ * byte-for-byte.
+ */
+export function deriveChannelThreadTitle(
+  rawPrompt: string,
+  maxLength: number = DEFAULT_CHANNEL_THREAD_TITLE_MAX_LENGTH,
+): string {
+  const withoutFences = rawPrompt.replace(CHANNEL_THREAD_FENCE_PATTERN, " ");
+  const collapsed = withoutFences.replace(/\s+/g, " ").trim();
+  if (collapsed.length === 0) return "";
+
+  let cleaned = collapsed
+    .replace(CHANNEL_THREAD_LEADING_MENTION_PATTERN, "")
+    .replace(CHANNEL_THREAD_LEADING_HEADING_PATTERN, "")
+    .replace(CHANNEL_THREAD_TRAILING_NOISE_PATTERN, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length === 0) {
+    cleaned = collapsed;
+  }
+
+  if (cleaned.length <= maxLength) {
+    return cleaned;
+  }
+  const hardCut = maxLength > 1 ? maxLength - 1 : 1;
+  let slice = cleaned.slice(0, hardCut);
+  const lastSpace = slice.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(maxLength * 0.6)) {
+    slice = slice.slice(0, lastSpace);
+  }
+  slice = slice.replace(/[\s,.;:\-–—]+$/, "").trim();
+  if (slice.length === 0) {
+    slice = cleaned.slice(0, hardCut).trim();
+  }
+  return `${slice}…`;
+}
+
+// ─── Canonical HMAC-SHA256 Signing & Verification ───────────────────────────
+
+export interface P2pCanonicalSignInput {
+  key: string;
+  method: string;
+  pathAndQuery: string;
+  timestampMs: number | string;
+  nonce: string;
+  rawBodyBytes: Uint8Array | string;
+}
+
+export function sha256HexBytes(rawBodyBytes: Uint8Array | string): string {
+  const buf =
+    typeof rawBodyBytes === "string"
+      ? Buffer.from(rawBodyBytes, "utf8")
+      : Buffer.from(rawBodyBytes);
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+export function buildP2pCanonicalString(
+  input: Omit<P2pCanonicalSignInput, "key">,
+): string {
+  const method = input.method.toUpperCase();
+  const bodyHash = sha256HexBytes(input.rawBodyBytes);
+  return `${method}\n${input.pathAndQuery}\n${String(input.timestampMs)}\n${input.nonce}\n${bodyHash}`;
+}
+
+export function computeP2pSignature(input: P2pCanonicalSignInput): string {
+  const canonical = buildP2pCanonicalString(input);
+  const digest = createHmac("sha256", Buffer.from(input.key, "utf8"))
+    .update(canonical, "utf8")
+    .digest("hex");
+  return `v1=${digest}`;
+}
+
+export interface SignP2pRequestParams {
+  channelId: string;
+  senderAgentId: string;
+  manifestVersion: number;
+  key: string;
+  method: string;
+  pathAndQuery: string;
+  rawBodyBytes: Uint8Array | string;
+  timestampMs?: number;
+  nonce?: string;
+}
+
+export function signP2pRequest(
+  params: SignP2pRequestParams,
+): Record<string, string> {
+  const timestampMs = params.timestampMs ?? Date.now();
+  const nonce = params.nonce ?? crypto.randomUUID();
+  const signature = computeP2pSignature({
+    key: params.key,
+    method: params.method,
+    pathAndQuery: params.pathAndQuery,
+    timestampMs,
+    nonce,
+    rawBodyBytes: params.rawBodyBytes,
+  });
+  return {
+    "X-HITL-P2P-Channel": params.channelId,
+    "X-HITL-P2P-Sender": params.senderAgentId,
+    "X-HITL-P2P-Manifest-Version": String(params.manifestVersion),
+    "X-HITL-P2P-Timestamp": String(timestampMs),
+    "X-HITL-P2P-Nonce": nonce,
+    "X-HITL-P2P-Signature": signature,
+  };
+}
+
+function timingSafeSignatureMatch(expected: string, actual: string): boolean {
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(actual, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+// ─── Data Types ─────────────────────────────────────────────────────────────
+
+export interface StoredChannelManifest {
+  channel_id: string;
+  manifest_version: number;
+  name: string;
+  description: string | null;
+  charter: string | null;
+  lead_agent_id: string | null;
+  owner_agent_id: string;
+  turn_depth_limit: number;
+  channel_p2p_key: string;
+  prev_p2p_key: string | null;
+  prev_key_expires_at: number | null;
+  members: P2pChannelMember[];
+  updated_at: string;
+}
+
+export interface SanitizedChannelManifestSummary {
+  id: string;
+  channel_id: string;
+  name: string;
+  description: string | null;
+  charter: string | null;
+  p2p_mode: true;
+  lead_agent_id: string | null;
+  owner_agent_id: string;
+  manifest_version: number;
+  turn_depth_limit: number;
+  member_agent_ids: string[];
+  members: P2pChannelMember[];
+  updated_at: string;
+}
+
+export interface P2pVerifiedRequest {
+  channelId: string;
+  senderAgentId: string;
+  manifestVersion: number;
+  timestampMs: number;
+  nonce: string;
+}
+
+export interface PostMessageInput {
+  channelId: string;
+  eventId?: string;
+  threadId?: string | null;
+  senderAgentId: string;
+  role?: "user" | "assistant";
+  content: string;
+  attachments?: HitlAttachment[];
+  settlingRunId?: string | null;
+  threadTitle?: string | null;
+}
+
+export interface PostMessageResult {
+  status: "accepted" | "duplicate";
+  channel_id: string;
+  thread_id: string;
+  thread_title: string;
+  message_id: string;
+  thread_seq: number;
+  stop_generation: number;
+  spawned_run_ids: string[];
+  settled_run_id?: string | null;
+}
+
+export type P2pRunEventKind =
+  | "started"
+  | "delta"
+  | "stream_delta"
+  | "agent_message"
+  | "tool_progress"
+  | "permission_request"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface RecordRunEventInput {
+  channelId: string;
+  runId: string;
+  eventId?: string;
+  kind: P2pRunEventKind;
+  stopGeneration?: number;
+  verifiedSenderAgentId?: string | null;
+  acpSessionId?: string | null;
+  content?: string | null;
+  output?: string | null;
+  text?: string | null;
+  attachments?: HitlAttachment[];
+  toolCalls?: Record<string, unknown>[];
+  toolResponses?: Record<string, unknown>[];
+  activityState?: Record<string, unknown> | null;
+  error?: string | null;
+  reason?: string | null;
+  // Approval / survey fields
+  approvalId?: string;
+  choicesId?: string | null;
+  toolName?: string | null;
+  prompt?: string | null;
+  options?: HostRunEventOption[];
+  questions?: QuestionSpec[];
+}
+
+export interface RecordRunEventResult {
+  status: "accepted" | "duplicate" | "parked";
+  channel_id: string;
+  thread_id: string;
+  run_id: string;
+  thread_seq: number;
+  stop_generation: number;
+  approval_id?: string;
+  spawned_run_ids?: string[];
+}
+
+export interface StopThreadInput {
+  channelId: string;
+  threadId?: string | null;
+  eventId?: string;
+  reason?: string | null;
+}
+
+export interface StopThreadResult {
+  status: "stopped" | "duplicate";
+  channel_id: string;
+  thread_id: string | null;
+  stop_generation: number;
+  stopped_threads: Array<{ thread_id: string; stop_generation: number; thread_seq: number }>;
+  cancelled_run_ids: string[];
+  cancelled_approval_ids: string[];
+}
+
+export interface ResolveApprovalInput {
+  channelId: string;
+  approvalId: string;
+  eventId?: string;
+  optionId?: string | null;
+  answers?: QuestionAnswer[];
+  cancelled?: boolean;
+}
+
+export interface ResolveApprovalResult {
+  status: "resolved" | "duplicate";
+  channel_id: string;
+  thread_id: string;
+  approval_id: string;
+  run_id: string;
+  thread_seq: number;
+  stop_generation: number;
+}
+
+export interface ClaimPhoneHopInput {
+  channelId: string;
+  runId: string;
+}
+
+export interface ClaimPhoneHopResult {
+  status: "claimed";
+  run_id: string;
+  channel_id: string;
+  thread_id: string;
+  thread_title: string;
+  agent_id: string;
+  agent_kind: string;
+  placeholder_message_id: string | null;
+  trigger_message_id: string | null;
+  depth: number;
+  stop_generation: number;
+  system_prompt_override: string | null;
+  prompt: string;
+  thread_seq: number;
+}
+
+export interface LocalChannelModeQueueEntry {
+  queue_id: number;
+  run_id: string;
+  channel_id: string;
+  thread_id: string;
+  stop_generation: number;
+  owner_url: string | null;
+  kind: "turn" | "approval_resume";
+  prompt: string;
+  system_prompt: string | null;
+  status: "queued" | "active" | "completed" | "paused" | "cancelled" | "failed";
+  enqueued_at: string;
+  started_at: string | null;
+}
+
+export interface LocalDispatchCallbacks {
+  onRunStart?(payload: Record<string, unknown>): void | Promise<void>;
+  onRunMessage?(payload: Record<string, unknown>): void | Promise<void>;
+  onRunCancel?(payload: Record<string, unknown>): void | Promise<void>;
+}
+
+export interface P2pThreadOwnerOptions {
+  instanceId: string;
+  dbPath?: string;
+  selfAgentId?: string | null;
+  peerUrl?: string | null;
+  nowMs?: () => number;
+  fetchFn?: typeof fetch;
+  localDispatch?: LocalDispatchCallbacks;
+  retryPollMs?: number;
+  throwOnInitError?: boolean;
+}
+
+interface OutboundDispatchTask {
+  kind: "run_start" | "run_message" | "run_cancel";
+  local: boolean;
+  payload: Record<string, unknown>;
+}
+
+// ─── Helpers ────────────────────────────────────────────────────────────────
+
+export function sanitizeP2pInstanceId(instanceId: string): string {
+  return instanceId.replace(/[^a-zA-Z0-9._-]/g, "_") || "unknown";
+}
+
+export function resolveP2pDbPath(instanceId: string): string {
+  return join(
+    getChannelHome(),
+    `p2p-channels-${sanitizeP2pInstanceId(instanceId)}.db`,
+  );
+}
+
+function getRetryBackoffMs(attempts: number): number {
+  const idx = Math.max(
+    0,
+    Math.min(attempts - 1, P2P_RETRY_BACKOFF_SCHEDULE_MS.length - 1),
+  );
+  return P2P_RETRY_BACKOFF_SCHEDULE_MS[idx]!;
+}
+
+function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function getHeaderCaseInsensitive(
+  headers: Headers | Record<string, string | undefined>,
+  name: string,
+): string | null {
+  if (headers instanceof Headers) {
+    return headers.get(name);
+  }
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower && typeof v === "string") {
+      return v;
+    }
+  }
+  return null;
+}
+
+function isSqliteError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; code?: string; message?: string };
+  if (e.name === "SQLiteError") return true;
+  if (typeof e.code === "string" && e.code.startsWith("SQLITE_")) return true;
+  if (
+    typeof e.message === "string" &&
+    /sqlite|database is not a database|disk i\/o|malformed|closed database/i.test(
+      e.message,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// ─── P2pThreadOwner Class ───────────────────────────────────────────────────
+
+export class P2pThreadOwner {
+  readonly instanceId: string;
+  readonly dbPath: string;
+  private db: Database | null = null;
+  private storeError: P2pStoreUnavailableError | null = null;
+  private selfAgentId: string | null;
+  private peerUrl: string | null;
+  private readonly nowMs: () => number;
+  private readonly fetchFn: typeof fetch;
+  private localDispatch: LocalDispatchCallbacks;
+  private readonly eventListeners = new Set<(event: P2pThreadEventFrame) => void>();
+  private retryTimer: ReturnType<typeof setInterval> | null = null;
+  private activeFlushPromise: Promise<{
+    delivered: number;
+    retried: number;
+    dropped: number;
+  }> | null = null;
+  private closed = false;
+
+  constructor(opts: P2pThreadOwnerOptions) {
+    this.instanceId = opts.instanceId;
+    this.dbPath = opts.dbPath ?? resolveP2pDbPath(opts.instanceId);
+    this.selfAgentId = opts.selfAgentId ?? null;
+    this.peerUrl = opts.peerUrl ?? null;
+    this.nowMs = opts.nowMs ?? (() => Date.now());
+    this.fetchFn = opts.fetchFn ?? globalThis.fetch;
+    this.localDispatch = opts.localDispatch ?? {};
+
+    // Always enforce test-path safety BEFORE touching filesystem (never mask
+    // test-isolation violations as 503 store errors).
+    assertTestStatePath(this.dbPath);
+
+    try {
+      this.openAndMigrate();
+    } catch (err) {
+      this.closeDbQuietly();
+      const message = err instanceof Error ? err.message : String(err);
+      this.storeError = new P2pStoreUnavailableError(
+        `Failed to initialize P2P SQLite store: ${message}`,
+      );
+      if (opts.throwOnInitError) {
+        throw this.storeError;
+      }
+    }
+
+    const retryPollMs = opts.retryPollMs ?? 2_000;
+    if (this.db && retryPollMs > 0) {
+      this.retryTimer = setInterval(() => {
+        void this.flushPeerDeliveryQueue().catch(() => {});
+      }, retryPollMs);
+      if (typeof this.retryTimer.unref === "function") {
+        this.retryTimer.unref();
+      }
+    }
+  }
+
+  private openAndMigrate(): void {
+    mkdirSync(dirname(this.dbPath), { recursive: true });
+    if (!existsSync(this.dbPath)) {
+      const fd = openSync(this.dbPath, "a", 0o600);
+      closeSync(fd);
+    } else {
+      chmodSync(this.dbPath, 0o600);
+    }
+
+    const db = new Database(this.dbPath, { create: true });
+    this.db = db;
+
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = FULL;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+
+    const check = db.query("PRAGMA quick_check;").get() as
+      | { quick_check?: string }
+      | null;
+    if (!check || check.quick_check !== "ok") {
+      throw new Error(
+        `SQLite quick_check failed: ${check?.quick_check ?? "unknown"}`,
+      );
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS channel_manifests (
+        channel_id TEXT PRIMARY KEY,
+        manifest_version INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        charter TEXT,
+        lead_agent_id TEXT,
+        owner_agent_id TEXT NOT NULL,
+        turn_depth_limit INTEGER NOT NULL DEFAULT 4,
+        channel_p2p_key TEXT NOT NULL,
+        prev_p2p_key TEXT,
+        prev_key_expires_at INTEGER,
+        members_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS threads (
+        channel_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        thread_title TEXT NOT NULL DEFAULT '',
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        stop_generation INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (channel_id, thread_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS thread_events (
+        channel_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        thread_seq INTEGER NOT NULL,
+        event_id TEXT NOT NULL UNIQUE,
+        event_type TEXT NOT NULL,
+        is_terminal INTEGER NOT NULL DEFAULT 0,
+        message_id TEXT,
+        run_id TEXT,
+        agent_id TEXT,
+        role TEXT,
+        content TEXT,
+        mentions_json TEXT,
+        attachments_json TEXT,
+        tool_calls_json TEXT,
+        tool_responses_json TEXT,
+        activity_state_json TEXT,
+        status TEXT,
+        error_message TEXT,
+        stop_generation INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (channel_id, thread_id, thread_seq)
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_events_single_terminal
+        ON thread_events(run_id)
+        WHERE is_terminal = 1;
+
+      CREATE TABLE IF NOT EXISTS thread_runs (
+        run_id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        agent_kind TEXT NOT NULL,
+        placeholder_message_id TEXT,
+        trigger_message_id TEXT,
+        depth INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        pause_reason TEXT,
+        stop_generation INTEGER NOT NULL DEFAULT 0,
+        acp_session_id TEXT,
+        host_retry_count INTEGER NOT NULL DEFAULT 0,
+        system_prompt_override TEXT,
+        is_user_initiated INTEGER NOT NULL DEFAULT 0,
+        queued_coalesced_prompt TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_thread_runs_channel_thread_agent
+        ON thread_runs(channel_id, thread_id, agent_id, status);
+
+      CREATE TABLE IF NOT EXISTS pending_approvals (
+        approval_id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        choices_id TEXT,
+        tool_name TEXT,
+        prompt TEXT,
+        options_json TEXT,
+        questions_json TEXT,
+        status TEXT NOT NULL,
+        resolution_json TEXT,
+        stop_generation INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pending_approvals_channel_status
+        ON pending_approvals(channel_id, status);
+
+      CREATE TABLE IF NOT EXISTS processed_events (
+        channel_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (channel_id, event_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS replay_nonces (
+        channel_id TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_id, nonce)
+      );
+
+      CREATE TABLE IF NOT EXISTS peer_delivery_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_id TEXT NOT NULL,
+        target_agent_id TEXT NOT NULL,
+        peer_url TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL,
+        stop_generation INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_peer_delivery_queue_due
+        ON peer_delivery_queue(next_attempt_at);
+
+      CREATE TABLE IF NOT EXISTS local_channel_mode_queue (
+        queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        stop_generation INTEGER NOT NULL DEFAULT 0,
+        owner_url TEXT,
+        kind TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        system_prompt TEXT,
+        status TEXT NOT NULL,
+        enqueued_at TEXT NOT NULL,
+        started_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_local_channel_mode_queue_run_id
+        ON local_channel_mode_queue(run_id);
+    `);
+
+    // Harden file permissions on DB and any WAL/SHM sidecars.
+    chmodSync(this.dbPath, 0o600);
+    for (const suffix of ["-wal", "-shm"]) {
+      const sidecar = `${this.dbPath}${suffix}`;
+      if (existsSync(sidecar)) {
+        try {
+          chmodSync(sidecar, 0o600);
+        } catch {
+          // Best effort on sidecar
+        }
+      }
+    }
+  }
+
+  private closeDbQuietly(): void {
+    if (this.db) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore
+      }
+      this.db = null;
+    }
+  }
+
+  isHealthy(): boolean {
+    return !this.closed && this.db !== null && this.storeError === null;
+  }
+
+  setPeerUrl(peerUrl: string | null): void {
+    this.peerUrl = peerUrl;
+  }
+
+  getPeerUrl(): string | null {
+    return this.peerUrl;
+  }
+
+  setSelfAgentId(agentId: string | null): void {
+    this.selfAgentId = agentId;
+  }
+
+  setLocalDispatch(callbacks: LocalDispatchCallbacks): void {
+    this.localDispatch = callbacks;
+  }
+
+  onThreadEvent(listener: (event: P2pThreadEventFrame) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  private emitThreadEvents(events: P2pThreadEventFrame[]): void {
+    if (events.length === 0 || this.eventListeners.size === 0) return;
+    for (const ev of events) {
+      for (const listener of Array.from(this.eventListeners)) {
+        try {
+          listener(ev);
+        } catch (err) {
+          process.stderr.write(
+            `[hitl-channel] P2P thread event listener error: ${err instanceof Error ? err.message : err}\n`,
+          );
+        }
+      }
+    }
+  }
+
+  requireDb(): Database {
+    if (this.closed) {
+      throw new P2pStoreUnavailableError("P2P SQLite store is closed");
+    }
+    if (this.storeError || !this.db) {
+      throw this.storeError ?? new P2pStoreUnavailableError();
+    }
+    return this.db;
+  }
+
+  private runInImmediateTx<T>(fn: (db: Database) => T): T {
+    const db = this.requireDb();
+    let inTx = false;
+    try {
+      db.exec("BEGIN IMMEDIATE;");
+      inTx = true;
+      const result = fn(db);
+      db.exec("COMMIT;");
+      inTx = false;
+      return result;
+    } catch (err) {
+      if (inTx) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {
+          // Ignore rollback error
+        }
+      }
+      if (err instanceof P2pHttpError || err instanceof P2pStoreUnavailableError) {
+        throw err;
+      }
+      if (isSqliteError(err)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("idx_thread_events_single_terminal")) {
+          throw new P2pHttpError(
+            409,
+            "terminal_already_recorded",
+            "Terminal event already recorded for this run",
+          );
+        }
+        throw new P2pStoreUnavailableError(`SQLite failure: ${msg}`);
+      }
+      throw err;
+    }
+  }
+
+  private loadManifestRow(
+    db: Database,
+    channelId: string,
+  ): StoredChannelManifest | null {
+    const row = db
+      .query(
+        `SELECT channel_id, manifest_version, name, description, charter,
+                lead_agent_id, owner_agent_id, turn_depth_limit,
+                channel_p2p_key, prev_p2p_key, prev_key_expires_at,
+                members_json, updated_at
+         FROM channel_manifests
+         WHERE channel_id = ?`,
+      )
+      .get(channelId) as Record<string, unknown> | null;
+    if (!row) return null;
+    return {
+      channel_id: String(row.channel_id),
+      manifest_version: Number(row.manifest_version),
+      name: String(row.name),
+      description:
+        typeof row.description === "string" ? row.description : null,
+      charter: typeof row.charter === "string" ? row.charter : null,
+      lead_agent_id:
+        typeof row.lead_agent_id === "string" ? row.lead_agent_id : null,
+      owner_agent_id: String(row.owner_agent_id),
+      turn_depth_limit: Number(row.turn_depth_limit ?? 4),
+      channel_p2p_key: String(row.channel_p2p_key),
+      prev_p2p_key:
+        typeof row.prev_p2p_key === "string" ? row.prev_p2p_key : null,
+      prev_key_expires_at:
+        typeof row.prev_key_expires_at === "number"
+          ? row.prev_key_expires_at
+          : null,
+      members: parseJsonSafe<P2pChannelMember[]>(
+        typeof row.members_json === "string" ? row.members_json : "[]",
+        [],
+      ),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  private isSelfMember(member: P2pChannelMember): boolean {
+    if (this.selfAgentId && member.agent_id === this.selfAgentId) return true;
+    if (member.instance_id && member.instance_id === this.instanceId) return true;
+    return false;
+  }
+
+  private resolveSelfAgentIdForManifest(manifest: StoredChannelManifest): string {
+    if (this.selfAgentId) return this.selfAgentId;
+    const matched = manifest.members.find(
+      (m) => m.instance_id && m.instance_id === this.instanceId,
+    );
+    return matched?.agent_id ?? manifest.owner_agent_id;
+  }
+
+  // ─── Manifest Management ──────────────────────────────────────────────────
+
+  upsertManifest(
+    input: Omit<P2pChannelManifestFrame, "type"> & { type?: "p2p_channel_manifest" },
+  ): {
+    channel_id: string;
+    manifest_version: number;
+    peer_url: string | null;
+    instance_id: string;
+  } {
+    if (
+      !input ||
+      typeof input.channel_id !== "string" ||
+      input.channel_id.trim().length === 0 ||
+      typeof input.name !== "string" ||
+      input.name.trim().length === 0 ||
+      typeof input.owner_agent_id !== "string" ||
+      input.owner_agent_id.trim().length === 0 ||
+      typeof input.channel_p2p_key !== "string" ||
+      input.channel_p2p_key.trim().length === 0 ||
+      !Number.isInteger(input.manifest_version) ||
+      input.manifest_version < 1 ||
+      !Array.isArray(input.members) ||
+      input.members.length === 0
+    ) {
+      throw new P2pHttpError(
+        400,
+        "invalid_manifest",
+        "Manifest is missing required fields",
+      );
+    }
+
+    const nowMs = this.nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const channelId = input.channel_id.trim();
+    const turnDepthLimit =
+      typeof input.turn_depth_limit === "number" &&
+      Number.isInteger(input.turn_depth_limit) &&
+      input.turn_depth_limit >= 1
+        ? input.turn_depth_limit
+        : 4;
+
+    return this.runInImmediateTx((db) => {
+      const existing = this.loadManifestRow(db, channelId);
+      if (existing && existing.manifest_version > input.manifest_version) {
+        throw new P2pHttpError(
+          409,
+          "stale_manifest_version",
+          `Manifest version ${input.manifest_version} is older than current ${existing.manifest_version}`,
+          { current_manifest_version: existing.manifest_version },
+        );
+      }
+
+      let prevKey: string | null = null;
+      let prevKeyExpiresAt: number | null = null;
+      if (existing) {
+        if (existing.channel_p2p_key !== input.channel_p2p_key) {
+          // Key rotation: preserve previous key for 60s overlap for remaining members.
+          prevKey = existing.channel_p2p_key;
+          prevKeyExpiresAt = nowMs + P2P_PREV_KEY_GRACE_MS;
+        } else if (
+          existing.prev_p2p_key &&
+          existing.prev_key_expires_at !== null &&
+          existing.prev_key_expires_at > nowMs
+        ) {
+          prevKey = existing.prev_p2p_key;
+          prevKeyExpiresAt = existing.prev_key_expires_at;
+        }
+      }
+
+      db.query(
+        `INSERT INTO channel_manifests (
+           channel_id, manifest_version, name, description, charter,
+           lead_agent_id, owner_agent_id, turn_depth_limit,
+           channel_p2p_key, prev_p2p_key, prev_key_expires_at,
+           members_json, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(channel_id) DO UPDATE SET
+           manifest_version = excluded.manifest_version,
+           name = excluded.name,
+           description = excluded.description,
+           charter = excluded.charter,
+           lead_agent_id = excluded.lead_agent_id,
+           owner_agent_id = excluded.owner_agent_id,
+           turn_depth_limit = excluded.turn_depth_limit,
+           channel_p2p_key = excluded.channel_p2p_key,
+           prev_p2p_key = excluded.prev_p2p_key,
+           prev_key_expires_at = excluded.prev_key_expires_at,
+           members_json = excluded.members_json,
+           updated_at = excluded.updated_at`,
+      ).run(
+        channelId,
+        input.manifest_version,
+        input.name.trim(),
+        input.description ?? null,
+        input.charter ?? null,
+        input.lead_agent_id ?? null,
+        input.owner_agent_id.trim(),
+        turnDepthLimit,
+        input.channel_p2p_key,
+        prevKey,
+        prevKeyExpiresAt,
+        JSON.stringify(input.members),
+        nowIso,
+      );
+
+      return {
+        channel_id: channelId,
+        manifest_version: input.manifest_version,
+        peer_url: this.peerUrl,
+        instance_id: this.instanceId,
+      };
+    });
+  }
+
+  revokeManifest(
+    channelId: string,
+    manifestVersion?: number,
+  ): {
+    revoked: boolean;
+    channel_id: string;
+    manifest_version: number;
+    reason?: string;
+  } {
+    const nowIso = new Date(this.nowMs()).toISOString();
+    return this.runInImmediateTx((db) => {
+      const existing = this.loadManifestRow(db, channelId);
+      if (!existing) {
+        return {
+          revoked: false,
+          channel_id: channelId,
+          manifest_version: manifestVersion ?? 0,
+          reason: "not_found",
+        };
+      }
+      if (
+        typeof manifestVersion === "number" &&
+        existing.manifest_version > manifestVersion
+      ) {
+        return {
+          revoked: false,
+          channel_id: channelId,
+          manifest_version: existing.manifest_version,
+          reason: "newer_manifest_exists",
+        };
+      }
+
+      db.query(`DELETE FROM channel_manifests WHERE channel_id = ?`).run(
+        channelId,
+      );
+      db.query(`DELETE FROM peer_delivery_queue WHERE channel_id = ?`).run(
+        channelId,
+      );
+      db.query(`DELETE FROM replay_nonces WHERE channel_id = ?`).run(channelId);
+      db.query(`DELETE FROM local_channel_mode_queue WHERE channel_id = ?`).run(
+        channelId,
+      );
+      db.query(
+        `UPDATE thread_runs
+         SET status = 'cancelled', pause_reason = 'manifest_revoked', updated_at = ?
+         WHERE channel_id = ? AND status IN ('running', 'queued', 'paused', 'queued_awaiting_phone')`,
+      ).run(nowIso, channelId);
+      db.query(
+        `UPDATE pending_approvals
+         SET status = 'cancelled', resolved_at = ?, resolution_json = ?
+         WHERE channel_id = ? AND status = 'pending'`,
+      ).run(
+        nowIso,
+        JSON.stringify({ cancelled: true, reason: "manifest_revoked" }),
+        channelId,
+      );
+
+      return {
+        revoked: true,
+        channel_id: channelId,
+        manifest_version: manifestVersion ?? existing.manifest_version,
+      };
+    });
+  }
+
+  /**
+   * Returns all locally cached P2P channel manifests WITHOUT secret keys.
+   */
+  listManifests(): SanitizedChannelManifestSummary[] {
+    const db = this.requireDb();
+    try {
+      const rows = db
+        .query(
+          `SELECT channel_id, manifest_version, name, description, charter,
+                  lead_agent_id, owner_agent_id, turn_depth_limit,
+                  members_json, updated_at
+           FROM channel_manifests
+           ORDER BY updated_at DESC, channel_id ASC`,
+        )
+        .all() as Array<Record<string, unknown>>;
+
+      return rows.map((row) => {
+        const members = parseJsonSafe<P2pChannelMember[]>(
+          typeof row.members_json === "string" ? row.members_json : "[]",
+          [],
+        );
+        return {
+          id: String(row.channel_id),
+          channel_id: String(row.channel_id),
+          name: String(row.name),
+          description:
+            typeof row.description === "string" ? row.description : null,
+          charter: typeof row.charter === "string" ? row.charter : null,
+          p2p_mode: true as const,
+          lead_agent_id:
+            typeof row.lead_agent_id === "string" ? row.lead_agent_id : null,
+          owner_agent_id: String(row.owner_agent_id),
+          manifest_version: Number(row.manifest_version),
+          turn_depth_limit: Number(row.turn_depth_limit ?? 4),
+          member_agent_ids: members.map((m) => m.agent_id),
+          members,
+          updated_at: String(row.updated_at),
+        };
+      });
+    } catch (err) {
+      if (isSqliteError(err)) {
+        throw new P2pStoreUnavailableError(
+          `Failed listing manifests: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Internal manifest lookup (includes key material for signing outbound peer
+   * HTTP requests). Never return directly over HTTP/WS/MCP tools!
+   */
+  getManifestInternal(channelId: string): StoredChannelManifest | null {
+    const db = this.requireDb();
+    try {
+      return this.loadManifestRow(db, channelId);
+    } catch (err) {
+      if (isSqliteError(err)) {
+        throw new P2pStoreUnavailableError(
+          `Failed reading manifest: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  // ─── HMAC-SHA256 Request Verification ─────────────────────────────────────
+
+  verifyP2pRequest(input: {
+    method: string;
+    pathAndQuery: string;
+    headers: Headers | Record<string, string | undefined>;
+    rawBodyBytes: Uint8Array | string;
+    expectedChannelId?: string;
+  }): P2pVerifiedRequest {
+    const channelId = getHeaderCaseInsensitive(
+      input.headers,
+      P2P_HEADER_CHANNEL,
+    )?.trim();
+    const senderAgentId = getHeaderCaseInsensitive(
+      input.headers,
+      P2P_HEADER_SENDER,
+    )?.trim();
+    const manifestVersionRaw = getHeaderCaseInsensitive(
+      input.headers,
+      P2P_HEADER_MANIFEST_VERSION,
+    )?.trim();
+    const timestampRaw = getHeaderCaseInsensitive(
+      input.headers,
+      P2P_HEADER_TIMESTAMP,
+    )?.trim();
+    const nonce = getHeaderCaseInsensitive(
+      input.headers,
+      P2P_HEADER_NONCE,
+    )?.trim();
+    const signature = getHeaderCaseInsensitive(
+      input.headers,
+      P2P_HEADER_SIGNATURE,
+    )?.trim();
+
+    if (
+      !channelId ||
+      !senderAgentId ||
+      !manifestVersionRaw ||
+      !timestampRaw ||
+      !nonce ||
+      !signature
+    ) {
+      throw new P2pHttpError(
+        401,
+        "missing_p2p_auth_headers",
+        "Missing required X-HITL-P2P-* authentication headers",
+      );
+    }
+
+    if (input.expectedChannelId && channelId !== input.expectedChannelId) {
+      throw new P2pHttpError(
+        403,
+        "channel_mismatch",
+        "X-HITL-P2P-Channel header does not match route channel_id",
+      );
+    }
+
+    const manifestVersion = Number(manifestVersionRaw);
+    const timestampMs = Number(timestampRaw);
+    if (!Number.isInteger(manifestVersion) || manifestVersion < 1) {
+      throw new P2pHttpError(
+        401,
+        "invalid_manifest_version_header",
+        "Invalid X-HITL-P2P-Manifest-Version header",
+      );
+    }
+    if (!Number.isFinite(timestampMs)) {
+      throw new P2pHttpError(
+        401,
+        "invalid_timestamp",
+        "Invalid X-HITL-P2P-Timestamp header",
+      );
+    }
+
+    const nowMs = this.nowMs();
+    if (Math.abs(nowMs - timestampMs) > P2P_HMAC_WINDOW_MS) {
+      throw new P2pHttpError(
+        401,
+        "timestamp_skew",
+        "Request timestamp outside 60-second replay window",
+      );
+    }
+
+    return this.runInImmediateTx((db) => {
+      const manifest = this.loadManifestRow(db, channelId);
+      if (!manifest) {
+        throw new P2pHttpError(
+          404,
+          "channel_not_found",
+          `Unknown P2P channel "${channelId}"`,
+        );
+      }
+
+      // Active membership check BEFORE prev_p2p_key check: removed senders are
+      // immediately rejected even during the 60s rotation overlap window.
+      const isMember = manifest.members.some(
+        (m) => m.agent_id === senderAgentId,
+      );
+      if (!isMember) {
+        throw new P2pHttpError(
+          403,
+          "non_member",
+          `Sender "${senderAgentId}" is not an active member of channel "${channelId}"`,
+        );
+      }
+
+      if (manifestVersion < manifest.manifest_version - 1) {
+        throw new P2pHttpError(
+          409,
+          "stale_manifest_version",
+          `Manifest version ${manifestVersion} is stale (current ${manifest.manifest_version})`,
+          { current_manifest_version: manifest.manifest_version },
+        );
+      }
+
+      const expectedCurrent = computeP2pSignature({
+        key: manifest.channel_p2p_key,
+        method: input.method,
+        pathAndQuery: input.pathAndQuery,
+        timestampMs: timestampRaw,
+        nonce,
+        rawBodyBytes: input.rawBodyBytes,
+      });
+
+      let sigValid = timingSafeSignatureMatch(expectedCurrent, signature);
+      if (
+        !sigValid &&
+        manifest.prev_p2p_key &&
+        manifest.prev_key_expires_at !== null &&
+        nowMs <= manifest.prev_key_expires_at
+      ) {
+        const expectedPrev = computeP2pSignature({
+          key: manifest.prev_p2p_key,
+          method: input.method,
+          pathAndQuery: input.pathAndQuery,
+          timestampMs: timestampRaw,
+          nonce,
+          rawBodyBytes: input.rawBodyBytes,
+        });
+        sigValid = timingSafeSignatureMatch(expectedPrev, signature);
+      }
+
+      if (!sigValid) {
+        throw new P2pHttpError(
+          401,
+          "invalid_signature",
+          "HMAC-SHA256 signature verification failed",
+        );
+      }
+
+      // Prune expired nonces and atomically record (channel_id, nonce) for 120s.
+      db.query(
+        `DELETE FROM replay_nonces WHERE channel_id = ? AND expires_at <= ?`,
+      ).run(channelId, nowMs);
+
+      const inserted = db
+        .query(
+          `INSERT OR IGNORE INTO replay_nonces (channel_id, nonce, expires_at)
+           VALUES (?, ?, ?)`,
+        )
+        .run(channelId, nonce, nowMs + P2P_NONCE_TTL_MS);
+
+      if (inserted.changes === 0) {
+        throw new P2pHttpError(
+          401,
+          "replay_detected",
+          "Request nonce has already been used",
+        );
+      }
+
+      return {
+        channelId,
+        senderAgentId,
+        manifestVersion,
+        timestampMs,
+        nonce,
+      };
+    });
+  }
+
+  // ─── Thread Event Helpers (Internal Locked) ───────────────────────────────
+
+  private appendThreadEventLocked(
+    db: Database,
+    params: {
+      channelId: string;
+      threadId: string;
+      threadTitle: string;
+      eventId: string;
+      eventType: string;
+      isTerminal?: boolean;
+      messageId?: string | null;
+      runId?: string | null;
+      agentId?: string | null;
+      role?: string | null;
+      content?: string | null;
+      mentions?: string[];
+      attachments?: HitlAttachment[];
+      toolCalls?: Record<string, unknown>[];
+      toolResponses?: Record<string, unknown>[];
+      activityState?: Record<string, unknown> | null;
+      status?: string | null;
+      errorMessage?: string | null;
+      stopGeneration: number;
+      approval?: Record<string, unknown> | null;
+      createdAt: string;
+    },
+  ): P2pThreadEventFrame {
+    const seqRow = db
+      .query(
+        `UPDATE threads
+         SET last_seq = last_seq + 1, updated_at = ?
+         WHERE channel_id = ? AND thread_id = ?
+         RETURNING last_seq`,
+      )
+      .get(params.createdAt, params.channelId, params.threadId) as {
+      last_seq: number;
+    } | null;
+
+    if (!seqRow) {
+      throw new P2pHttpError(404, "thread_not_found", "Thread row missing");
+    }
+    const threadSeq = seqRow.last_seq;
+    const isTerminal = params.isTerminal === true;
+
+    db.query(
+      `INSERT INTO thread_events (
+         channel_id, thread_id, thread_seq, event_id, event_type, is_terminal,
+         message_id, run_id, agent_id, role, content,
+         mentions_json, attachments_json, tool_calls_json, tool_responses_json,
+         activity_state_json, status, error_message, stop_generation, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      params.channelId,
+      params.threadId,
+      threadSeq,
+      params.eventId,
+      params.eventType,
+      isTerminal ? 1 : 0,
+      params.messageId ?? null,
+      params.runId ?? null,
+      params.agentId ?? null,
+      params.role ?? null,
+      params.content ?? null,
+      params.mentions ? JSON.stringify(params.mentions) : null,
+      params.attachments ? JSON.stringify(params.attachments) : null,
+      params.toolCalls ? JSON.stringify(params.toolCalls) : null,
+      params.toolResponses ? JSON.stringify(params.toolResponses) : null,
+      params.activityState ? JSON.stringify(params.activityState) : null,
+      params.status ?? null,
+      params.errorMessage ?? null,
+      params.stopGeneration,
+      params.createdAt,
+    );
+
+    return {
+      type: "p2p_thread_event",
+      channel_id: params.channelId,
+      thread_id: params.threadId,
+      thread_title: params.threadTitle,
+      thread_seq: threadSeq,
+      event_id: params.eventId,
+      event_type: params.eventType,
+      is_terminal: isTerminal,
+      message_id: params.messageId ?? null,
+      run_id: params.runId ?? null,
+      agent_id: params.agentId ?? null,
+      role: params.role ?? null,
+      content: params.content ?? null,
+      ...(params.mentions ? { mentions: params.mentions } : {}),
+      ...(params.attachments ? { attachments: params.attachments } : {}),
+      ...(params.toolCalls ? { tool_calls: params.toolCalls } : {}),
+      ...(params.toolResponses ? { tool_responses: params.toolResponses } : {}),
+      ...(params.activityState !== undefined
+        ? { activity_state: params.activityState }
+        : {}),
+      status: params.status ?? null,
+      error_message: params.errorMessage ?? null,
+      stop_generation: params.stopGeneration,
+      ...(params.approval ? { approval: params.approval } : {}),
+      created_at: params.createdAt,
+    };
+  }
+
+  private buildRoster(manifest: StoredChannelManifest): ChannelRosterMember[] {
+    return manifest.members.map((m) => ({
+      id: m.agent_id,
+      name: m.name,
+      systemAlias: m.system_alias ?? null,
+      roleOrDescription: m.role_or_description ?? m.base_agent_soul ?? null,
+      isLead: m.agent_id === manifest.lead_agent_id,
+    }));
+  }
+
+  private enqueueTargetRunLocked(
+    db: Database,
+    params: {
+      manifest: StoredChannelManifest;
+      threadId: string;
+      threadTitle: string;
+      stopGeneration: number;
+      targetMember: P2pChannelMember;
+      incomingPrompt: string;
+      triggerMessageId: string;
+      depth: number;
+      isUserInitiated: boolean;
+      nowMs: number;
+      nowIso: string;
+      emittedEvents: P2pThreadEventFrame[];
+      outboundDispatches: OutboundDispatchTask[];
+    },
+  ): string {
+    const {
+      manifest,
+      threadId,
+      threadTitle,
+      stopGeneration,
+      targetMember,
+      incomingPrompt,
+      triggerMessageId,
+      depth,
+      isUserInitiated,
+      nowMs,
+      nowIso,
+      emittedEvents,
+      outboundDispatches,
+    } = params;
+
+    const isDepthExceeded = depth >= manifest.turn_depth_limit;
+    const systemPrompt = compileTeamPrompt({
+      baseAgentSoul: targetMember.base_agent_soul ?? "",
+      channelName: manifest.name,
+      roster: this.buildRoster(manifest),
+      channelId: manifest.channel_id,
+      channelCharter: manifest.charter,
+      currentThreadId: threadId,
+      isDepthExceeded,
+      turnDepthLimit: manifest.turn_depth_limit,
+    });
+
+    // Non-host members (phone-local, remote, openclaw) park ONLY their hop in
+    // `queued_awaiting_phone` without blocking sibling host hops.
+    if (targetMember.kind !== "hostAgent") {
+      const runId = crypto.randomUUID();
+      const placeholderMessageId = crypto.randomUUID();
+      db.query(
+        `INSERT INTO thread_runs (
+           run_id, channel_id, thread_id, agent_id, agent_kind,
+           placeholder_message_id, trigger_message_id, depth, status,
+           pause_reason, stop_generation, acp_session_id, host_retry_count,
+           system_prompt_override, is_user_initiated, queued_coalesced_prompt,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued_awaiting_phone', 'awaiting_phone', ?, NULL, 0, ?, ?, ?, ?, ?)`,
+      ).run(
+        runId,
+        manifest.channel_id,
+        threadId,
+        targetMember.agent_id,
+        targetMember.kind,
+        placeholderMessageId,
+        triggerMessageId,
+        depth,
+        stopGeneration,
+        systemPrompt,
+        isUserInitiated ? 1 : 0,
+        incomingPrompt,
+        nowIso,
+        nowIso,
+      );
+
+      emittedEvents.push(
+        this.appendThreadEventLocked(db, {
+          channelId: manifest.channel_id,
+          threadId,
+          threadTitle,
+          eventId: crypto.randomUUID(),
+          eventType: "run_queued_awaiting_phone",
+          isTerminal: false,
+          messageId: placeholderMessageId,
+          runId,
+          agentId: targetMember.agent_id,
+          role: "assistant",
+          content: "",
+          activityState: {
+            p2p_brokered: true,
+            p2p_stop_generation: stopGeneration,
+            awaiting_phone: true,
+            depth,
+          },
+          status: "queued_awaiting_phone",
+          stopGeneration,
+          createdAt: nowIso,
+        }),
+      );
+      return runId;
+    }
+
+    // Per-(thread_id, agent_id) pair gate: serialize if a running or paused run
+    // already exists for this pair.
+    const activePairRun = db
+      .query(
+        `SELECT run_id, status FROM thread_runs
+         WHERE channel_id = ? AND thread_id = ? AND agent_id = ?
+           AND status IN ('running', 'paused')
+         LIMIT 1`,
+      )
+      .get(manifest.channel_id, threadId, targetMember.agent_id) as {
+      run_id: string;
+      status: string;
+    } | null;
+
+    if (activePairRun) {
+      // Peer-handoff coalescing for non-user queued runs targeting the same pair.
+      if (!isUserInitiated) {
+        const existingQueued = db
+          .query(
+            `SELECT run_id, depth, queued_coalesced_prompt
+             FROM thread_runs
+             WHERE channel_id = ? AND thread_id = ? AND agent_id = ?
+               AND status = 'queued' AND is_user_initiated = 0
+             ORDER BY created_at ASC
+             LIMIT 1`,
+          )
+          .get(manifest.channel_id, threadId, targetMember.agent_id) as {
+          run_id: string;
+          depth: number;
+          queued_coalesced_prompt: string | null;
+        } | null;
+
+        if (existingQueued) {
+          const mergedPrompt = existingQueued.queued_coalesced_prompt
+            ? `${existingQueued.queued_coalesced_prompt}\n\n---\n\n${incomingPrompt}`
+            : incomingPrompt;
+          const mergedDepth = Math.max(existingQueued.depth, depth);
+          const mergedDepthExceeded = mergedDepth >= manifest.turn_depth_limit;
+          const mergedSystemPrompt = compileTeamPrompt({
+            baseAgentSoul: targetMember.base_agent_soul ?? "",
+            channelName: manifest.name,
+            roster: this.buildRoster(manifest),
+            channelId: manifest.channel_id,
+            channelCharter: manifest.charter,
+            currentThreadId: threadId,
+            isDepthExceeded: mergedDepthExceeded,
+            turnDepthLimit: manifest.turn_depth_limit,
+          });
+          db.query(
+            `UPDATE thread_runs
+             SET depth = ?, system_prompt_override = ?, queued_coalesced_prompt = ?, updated_at = ?
+             WHERE run_id = ?`,
+          ).run(
+            mergedDepth,
+            mergedSystemPrompt,
+            mergedPrompt,
+            nowIso,
+            existingQueued.run_id,
+          );
+          return existingQueued.run_id;
+        }
+      }
+
+      const queuedRunId = crypto.randomUUID();
+      const placeholderMessageId = crypto.randomUUID();
+      db.query(
+        `INSERT INTO thread_runs (
+           run_id, channel_id, thread_id, agent_id, agent_kind,
+           placeholder_message_id, trigger_message_id, depth, status,
+           pause_reason, stop_generation, acp_session_id, host_retry_count,
+           system_prompt_override, is_user_initiated, queued_coalesced_prompt,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, NULL, 0, ?, ?, ?, ?, ?)`,
+      ).run(
+        queuedRunId,
+        manifest.channel_id,
+        threadId,
+        targetMember.agent_id,
+        targetMember.kind,
+        placeholderMessageId,
+        triggerMessageId,
+        depth,
+        stopGeneration,
+        systemPrompt,
+        isUserInitiated ? 1 : 0,
+        incomingPrompt,
+        nowIso,
+        nowIso,
+      );
+
+      emittedEvents.push(
+        this.appendThreadEventLocked(db, {
+          channelId: manifest.channel_id,
+          threadId,
+          threadTitle,
+          eventId: crypto.randomUUID(),
+          eventType: "run_queued",
+          isTerminal: false,
+          messageId: placeholderMessageId,
+          runId: queuedRunId,
+          agentId: targetMember.agent_id,
+          role: "assistant",
+          content: "",
+          activityState: {
+            p2p_brokered: true,
+            p2p_stop_generation: stopGeneration,
+            depth,
+          },
+          status: "queued",
+          stopGeneration,
+          createdAt: nowIso,
+        }),
+      );
+      return queuedRunId;
+    }
+
+    // Pair is free -> start immediately.
+    const runId = crypto.randomUUID();
+    const placeholderMessageId = crypto.randomUUID();
+    db.query(
+      `INSERT INTO thread_runs (
+         run_id, channel_id, thread_id, agent_id, agent_kind,
+         placeholder_message_id, trigger_message_id, depth, status,
+         pause_reason, stop_generation, acp_session_id, host_retry_count,
+         system_prompt_override, is_user_initiated, queued_coalesced_prompt,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, NULL, 0, ?, ?, ?, ?, ?)`,
+    ).run(
+      runId,
+      manifest.channel_id,
+      threadId,
+      targetMember.agent_id,
+      targetMember.kind,
+      placeholderMessageId,
+      triggerMessageId,
+      depth,
+      stopGeneration,
+      systemPrompt,
+      isUserInitiated ? 1 : 0,
+      incomingPrompt,
+      nowIso,
+      nowIso,
+    );
+
+    emittedEvents.push(
+      this.appendThreadEventLocked(db, {
+        channelId: manifest.channel_id,
+        threadId,
+        threadTitle,
+        eventId: crypto.randomUUID(),
+        eventType: "run_started",
+        isTerminal: false,
+        messageId: placeholderMessageId,
+        runId,
+        agentId: targetMember.agent_id,
+        role: "assistant",
+        content: "",
+        activityState: {
+          p2p_brokered: true,
+          p2p_stop_generation: stopGeneration,
+          depth,
+        },
+        status: "streaming",
+        stopGeneration,
+        createdAt: nowIso,
+      }),
+    );
+
+    this.schedulePeerDispatchLocked(db, {
+      manifest,
+      targetMember,
+      kind: "run_start",
+      stopGeneration,
+      nowMs,
+      payload: {
+        channel_id: manifest.channel_id,
+        channel_name: manifest.name,
+        thread_id: threadId,
+        thread_title: threadTitle,
+        run_id: runId,
+        agent_id: targetMember.agent_id,
+        placeholder_message_id: placeholderMessageId,
+        trigger_message_id: triggerMessageId,
+        depth,
+        stop_generation: stopGeneration,
+        manifest_version: manifest.manifest_version,
+        external_session_key: `thread:${threadId}:${targetMember.agent_id}`,
+        prompt: incomingPrompt,
+        system_prompt: systemPrompt,
+        owner_agent_id: manifest.owner_agent_id,
+        owner_url: this.peerUrl,
+      },
+      outboundDispatches,
+    });
+
+    return runId;
+  }
+
+  private promoteNextQueuedRunLocked(
+    db: Database,
+    params: {
+      manifest: StoredChannelManifest;
+      threadId: string;
+      threadTitle: string;
+      agentId: string;
+      stopGeneration: number;
+      nowMs: number;
+      nowIso: string;
+      emittedEvents: P2pThreadEventFrame[];
+      outboundDispatches: OutboundDispatchTask[];
+    },
+  ): string | null {
+    const {
+      manifest,
+      threadId,
+      threadTitle,
+      agentId,
+      stopGeneration,
+      nowMs,
+      nowIso,
+      emittedEvents,
+      outboundDispatches,
+    } = params;
+
+    // Ensure no other run for this pair is currently running/paused.
+    const active = db
+      .query(
+        `SELECT run_id FROM thread_runs
+         WHERE channel_id = ? AND thread_id = ? AND agent_id = ?
+           AND status IN ('running', 'paused')
+         LIMIT 1`,
+      )
+      .get(manifest.channel_id, threadId, agentId);
+    if (active) return null;
+
+    const nextQueued = db
+      .query(
+        `SELECT run_id, placeholder_message_id, trigger_message_id, depth,
+                system_prompt_override, queued_coalesced_prompt, stop_generation
+         FROM thread_runs
+         WHERE channel_id = ? AND thread_id = ? AND agent_id = ?
+           AND status = 'queued' AND stop_generation = ?
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 1`,
+      )
+      .get(manifest.channel_id, threadId, agentId, stopGeneration) as {
+      run_id: string;
+      placeholder_message_id: string | null;
+      trigger_message_id: string | null;
+      depth: number;
+      system_prompt_override: string | null;
+      queued_coalesced_prompt: string | null;
+      stop_generation: number;
+    } | null;
+
+    if (!nextQueued) return null;
+
+    const targetMember = manifest.members.find((m) => m.agent_id === agentId);
+    if (!targetMember) return null;
+
+    db.query(
+      `UPDATE thread_runs SET status = 'running', updated_at = ? WHERE run_id = ?`,
+    ).run(nowIso, nextQueued.run_id);
+
+    emittedEvents.push(
+      this.appendThreadEventLocked(db, {
+        channelId: manifest.channel_id,
+        threadId,
+        threadTitle,
+        eventId: crypto.randomUUID(),
+        eventType: "run_started",
+        isTerminal: false,
+        messageId: nextQueued.placeholder_message_id,
+        runId: nextQueued.run_id,
+        agentId,
+        role: "assistant",
+        content: "",
+        activityState: {
+          p2p_brokered: true,
+          p2p_stop_generation: stopGeneration,
+          depth: nextQueued.depth,
+        },
+        status: "streaming",
+        stopGeneration,
+        createdAt: nowIso,
+      }),
+    );
+
+    this.schedulePeerDispatchLocked(db, {
+      manifest,
+      targetMember,
+      kind: "run_start",
+      stopGeneration,
+      nowMs,
+      payload: {
+        channel_id: manifest.channel_id,
+        channel_name: manifest.name,
+        thread_id: threadId,
+        thread_title: threadTitle,
+        run_id: nextQueued.run_id,
+        agent_id: targetMember.agent_id,
+        placeholder_message_id: nextQueued.placeholder_message_id,
+        trigger_message_id: nextQueued.trigger_message_id,
+        depth: nextQueued.depth,
+        stop_generation: stopGeneration,
+        manifest_version: manifest.manifest_version,
+        external_session_key: `thread:${threadId}:${targetMember.agent_id}`,
+        prompt: nextQueued.queued_coalesced_prompt ?? "",
+        system_prompt: nextQueued.system_prompt_override ?? "",
+        owner_agent_id: manifest.owner_agent_id,
+        owner_url: this.peerUrl,
+      },
+      outboundDispatches,
+    });
+
+    return nextQueued.run_id;
+  }
+
+  private schedulePeerDispatchLocked(
+    db: Database,
+    params: {
+      manifest: StoredChannelManifest;
+      targetMember: P2pChannelMember;
+      kind: "run_start" | "run_message" | "run_cancel";
+      stopGeneration: number;
+      nowMs: number;
+      payload: Record<string, unknown>;
+      outboundDispatches: OutboundDispatchTask[];
+    },
+  ): void {
+    const {
+      manifest,
+      targetMember,
+      kind,
+      stopGeneration,
+      nowMs,
+      payload,
+      outboundDispatches,
+    } = params;
+
+    if (this.isSelfMember(targetMember)) {
+      outboundDispatches.push({ kind, local: true, payload });
+      return;
+    }
+
+    const peerUrl = targetMember.peer_url?.trim() ?? "";
+    db.query(
+      `INSERT INTO peer_delivery_queue (
+         channel_id, target_agent_id, peer_url, kind, payload_json,
+         attempts, next_attempt_at, stop_generation
+       ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+    ).run(
+      manifest.channel_id,
+      targetMember.agent_id,
+      peerUrl,
+      kind,
+      JSON.stringify(payload),
+      nowMs,
+      stopGeneration,
+    );
+    outboundDispatches.push({ kind, local: false, payload });
+  }
+
+  private executeOutboundDispatches(dispatches: OutboundDispatchTask[]): void {
+    let hasRemote = false;
+    for (const item of dispatches) {
+      if (item.local) {
+        const fn =
+          item.kind === "run_start"
+            ? this.localDispatch.onRunStart
+            : item.kind === "run_message"
+              ? this.localDispatch.onRunMessage
+              : this.localDispatch.onRunCancel;
+        if (fn) {
+          void Promise.resolve(fn(item.payload)).catch((err) => {
+            process.stderr.write(
+              `[hitl-channel] P2P local dispatch (${item.kind}) error: ${err instanceof Error ? err.message : err}\n`,
+            );
+          });
+        }
+      } else {
+        hasRemote = true;
+      }
+    }
+    if (hasRemote) {
+      void this.flushPeerDeliveryQueue().catch(() => {});
+    }
+  }
+
+  // ─── Core Thread Owner Operations ─────────────────────────────────────────
+
+  postMessage(input: PostMessageInput): PostMessageResult {
+    const content = typeof input.content === "string" ? input.content : "";
+    if (
+      content.trim().length === 0 &&
+      (!input.attachments || input.attachments.length === 0)
+    ) {
+      throw new P2pHttpError(400, "empty_message", "Message content is empty");
+    }
+
+    const eventId = input.eventId?.trim() || crypto.randomUUID();
+    const isUser = input.senderAgentId === "user";
+    const effectiveRole: "user" | "assistant" = isUser ? "user" : "assistant";
+    const nowMs = this.nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const emittedEvents: P2pThreadEventFrame[] = [];
+    const outboundDispatches: OutboundDispatchTask[] = [];
+
+    const result = this.runInImmediateTx<PostMessageResult>((db) => {
+      const manifest = this.loadManifestRow(db, input.channelId);
+      if (!manifest) {
+        throw new P2pHttpError(
+          404,
+          "channel_not_found",
+          `Channel "${input.channelId}" not found`,
+        );
+      }
+
+      if (!isUser) {
+        const isMember = manifest.members.some(
+          (m) => m.agent_id === input.senderAgentId,
+        );
+        if (!isMember) {
+          throw new P2pHttpError(
+            403,
+            "non_member",
+            `Sender "${input.senderAgentId}" is not a member of channel "${input.channelId}"`,
+          );
+        }
+      }
+
+      // Idempotency check
+      const existingProcessed = db
+        .query(
+          `SELECT 1 FROM processed_events WHERE channel_id = ? AND event_id = ?`,
+        )
+        .get(input.channelId, eventId);
+      if (existingProcessed) {
+        const existingEvent = db
+          .query(
+            `SELECT thread_id, thread_seq, message_id, stop_generation
+             FROM thread_events WHERE event_id = ? LIMIT 1`,
+          )
+          .get(eventId) as {
+          thread_id: string;
+          thread_seq: number;
+          message_id: string | null;
+          stop_generation: number;
+        } | null;
+        const threadRow = existingEvent
+          ? (db
+              .query(
+                `SELECT thread_title FROM threads WHERE channel_id = ? AND thread_id = ?`,
+              )
+              .get(input.channelId, existingEvent.thread_id) as {
+              thread_title: string;
+            } | null)
+          : null;
+        return {
+          status: "duplicate",
+          channel_id: input.channelId,
+          thread_id: existingEvent?.thread_id ?? (input.threadId?.trim() || ""),
+          thread_title: threadRow?.thread_title ?? "",
+          message_id: existingEvent?.message_id ?? "",
+          thread_seq: existingEvent?.thread_seq ?? 0,
+          stop_generation: existingEvent?.stop_generation ?? 0,
+          spawned_run_ids: [],
+        };
+      }
+
+      const effectiveThreadId = input.threadId?.trim() || crypto.randomUUID();
+      let threadRow = db
+        .query(
+          `SELECT thread_title, last_seq, stop_generation
+           FROM threads WHERE channel_id = ? AND thread_id = ?`,
+        )
+        .get(input.channelId, effectiveThreadId) as {
+        thread_title: string;
+        last_seq: number;
+        stop_generation: number;
+      } | null;
+
+      if (!threadRow) {
+        const derivedTitle =
+          input.threadTitle?.trim() || deriveChannelThreadTitle(content);
+        db.query(
+          `INSERT INTO threads (channel_id, thread_id, thread_title, last_seq, stop_generation, created_at, updated_at)
+           VALUES (?, ?, ?, 0, 0, ?, ?)`,
+        ).run(input.channelId, effectiveThreadId, derivedTitle, nowIso, nowIso);
+        threadRow = {
+          thread_title: derivedTitle,
+          last_seq: 0,
+          stop_generation: 0,
+        };
+      } else if (!threadRow.thread_title) {
+        const derivedTitle =
+          input.threadTitle?.trim() || deriveChannelThreadTitle(content);
+        if (derivedTitle) {
+          db.query(
+            `UPDATE threads SET thread_title = ?, updated_at = ?
+             WHERE channel_id = ? AND thread_id = ?`,
+          ).run(derivedTitle, nowIso, input.channelId, effectiveThreadId);
+          threadRow.thread_title = derivedTitle;
+        }
+      }
+
+      const participants: MentionParticipant[] = manifest.members.map((m) => ({
+        id: m.agent_id,
+        name: m.name,
+        systemAlias: m.system_alias ?? null,
+      }));
+      const parseResult = parseMentions(content, {
+        members: participants,
+        leadAgentId: isUser ? manifest.lead_agent_id : null,
+      });
+
+      let messageId: string = crypto.randomUUID();
+      let settledRunId: string | null = null;
+      let isTerminalEvent = false;
+      let eventType = "message";
+      let nextDepth = 0;
+
+      if (!isUser && input.settlingRunId?.trim()) {
+        const reqSettlingId = input.settlingRunId.trim();
+        const runRow = db
+          .query(
+            `SELECT run_id, agent_id, placeholder_message_id, depth, status, stop_generation
+             FROM thread_runs
+             WHERE run_id = ? AND channel_id = ? AND thread_id = ?`,
+          )
+          .get(reqSettlingId, input.channelId, effectiveThreadId) as {
+          run_id: string;
+          agent_id: string;
+          placeholder_message_id: string | null;
+          depth: number;
+          status: string;
+          stop_generation: number;
+        } | null;
+
+        if (!runRow) {
+          throw new P2pHttpError(
+            404,
+            "run_not_found",
+            `Settling run "${reqSettlingId}" not found in thread`,
+          );
+        }
+        if (runRow.agent_id !== input.senderAgentId) {
+          throw new P2pHttpError(
+            403,
+            "sender_run_mismatch",
+            "settling_run_id does not belong to sender",
+          );
+        }
+        if (
+          runRow.stop_generation < threadRow.stop_generation ||
+          runRow.status === "cancelled"
+        ) {
+          throw new P2pHttpError(
+            409,
+            "stale_stop_generation",
+            "Thread has been stopped; settling_run_id is stale",
+            { current_stop_generation: threadRow.stop_generation },
+          );
+        }
+        const existingTerminal = db
+          .query(
+            `SELECT 1 FROM thread_events WHERE run_id = ? AND is_terminal = 1 LIMIT 1`,
+          )
+          .get(reqSettlingId);
+        if (existingTerminal) {
+          throw new P2pHttpError(
+            409,
+            "terminal_already_recorded",
+            `Terminal event already recorded for run "${reqSettlingId}"`,
+          );
+        }
+
+        settledRunId = reqSettlingId;
+        messageId = runRow.placeholder_message_id ?? messageId;
+        isTerminalEvent = true;
+        eventType = "run_completed";
+        nextDepth = runRow.depth + 1;
+
+        db.query(
+          `UPDATE thread_runs
+           SET status = 'completed', pause_reason = NULL, updated_at = ?
+           WHERE run_id = ?`,
+        ).run(nowIso, reqSettlingId);
+      } else if (!isUser) {
+        // Compute current max depth in thread for proactive agent post_channel_message
+        const depthRow = db
+          .query(
+            `SELECT MAX(depth) AS max_depth FROM thread_runs
+             WHERE channel_id = ? AND thread_id = ? AND stop_generation = ?`,
+          )
+          .get(
+            input.channelId,
+            effectiveThreadId,
+            threadRow.stop_generation,
+          ) as { max_depth: number | null } | null;
+        nextDepth =
+          typeof depthRow?.max_depth === "number" ? depthRow.max_depth + 1 : 1;
+      }
+
+      const messageEvent = this.appendThreadEventLocked(db, {
+        channelId: input.channelId,
+        threadId: effectiveThreadId,
+        threadTitle: threadRow.thread_title,
+        eventId,
+        eventType,
+        isTerminal: isTerminalEvent,
+        messageId,
+        runId: settledRunId,
+        agentId: input.senderAgentId,
+        role: effectiveRole,
+        content,
+        mentions: parseResult.mentionedAgentIds,
+        attachments: input.attachments,
+        activityState: {
+          p2p_brokered: true,
+          p2p_stop_generation: threadRow.stop_generation,
+        },
+        status: "completed",
+        stopGeneration: threadRow.stop_generation,
+        createdAt: nowIso,
+      });
+      emittedEvents.push(messageEvent);
+
+      db.query(
+        `INSERT INTO processed_events (channel_id, event_id, created_at)
+         VALUES (?, ?, ?)`,
+      ).run(input.channelId, eventId, nowIso);
+
+      // If settlingRunId freed a (thread_id, agent_id) pair slot, promote next queued run!
+      if (settledRunId) {
+        this.promoteNextQueuedRunLocked(db, {
+          manifest,
+          threadId: effectiveThreadId,
+          threadTitle: threadRow.thread_title,
+          agentId: input.senderAgentId,
+          stopGeneration: threadRow.stop_generation,
+          nowMs,
+          nowIso,
+          emittedEvents,
+          outboundDispatches,
+        });
+      }
+
+      // Determine target agent IDs for fan-out (cap 4, anti-echo self-filter for agents)
+      let targetIds: string[] = [];
+      if (isUser) {
+        if (parseResult.isDirectMention) {
+          targetIds = Array.from(new Set(parseResult.mentionedAgentIds)).slice(
+            0,
+            MAX_CONCURRENT_CHANNEL_THREAD_RUNS,
+          );
+        } else if (parseResult.targetAgentId) {
+          targetIds = [parseResult.targetAgentId];
+        }
+      } else {
+        if (
+          nextDepth <= manifest.turn_depth_limit &&
+          parseResult.isDirectMention
+        ) {
+          targetIds = Array.from(
+            new Set(
+              parseResult.mentionedAgentIds.filter(
+                (id) => id !== input.senderAgentId,
+              ),
+            ),
+          ).slice(0, MAX_CONCURRENT_CHANNEL_THREAD_RUNS);
+        }
+      }
+
+      const spawnedRunIds: string[] = [];
+      for (const targetId of targetIds) {
+        const targetMember = manifest.members.find(
+          (m) => m.agent_id === targetId,
+        );
+        if (!targetMember) continue;
+        const spawnedId = this.enqueueTargetRunLocked(db, {
+          manifest,
+          threadId: effectiveThreadId,
+          threadTitle: threadRow.thread_title,
+          stopGeneration: threadRow.stop_generation,
+          targetMember,
+          incomingPrompt: content,
+          triggerMessageId: messageId,
+          depth: nextDepth,
+          isUserInitiated: isUser,
+          nowMs,
+          nowIso,
+          emittedEvents,
+          outboundDispatches,
+        });
+        spawnedRunIds.push(spawnedId);
+      }
+
+      return {
+        status: "accepted",
+        channel_id: input.channelId,
+        thread_id: effectiveThreadId,
+        thread_title: threadRow.thread_title,
+        message_id: messageId,
+        thread_seq: messageEvent.thread_seq,
+        stop_generation: threadRow.stop_generation,
+        spawned_run_ids: spawnedRunIds,
+        ...(settledRunId ? { settled_run_id: settledRunId } : {}),
+      };
+    });
+
+    this.emitThreadEvents(emittedEvents);
+    this.executeOutboundDispatches(outboundDispatches);
+    return result;
+  }
+
+  recordRunEvent(input: RecordRunEventInput): RecordRunEventResult {
+    const eventId = input.eventId?.trim() || crypto.randomUUID();
+    const nowMs = this.nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const emittedEvents: P2pThreadEventFrame[] = [];
+    const outboundDispatches: OutboundDispatchTask[] = [];
+
+    const result = this.runInImmediateTx<RecordRunEventResult>((db) => {
+      const manifest = this.loadManifestRow(db, input.channelId);
+      if (!manifest) {
+        throw new P2pHttpError(
+          404,
+          "channel_not_found",
+          `Channel "${input.channelId}" not found`,
+        );
+      }
+
+      const runRow = db
+        .query(
+          `SELECT run_id, channel_id, thread_id, agent_id, agent_kind,
+                  placeholder_message_id, depth, status, stop_generation, acp_session_id
+           FROM thread_runs
+           WHERE run_id = ? AND channel_id = ?`,
+        )
+        .get(input.runId, input.channelId) as {
+        run_id: string;
+        channel_id: string;
+        thread_id: string;
+        agent_id: string;
+        agent_kind: string;
+        placeholder_message_id: string | null;
+        depth: number;
+        status: string;
+        stop_generation: number;
+        acp_session_id: string | null;
+      } | null;
+
+      if (!runRow) {
+        throw new P2pHttpError(
+          404,
+          "run_not_found",
+          `Run "${input.runId}" not found in channel "${input.channelId}"`,
+        );
+      }
+
+      if (
+        input.verifiedSenderAgentId &&
+        input.verifiedSenderAgentId !== runRow.agent_id
+      ) {
+        throw new P2pHttpError(
+          403,
+          "sender_run_mismatch",
+          `Sender "${input.verifiedSenderAgentId}" does not own run "${input.runId}"`,
+        );
+      }
+
+      // Idempotency check BEFORE terminal / stop_generation checks so retries of
+      // an already-accepted event always return 200 duplicate without side effects.
+      const existingProcessed = db
+        .query(
+          `SELECT 1 FROM processed_events WHERE channel_id = ? AND event_id = ?`,
+        )
+        .get(input.channelId, eventId);
+      if (existingProcessed) {
+        const ev = db
+          .query(
+            `SELECT thread_seq, stop_generation FROM thread_events WHERE event_id = ? LIMIT 1`,
+          )
+          .get(eventId) as {
+          thread_seq: number;
+          stop_generation: number;
+        } | null;
+        return {
+          status: "duplicate",
+          channel_id: input.channelId,
+          thread_id: runRow.thread_id,
+          run_id: input.runId,
+          thread_seq: ev?.thread_seq ?? 0,
+          stop_generation: ev?.stop_generation ?? runRow.stop_generation,
+        };
+      }
+
+      const threadRow = db
+        .query(
+          `SELECT thread_title, last_seq, stop_generation
+           FROM threads WHERE channel_id = ? AND thread_id = ?`,
+        )
+        .get(input.channelId, runRow.thread_id) as {
+        thread_title: string;
+        last_seq: number;
+        stop_generation: number;
+      } | null;
+
+      if (!threadRow) {
+        throw new P2pHttpError(404, "thread_not_found", "Thread not found");
+      }
+
+      // Monotonic stop_generation guard: drop late completions from stopped generations.
+      const eventStopGen =
+        typeof input.stopGeneration === "number"
+          ? input.stopGeneration
+          : runRow.stop_generation;
+      if (
+        eventStopGen < threadRow.stop_generation ||
+        runRow.stop_generation < threadRow.stop_generation ||
+        (runRow.status === "cancelled" && input.kind !== "cancelled")
+      ) {
+        throw new P2pHttpError(
+          409,
+          "stale_stop_generation",
+          `Event stop_generation ${eventStopGen} is stale (current ${threadRow.stop_generation})`,
+          { current_stop_generation: threadRow.stop_generation },
+        );
+      }
+
+      const isTerminal =
+        input.kind === "completed" ||
+        input.kind === "failed" ||
+        input.kind === "cancelled";
+
+      if (isTerminal) {
+        const existingTerm = db
+          .query(
+            `SELECT 1 FROM thread_events WHERE run_id = ? AND is_terminal = 1 LIMIT 1`,
+          )
+          .get(input.runId);
+        if (existingTerm) {
+          throw new P2pHttpError(
+            409,
+            "terminal_already_recorded",
+            `Terminal event already recorded for run "${input.runId}"`,
+          );
+        }
+      }
+
+      const effectiveAcpSessionId =
+        input.acpSessionId ?? runRow.acp_session_id ?? null;
+
+      // 1. Permission / Choices / Multi-Question Survey Parking
+      if (input.kind === "permission_request") {
+        const approvalId = input.approvalId?.trim() || crypto.randomUUID();
+        const approvalKind =
+          Array.isArray(input.questions) && input.questions.length > 0
+            ? "questions_batch"
+            : "permission_request";
+
+        db.query(
+          `INSERT INTO pending_approvals (
+             approval_id, channel_id, thread_id, run_id, agent_id, kind,
+             choices_id, tool_name, prompt, options_json, questions_json,
+             status, resolution_json, stop_generation, created_at, resolved_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, NULL)`,
+        ).run(
+          approvalId,
+          input.channelId,
+          runRow.thread_id,
+          input.runId,
+          runRow.agent_id,
+          approvalKind,
+          input.choicesId ?? null,
+          input.toolName ?? null,
+          input.prompt ?? input.text ?? null,
+          input.options ? JSON.stringify(input.options) : null,
+          input.questions ? JSON.stringify(input.questions) : null,
+          threadRow.stop_generation,
+          nowIso,
+        );
+
+        db.query(
+          `UPDATE thread_runs
+           SET status = 'paused',
+               pause_reason = 'awaiting_human_approval',
+               acp_session_id = COALESCE(?, acp_session_id),
+               updated_at = ?
+           WHERE run_id = ?`,
+        ).run(effectiveAcpSessionId, nowIso, input.runId);
+
+        const approvalPayload: Record<string, unknown> = {
+          approval_id: approvalId,
+          run_id: input.runId,
+          agent_id: runRow.agent_id,
+          kind: approvalKind,
+          choices_id: input.choicesId ?? null,
+          tool_name: input.toolName ?? null,
+          prompt: input.prompt ?? input.text ?? null,
+          ...(input.options ? { options: input.options } : {}),
+          ...(input.questions ? { questions: input.questions } : {}),
+          status: "pending",
+          stop_generation: threadRow.stop_generation,
+          created_at: nowIso,
+        };
+
+        const ev = this.appendThreadEventLocked(db, {
+          channelId: input.channelId,
+          threadId: runRow.thread_id,
+          threadTitle: threadRow.thread_title,
+          eventId,
+          eventType: "approval_requested",
+          isTerminal: false,
+          messageId: runRow.placeholder_message_id,
+          runId: input.runId,
+          agentId: runRow.agent_id,
+          role: "assistant",
+          content: input.prompt ?? input.text ?? "",
+          activityState: {
+            p2p_brokered: true,
+            p2p_stop_generation: threadRow.stop_generation,
+            awaiting_human_approval: true,
+            approval_id: approvalId,
+          },
+          status: "paused",
+          stopGeneration: threadRow.stop_generation,
+          approval: approvalPayload,
+          createdAt: nowIso,
+        });
+        emittedEvents.push(ev);
+
+        db.query(
+          `INSERT INTO processed_events (channel_id, event_id, created_at)
+           VALUES (?, ?, ?)`,
+        ).run(input.channelId, eventId, nowIso);
+
+        return {
+          status: "parked",
+          channel_id: input.channelId,
+          thread_id: runRow.thread_id,
+          run_id: input.runId,
+          thread_seq: ev.thread_seq,
+          stop_generation: threadRow.stop_generation,
+          approval_id: approvalId,
+        };
+      }
+
+      // 2. Terminal Completion -> Persist + Promote Pair Queue + Autonomous Handoffs
+      if (input.kind === "completed") {
+        const finalContent =
+          input.output ?? input.content ?? input.text ?? "";
+        const participants: MentionParticipant[] = manifest.members.map(
+          (m) => ({
+            id: m.agent_id,
+            name: m.name,
+            systemAlias: m.system_alias ?? null,
+          }),
+        );
+        const parseResult = parseMentions(finalContent, {
+          members: participants,
+          leadAgentId: null,
+        });
+
+        const activityState: Record<string, unknown> = {
+          ...(input.activityState ?? {}),
+          p2p_brokered: true,
+          p2p_stop_generation: threadRow.stop_generation,
+          ...(effectiveAcpSessionId && runRow.placeholder_message_id
+            ? {
+                channel_host_cursor: {
+                  acp_session_id: effectiveAcpSessionId,
+                  last_own_message_id: runRow.placeholder_message_id,
+                },
+              }
+            : {}),
+        };
+
+        db.query(
+          `UPDATE thread_runs
+           SET status = 'completed',
+               pause_reason = NULL,
+               acp_session_id = COALESCE(?, acp_session_id),
+               updated_at = ?
+           WHERE run_id = ?`,
+        ).run(effectiveAcpSessionId, nowIso, input.runId);
+
+        const ev = this.appendThreadEventLocked(db, {
+          channelId: input.channelId,
+          threadId: runRow.thread_id,
+          threadTitle: threadRow.thread_title,
+          eventId,
+          eventType: "run_completed",
+          isTerminal: true,
+          messageId: runRow.placeholder_message_id,
+          runId: input.runId,
+          agentId: runRow.agent_id,
+          role: "assistant",
+          content: finalContent,
+          mentions: parseResult.mentionedAgentIds,
+          attachments: input.attachments,
+          toolCalls: input.toolCalls,
+          toolResponses: input.toolResponses,
+          activityState,
+          status: "completed",
+          stopGeneration: threadRow.stop_generation,
+          createdAt: nowIso,
+        });
+        emittedEvents.push(ev);
+
+        db.query(
+          `INSERT INTO processed_events (channel_id, event_id, created_at)
+           VALUES (?, ?, ?)`,
+        ).run(input.channelId, eventId, nowIso);
+
+        // Promote next queued run for this (thread_id, agent_id) pair if any
+        this.promoteNextQueuedRunLocked(db, {
+          manifest,
+          threadId: runRow.thread_id,
+          threadTitle: threadRow.thread_title,
+          agentId: runRow.agent_id,
+          stopGeneration: threadRow.stop_generation,
+          nowMs,
+          nowIso,
+          emittedEvents,
+          outboundDispatches,
+        });
+
+        // Autonomous @mention handoffs (depth budget + anti-echo + cap 4)
+        const spawnedRunIds: string[] = [];
+        const nextDepth = runRow.depth + 1;
+        if (
+          nextDepth <= manifest.turn_depth_limit &&
+          parseResult.isDirectMention &&
+          finalContent.trim().length > 0
+        ) {
+          const peerIds = Array.from(
+            new Set(
+              parseResult.mentionedAgentIds.filter(
+                (id) => id !== runRow.agent_id,
+              ),
+            ),
+          ).slice(0, MAX_CONCURRENT_CHANNEL_THREAD_RUNS);
+
+          for (const peerId of peerIds) {
+            const peerMember = manifest.members.find(
+              (m) => m.agent_id === peerId,
+            );
+            if (!peerMember) continue;
+            const spawnedId = this.enqueueTargetRunLocked(db, {
+              manifest,
+              threadId: runRow.thread_id,
+              threadTitle: threadRow.thread_title,
+              stopGeneration: threadRow.stop_generation,
+              targetMember: peerMember,
+              incomingPrompt: finalContent,
+              triggerMessageId: runRow.placeholder_message_id ?? input.runId,
+              depth: nextDepth,
+              isUserInitiated: false,
+              nowMs,
+              nowIso,
+              emittedEvents,
+              outboundDispatches,
+            });
+            spawnedRunIds.push(spawnedId);
+          }
+        }
+
+        return {
+          status: "accepted",
+          channel_id: input.channelId,
+          thread_id: runRow.thread_id,
+          run_id: input.runId,
+          thread_seq: ev.thread_seq,
+          stop_generation: threadRow.stop_generation,
+          spawned_run_ids: spawnedRunIds,
+        };
+      }
+
+      // 3. Terminal Failed / Cancelled
+      if (input.kind === "failed" || input.kind === "cancelled") {
+        const errorMessage = input.error ?? input.reason ?? null;
+        db.query(
+          `UPDATE thread_runs
+           SET status = ?,
+               pause_reason = CASE WHEN ? = 'cancelled' THEN 'cancelled' ELSE pause_reason END,
+               acp_session_id = COALESCE(?, acp_session_id),
+               updated_at = ?
+           WHERE run_id = ?`,
+        ).run(
+          input.kind,
+          input.kind,
+          effectiveAcpSessionId,
+          nowIso,
+          input.runId,
+        );
+
+        const ev = this.appendThreadEventLocked(db, {
+          channelId: input.channelId,
+          threadId: runRow.thread_id,
+          threadTitle: threadRow.thread_title,
+          eventId,
+          eventType: `run_${input.kind}`,
+          isTerminal: true,
+          messageId: runRow.placeholder_message_id,
+          runId: input.runId,
+          agentId: runRow.agent_id,
+          role: "assistant",
+          content: input.output ?? input.content ?? input.text ?? "",
+          attachments: input.attachments,
+          toolCalls: input.toolCalls,
+          toolResponses: input.toolResponses,
+          activityState: {
+            ...(input.activityState ?? {}),
+            p2p_brokered: true,
+            p2p_stop_generation: threadRow.stop_generation,
+            ...(input.kind === "cancelled" ? { cancelled: true } : {}),
+          },
+          status: input.kind,
+          errorMessage,
+          stopGeneration: threadRow.stop_generation,
+          createdAt: nowIso,
+        });
+        emittedEvents.push(ev);
+
+        db.query(
+          `INSERT INTO processed_events (channel_id, event_id, created_at)
+           VALUES (?, ?, ?)`,
+        ).run(input.channelId, eventId, nowIso);
+
+        if (input.kind === "failed") {
+          this.promoteNextQueuedRunLocked(db, {
+            manifest,
+            threadId: runRow.thread_id,
+            threadTitle: threadRow.thread_title,
+            agentId: runRow.agent_id,
+            stopGeneration: threadRow.stop_generation,
+            nowMs,
+            nowIso,
+            emittedEvents,
+            outboundDispatches,
+          });
+        }
+
+        return {
+          status: "accepted",
+          channel_id: input.channelId,
+          thread_id: runRow.thread_id,
+          run_id: input.runId,
+          thread_seq: ev.thread_seq,
+          stop_generation: threadRow.stop_generation,
+        };
+      }
+
+      // 4. Non-terminal progress / delta / tool update
+      if (effectiveAcpSessionId && effectiveAcpSessionId !== runRow.acp_session_id) {
+        db.query(
+          `UPDATE thread_runs SET acp_session_id = ?, updated_at = ? WHERE run_id = ?`,
+        ).run(effectiveAcpSessionId, nowIso, input.runId);
+      }
+
+      const ev = this.appendThreadEventLocked(db, {
+        channelId: input.channelId,
+        threadId: runRow.thread_id,
+        threadTitle: threadRow.thread_title,
+        eventId,
+        eventType: input.kind,
+        isTerminal: false,
+        messageId: runRow.placeholder_message_id,
+        runId: input.runId,
+        agentId: runRow.agent_id,
+        role: "assistant",
+        content: input.content ?? input.text ?? input.output ?? null,
+        attachments: input.attachments,
+        toolCalls: input.toolCalls,
+        toolResponses: input.toolResponses,
+        activityState: input.activityState ?? {
+          p2p_brokered: true,
+          p2p_stop_generation: threadRow.stop_generation,
+        },
+        status: "streaming",
+        stopGeneration: threadRow.stop_generation,
+        createdAt: nowIso,
+      });
+      emittedEvents.push(ev);
+
+      db.query(
+        `INSERT INTO processed_events (channel_id, event_id, created_at)
+         VALUES (?, ?, ?)`,
+      ).run(input.channelId, eventId, nowIso);
+
+      return {
+        status: "accepted",
+        channel_id: input.channelId,
+        thread_id: runRow.thread_id,
+        run_id: input.runId,
+        thread_seq: ev.thread_seq,
+        stop_generation: threadRow.stop_generation,
+      };
+    });
+
+    this.emitThreadEvents(emittedEvents);
+    this.executeOutboundDispatches(outboundDispatches);
+    return result;
+  }
+
+  stopThread(input: StopThreadInput): StopThreadResult {
+    const eventId = input.eventId?.trim() || crypto.randomUUID();
+    const reason = input.reason?.trim() || "stopped_by_user";
+    const targetThreadId = input.threadId?.trim() || null;
+    const nowMs = this.nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const emittedEvents: P2pThreadEventFrame[] = [];
+    const outboundDispatches: OutboundDispatchTask[] = [];
+
+    const result = this.runInImmediateTx<StopThreadResult>((db) => {
+      const manifest = this.loadManifestRow(db, input.channelId);
+      if (!manifest) {
+        throw new P2pHttpError(
+          404,
+          "channel_not_found",
+          `Channel "${input.channelId}" not found`,
+        );
+      }
+
+      if (input.eventId?.trim()) {
+        const existingProcessed = db
+          .query(
+            `SELECT 1 FROM processed_events WHERE channel_id = ? AND event_id = ?`,
+          )
+          .get(input.channelId, eventId);
+        if (existingProcessed) {
+          const genRow = targetThreadId
+            ? (db
+                .query(
+                  `SELECT stop_generation FROM threads WHERE channel_id = ? AND thread_id = ?`,
+                )
+                .get(input.channelId, targetThreadId) as {
+                stop_generation: number;
+              } | null)
+            : null;
+          return {
+            status: "duplicate",
+            channel_id: input.channelId,
+            thread_id: targetThreadId,
+            stop_generation: genRow?.stop_generation ?? 0,
+            stopped_threads: [],
+            cancelled_run_ids: [],
+            cancelled_approval_ids: [],
+          };
+        }
+      }
+
+      let threadsToStop: Array<{
+        thread_id: string;
+        thread_title: string;
+        stop_generation: number;
+      }> = [];
+
+      if (targetThreadId) {
+        const existing = db
+          .query(
+            `SELECT thread_id, thread_title, stop_generation
+             FROM threads WHERE channel_id = ? AND thread_id = ?`,
+          )
+          .get(input.channelId, targetThreadId) as {
+          thread_id: string;
+          thread_title: string;
+          stop_generation: number;
+        } | null;
+
+        if (!existing) {
+          db.query(
+            `INSERT INTO threads (channel_id, thread_id, thread_title, last_seq, stop_generation, created_at, updated_at)
+             VALUES (?, ?, '', 0, 0, ?, ?)`,
+          ).run(input.channelId, targetThreadId, nowIso, nowIso);
+          threadsToStop = [
+            { thread_id: targetThreadId, thread_title: "", stop_generation: 0 },
+          ];
+        } else {
+          threadsToStop = [existing];
+        }
+      } else {
+        threadsToStop = db
+          .query(
+            `SELECT thread_id, thread_title, stop_generation
+             FROM threads WHERE channel_id = ? ORDER BY thread_id ASC`,
+          )
+          .all(input.channelId) as Array<{
+          thread_id: string;
+          thread_title: string;
+          stop_generation: number;
+        }>;
+      }
+
+      const stoppedThreads: Array<{
+        thread_id: string;
+        stop_generation: number;
+        thread_seq: number;
+      }> = [];
+      const cancelledRunIds: string[] = [];
+      const cancelledApprovalIds: string[] = [];
+
+      for (const th of threadsToStop) {
+        const newStopGen = th.stop_generation + 1;
+        db.query(
+          `UPDATE threads SET stop_generation = ?, updated_at = ?
+           WHERE channel_id = ? AND thread_id = ?`,
+        ).run(newStopGen, nowIso, input.channelId, th.thread_id);
+
+        const activeRuns = db
+          .query(
+            `SELECT run_id, agent_id, agent_kind, status, acp_session_id
+             FROM thread_runs
+             WHERE channel_id = ? AND thread_id = ?
+               AND status IN ('running', 'queued', 'paused', 'queued_awaiting_phone')`,
+          )
+          .all(input.channelId, th.thread_id) as Array<{
+          run_id: string;
+          agent_id: string;
+          agent_kind: string;
+          status: string;
+          acp_session_id: string | null;
+        }>;
+
+        const threadCancelledRuns: string[] = [];
+        for (const r of activeRuns) {
+          db.query(
+            `UPDATE thread_runs
+             SET status = 'cancelled', pause_reason = 'cancelled', updated_at = ?
+             WHERE run_id = ?`,
+          ).run(nowIso, r.run_id);
+          cancelledRunIds.push(r.run_id);
+          threadCancelledRuns.push(r.run_id);
+
+          if (
+            r.agent_kind === "hostAgent" &&
+            (r.status === "running" || r.status === "paused")
+          ) {
+            const member = manifest.members.find(
+              (m) => m.agent_id === r.agent_id,
+            );
+            if (member) {
+              this.schedulePeerDispatchLocked(db, {
+                manifest,
+                targetMember: member,
+                kind: "run_cancel",
+                stopGeneration: newStopGen,
+                nowMs,
+                payload: {
+                  channel_id: input.channelId,
+                  thread_id: th.thread_id,
+                  run_id: r.run_id,
+                  agent_id: r.agent_id,
+                  acp_session_id: r.acp_session_id,
+                  external_session_key: `thread:${th.thread_id}:${r.agent_id}`,
+                  stop_generation: newStopGen,
+                  close_session: true,
+                  reason,
+                },
+                outboundDispatches,
+              });
+            }
+          }
+        }
+
+        // Remove superseded pending run_start/run_message deliveries for this thread
+        const pendingDeliveries = db
+          .query(
+            `SELECT id, payload_json FROM peer_delivery_queue
+             WHERE channel_id = ? AND kind IN ('run_start', 'run_message')
+               AND stop_generation < ?`,
+          )
+          .all(input.channelId, newStopGen) as Array<{
+          id: number;
+          payload_json: string;
+        }>;
+        for (const row of pendingDeliveries) {
+          const p = parseJsonSafe<Record<string, unknown>>(
+            row.payload_json,
+            {},
+          );
+          if (p.thread_id === th.thread_id) {
+            db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(
+              row.id,
+            );
+          }
+        }
+
+        const pendingApprovals = db
+          .query(
+            `SELECT approval_id FROM pending_approvals
+             WHERE channel_id = ? AND thread_id = ? AND status = 'pending'`,
+          )
+          .all(input.channelId, th.thread_id) as Array<{ approval_id: string }>;
+
+        for (const ap of pendingApprovals) {
+          db.query(
+            `UPDATE pending_approvals
+             SET status = 'cancelled', resolved_at = ?, resolution_json = ?
+             WHERE approval_id = ? AND status = 'pending'`,
+          ).run(
+            nowIso,
+            JSON.stringify({ cancelled: true, reason }),
+            ap.approval_id,
+          );
+          cancelledApprovalIds.push(ap.approval_id);
+        }
+
+        const stopEventId =
+          threadsToStop.length === 1 ? eventId : `${eventId}:${th.thread_id}`;
+        const ev = this.appendThreadEventLocked(db, {
+          channelId: input.channelId,
+          threadId: th.thread_id,
+          threadTitle: th.thread_title,
+          eventId: stopEventId,
+          eventType: "thread_stopped",
+          isTerminal: false,
+          activityState: {
+            p2p_brokered: true,
+            p2p_stop_generation: newStopGen,
+            cancelled: true,
+            reason,
+            cancelled_run_ids: threadCancelledRuns,
+          },
+          status: "cancelled",
+          stopGeneration: newStopGen,
+          createdAt: nowIso,
+        });
+        emittedEvents.push(ev);
+        stoppedThreads.push({
+          thread_id: th.thread_id,
+          stop_generation: newStopGen,
+          thread_seq: ev.thread_seq,
+        });
+      }
+
+      if (input.eventId?.trim()) {
+        db.query(
+          `INSERT INTO processed_events (channel_id, event_id, created_at)
+           VALUES (?, ?, ?)`,
+        ).run(input.channelId, eventId, nowIso);
+      }
+
+      const maxStopGen = stoppedThreads.reduce(
+        (max, t) => Math.max(max, t.stop_generation),
+        0,
+      );
+
+      return {
+        status: "stopped",
+        channel_id: input.channelId,
+        thread_id: targetThreadId,
+        stop_generation: maxStopGen,
+        stopped_threads: stoppedThreads,
+        cancelled_run_ids: cancelledRunIds,
+        cancelled_approval_ids: cancelledApprovalIds,
+      };
+    });
+
+    this.emitThreadEvents(emittedEvents);
+    this.executeOutboundDispatches(outboundDispatches);
+    return result;
+  }
+
+  resolveApproval(input: ResolveApprovalInput): ResolveApprovalResult {
+    const eventId = input.eventId?.trim() || crypto.randomUUID();
+    const nowMs = this.nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const emittedEvents: P2pThreadEventFrame[] = [];
+    const outboundDispatches: OutboundDispatchTask[] = [];
+
+    const result = this.runInImmediateTx<ResolveApprovalResult>((db) => {
+      const manifest = this.loadManifestRow(db, input.channelId);
+      if (!manifest) {
+        throw new P2pHttpError(
+          404,
+          "channel_not_found",
+          `Channel "${input.channelId}" not found`,
+        );
+      }
+
+      if (input.eventId?.trim()) {
+        const existingProcessed = db
+          .query(
+            `SELECT 1 FROM processed_events WHERE channel_id = ? AND event_id = ?`,
+          )
+          .get(input.channelId, eventId);
+        if (existingProcessed) {
+          const ap = db
+            .query(
+              `SELECT thread_id, run_id, stop_generation FROM pending_approvals WHERE approval_id = ?`,
+            )
+            .get(input.approvalId) as {
+            thread_id: string;
+            run_id: string;
+            stop_generation: number;
+          } | null;
+          return {
+            status: "duplicate",
+            channel_id: input.channelId,
+            thread_id: ap?.thread_id ?? "",
+            approval_id: input.approvalId,
+            run_id: ap?.run_id ?? "",
+            thread_seq: 0,
+            stop_generation: ap?.stop_generation ?? 0,
+          };
+        }
+      }
+
+      const approval = db
+        .query(
+          `SELECT approval_id, channel_id, thread_id, run_id, agent_id, kind,
+                  choices_id, status, stop_generation
+           FROM pending_approvals
+           WHERE approval_id = ? AND channel_id = ?`,
+        )
+        .get(input.approvalId, input.channelId) as {
+        approval_id: string;
+        channel_id: string;
+        thread_id: string;
+        run_id: string;
+        agent_id: string;
+        kind: string;
+        choices_id: string | null;
+        status: string;
+        stop_generation: number;
+      } | null;
+
+      if (!approval) {
+        throw new P2pHttpError(
+          404,
+          "approval_not_found",
+          `Approval "${input.approvalId}" not found`,
+        );
+      }
+
+      const threadRow = db
+        .query(
+          `SELECT thread_title, stop_generation
+           FROM threads WHERE channel_id = ? AND thread_id = ?`,
+        )
+        .get(input.channelId, approval.thread_id) as {
+        thread_title: string;
+        stop_generation: number;
+      } | null;
+      if (!threadRow) {
+        throw new P2pHttpError(404, "thread_not_found", "Thread not found");
+      }
+
+      if (approval.stop_generation < threadRow.stop_generation) {
+        throw new P2pHttpError(
+          409,
+          "stale_stop_generation",
+          "Thread has been stopped; approval is stale",
+          { current_stop_generation: threadRow.stop_generation },
+        );
+      }
+
+      const cancelled = input.cancelled === true;
+      const resolutionStatus = cancelled ? "cancelled" : "resolved";
+      const resolutionPayload = {
+        ...(input.optionId !== undefined && input.optionId !== null
+          ? { option_id: input.optionId }
+          : {}),
+        ...(Array.isArray(input.answers) ? { answers: input.answers } : {}),
+        cancelled,
+      };
+
+      // Atomic single-resolution enforcement (SPEC-10848 §4.1.4 #4)
+      const updated = db
+        .query(
+          `UPDATE pending_approvals
+           SET status = ?, resolution_json = ?, resolved_at = ?
+           WHERE approval_id = ? AND status = 'pending'`,
+        )
+        .run(
+          resolutionStatus,
+          JSON.stringify(resolutionPayload),
+          nowIso,
+          input.approvalId,
+        );
+
+      if (updated.changes === 0) {
+        throw new P2pHttpError(
+          409,
+          "approval_already_resolved",
+          `Approval "${input.approvalId}" has already been resolved`,
+        );
+      }
+
+      db.query(
+        `UPDATE thread_runs
+         SET status = 'running', pause_reason = NULL, updated_at = ?
+         WHERE run_id = ? AND status = 'paused'`,
+      ).run(nowIso, approval.run_id);
+
+      const ev = this.appendThreadEventLocked(db, {
+        channelId: input.channelId,
+        threadId: approval.thread_id,
+        threadTitle: threadRow.thread_title,
+        eventId,
+        eventType: "approval_resolved",
+        isTerminal: false,
+        runId: approval.run_id,
+        agentId: approval.agent_id,
+        activityState: {
+          p2p_brokered: true,
+          p2p_stop_generation: threadRow.stop_generation,
+          approval_id: input.approvalId,
+          resolution: resolutionPayload,
+        },
+        status: "running",
+        stopGeneration: threadRow.stop_generation,
+        createdAt: nowIso,
+      });
+      emittedEvents.push(ev);
+
+      if (input.eventId?.trim()) {
+        db.query(
+          `INSERT INTO processed_events (channel_id, event_id, created_at)
+           VALUES (?, ?, ?)`,
+        ).run(input.channelId, eventId, nowIso);
+      }
+
+      const targetMember = manifest.members.find(
+        (m) => m.agent_id === approval.agent_id,
+      );
+      if (targetMember && targetMember.kind === "hostAgent") {
+        const runRow = db
+          .query(`SELECT acp_session_id FROM thread_runs WHERE run_id = ?`)
+          .get(approval.run_id) as { acp_session_id: string | null } | null;
+
+        this.schedulePeerDispatchLocked(db, {
+          manifest,
+          targetMember,
+          kind: "run_message",
+          stopGeneration: threadRow.stop_generation,
+          nowMs,
+          payload: {
+            channel_id: input.channelId,
+            thread_id: approval.thread_id,
+            run_id: approval.run_id,
+            acp_session_id: runRow?.acp_session_id ?? undefined,
+            event_id: eventId,
+            kind: "permission_response",
+            approval_id: input.approvalId,
+            choices_id: approval.choices_id ?? undefined,
+            ...(input.optionId !== undefined && input.optionId !== null
+              ? { option_id: input.optionId }
+              : {}),
+            ...(Array.isArray(input.answers) ? { answers: input.answers } : {}),
+            cancelled,
+            stop_generation: threadRow.stop_generation,
+            owner_url: this.peerUrl,
+          },
+          outboundDispatches,
+        });
+      }
+
+      return {
+        status: "resolved",
+        channel_id: input.channelId,
+        thread_id: approval.thread_id,
+        approval_id: input.approvalId,
+        run_id: approval.run_id,
+        thread_seq: ev.thread_seq,
+        stop_generation: threadRow.stop_generation,
+      };
+    });
+
+    this.emitThreadEvents(emittedEvents);
+    this.executeOutboundDispatches(outboundDispatches);
+    return result;
+  }
+
+  claimPhoneHop(input: ClaimPhoneHopInput): ClaimPhoneHopResult {
+    const nowIso = new Date(this.nowMs()).toISOString();
+    const emittedEvents: P2pThreadEventFrame[] = [];
+
+    const result = this.runInImmediateTx<ClaimPhoneHopResult>((db) => {
+      const manifest = this.loadManifestRow(db, input.channelId);
+      if (!manifest) {
+        throw new P2pHttpError(
+          404,
+          "channel_not_found",
+          `Channel "${input.channelId}" not found`,
+        );
+      }
+
+      const runRow = db
+        .query(
+          `SELECT run_id, channel_id, thread_id, agent_id, agent_kind,
+                  placeholder_message_id, trigger_message_id, depth, status,
+                  stop_generation, system_prompt_override, queued_coalesced_prompt
+           FROM thread_runs
+           WHERE run_id = ? AND channel_id = ?`,
+        )
+        .get(input.runId, input.channelId) as {
+        run_id: string;
+        channel_id: string;
+        thread_id: string;
+        agent_id: string;
+        agent_kind: string;
+        placeholder_message_id: string | null;
+        trigger_message_id: string | null;
+        depth: number;
+        status: string;
+        stop_generation: number;
+        system_prompt_override: string | null;
+        queued_coalesced_prompt: string | null;
+      } | null;
+
+      if (!runRow) {
+        throw new P2pHttpError(
+          404,
+          "run_not_found",
+          `Run "${input.runId}" not found`,
+        );
+      }
+
+      const threadRow = db
+        .query(
+          `SELECT thread_title, stop_generation
+           FROM threads WHERE channel_id = ? AND thread_id = ?`,
+        )
+        .get(input.channelId, runRow.thread_id) as {
+        thread_title: string;
+        stop_generation: number;
+      } | null;
+      if (!threadRow) {
+        throw new P2pHttpError(404, "thread_not_found", "Thread not found");
+      }
+
+      if (runRow.stop_generation < threadRow.stop_generation) {
+        throw new P2pHttpError(
+          409,
+          "stale_stop_generation",
+          "Thread was stopped; phone hop is stale",
+          { current_stop_generation: threadRow.stop_generation },
+        );
+      }
+
+      const claimed = db
+        .query(
+          `UPDATE thread_runs
+           SET status = 'running', pause_reason = NULL, updated_at = ?
+           WHERE run_id = ? AND status = 'queued_awaiting_phone'`,
+        )
+        .run(nowIso, input.runId);
+
+      if (claimed.changes === 0) {
+        throw new P2pHttpError(
+          409,
+          runRow.status === "running" ? "hop_already_claimed" : "hop_not_claimable",
+          `Run "${input.runId}" cannot be claimed (status: ${runRow.status})`,
+        );
+      }
+
+      const ev = this.appendThreadEventLocked(db, {
+        channelId: input.channelId,
+        threadId: runRow.thread_id,
+        threadTitle: threadRow.thread_title,
+        eventId: crypto.randomUUID(),
+        eventType: "phone_hop_claimed",
+        isTerminal: false,
+        messageId: runRow.placeholder_message_id,
+        runId: runRow.run_id,
+        agentId: runRow.agent_id,
+        role: "assistant",
+        activityState: {
+          p2p_brokered: true,
+          p2p_stop_generation: threadRow.stop_generation,
+          claimed_by_phone: true,
+        },
+        status: "streaming",
+        stopGeneration: threadRow.stop_generation,
+        createdAt: nowIso,
+      });
+      emittedEvents.push(ev);
+
+      return {
+        status: "claimed",
+        run_id: runRow.run_id,
+        channel_id: input.channelId,
+        thread_id: runRow.thread_id,
+        thread_title: threadRow.thread_title,
+        agent_id: runRow.agent_id,
+        agent_kind: runRow.agent_kind,
+        placeholder_message_id: runRow.placeholder_message_id,
+        trigger_message_id: runRow.trigger_message_id,
+        depth: runRow.depth,
+        stop_generation: threadRow.stop_generation,
+        system_prompt_override: runRow.system_prompt_override,
+        prompt: runRow.queued_coalesced_prompt ?? "",
+        thread_seq: ev.thread_seq,
+      };
+    });
+
+    this.emitThreadEvents(emittedEvents);
+    return result;
+  }
+
+  // ─── Sync & State Queries (Never Expose Keys) ─────────────────────────────
+
+  syncThreads(
+    channelId: string,
+    opts?: { cursors?: Record<string, number>; limit?: number },
+  ): {
+    channel_id: string;
+    manifest_version: number;
+    threads: Array<{
+      thread_id: string;
+      thread_title: string;
+      last_seq: number;
+      stop_generation: number;
+      updated_at: string;
+    }>;
+    events: P2pThreadEventFrame[];
+    pending_approvals: Array<Record<string, unknown>>;
+    queued_phone_hops: Array<Record<string, unknown>>;
+    next_cursors: Record<string, number>;
+    has_more: boolean;
+  } {
+    const db = this.requireDb();
+    try {
+      const manifest = this.loadManifestRow(db, channelId);
+      if (!manifest) {
+        throw new P2pHttpError(
+          404,
+          "channel_not_found",
+          `Channel "${channelId}" not found`,
+        );
+      }
+
+      const rawLimit = opts?.limit ?? DEFAULT_P2P_SYNC_LIMIT;
+      const limit = Math.max(
+        1,
+        Math.min(
+          MAX_P2P_SYNC_LIMIT,
+          Number.isFinite(rawLimit) ? Math.floor(rawLimit) : DEFAULT_P2P_SYNC_LIMIT,
+        ),
+      );
+      const cursors = opts?.cursors ?? {};
+
+      const threadRows = db
+        .query(
+          `SELECT thread_id, thread_title, last_seq, stop_generation, updated_at
+           FROM threads WHERE channel_id = ? ORDER BY thread_id ASC`,
+        )
+        .all(channelId) as Array<{
+        thread_id: string;
+        thread_title: string;
+        last_seq: number;
+        stop_generation: number;
+        updated_at: string;
+      }>;
+
+      const titleByThread = new Map<string, string>();
+      const nextCursors: Record<string, number> = {};
+      for (const [tid, seq] of Object.entries(cursors)) {
+        if (Number.isFinite(seq) && seq >= 0) {
+          nextCursors[tid] = Math.floor(seq);
+        }
+      }
+      for (const th of threadRows) {
+        titleByThread.set(th.thread_id, th.thread_title);
+        if (nextCursors[th.thread_id] === undefined) {
+          nextCursors[th.thread_id] = 0;
+        }
+      }
+
+      // Collect unseen events across threads in deterministic order up to limit + 1.
+      const collected: P2pThreadEventFrame[] = [];
+      let hasMore = false;
+
+      for (const th of threadRows) {
+        const afterSeq = Math.max(0, Math.floor(cursors[th.thread_id] ?? 0));
+        if (th.last_seq <= afterSeq) continue;
+
+        const remaining = limit + 1 - collected.length;
+        if (remaining <= 0) {
+          hasMore = true;
+          break;
+        }
+
+        const rows = db
+          .query(
+            `SELECT channel_id, thread_id, thread_seq, event_id, event_type,
+                    is_terminal, message_id, run_id, agent_id, role, content,
+                    mentions_json, attachments_json, tool_calls_json,
+                    tool_responses_json, activity_state_json, status,
+                    error_message, stop_generation, created_at
+             FROM thread_events
+             WHERE channel_id = ? AND thread_id = ? AND thread_seq > ?
+             ORDER BY thread_seq ASC
+             LIMIT ?`,
+          )
+          .all(channelId, th.thread_id, afterSeq, remaining) as Array<
+          Record<string, unknown>
+        >;
+
+        for (const r of rows) {
+          if (collected.length >= limit) {
+            hasMore = true;
+            break;
+          }
+          const frame: P2pThreadEventFrame = {
+            type: "p2p_thread_event",
+            channel_id: String(r.channel_id),
+            thread_id: String(r.thread_id),
+            thread_title: titleByThread.get(String(r.thread_id)) ?? "",
+            thread_seq: Number(r.thread_seq),
+            event_id: String(r.event_id),
+            event_type: String(r.event_type),
+            is_terminal: Number(r.is_terminal) === 1,
+            message_id: typeof r.message_id === "string" ? r.message_id : null,
+            run_id: typeof r.run_id === "string" ? r.run_id : null,
+            agent_id: typeof r.agent_id === "string" ? r.agent_id : null,
+            role: typeof r.role === "string" ? r.role : null,
+            content: typeof r.content === "string" ? r.content : null,
+            ...(typeof r.mentions_json === "string"
+              ? { mentions: parseJsonSafe<string[]>(r.mentions_json, []) }
+              : {}),
+            ...(typeof r.attachments_json === "string"
+              ? {
+                  attachments: parseJsonSafe<HitlAttachment[]>(
+                    r.attachments_json,
+                    [],
+                  ),
+                }
+              : {}),
+            ...(typeof r.tool_calls_json === "string"
+              ? {
+                  tool_calls: parseJsonSafe<Record<string, unknown>[]>(
+                    r.tool_calls_json,
+                    [],
+                  ),
+                }
+              : {}),
+            ...(typeof r.tool_responses_json === "string"
+              ? {
+                  tool_responses: parseJsonSafe<Record<string, unknown>[]>(
+                    r.tool_responses_json,
+                    [],
+                  ),
+                }
+              : {}),
+            ...(typeof r.activity_state_json === "string"
+              ? {
+                  activity_state: parseJsonSafe<Record<string, unknown> | null>(
+                    r.activity_state_json,
+                    null,
+                  ),
+                }
+              : {}),
+            status: typeof r.status === "string" ? r.status : null,
+            error_message:
+              typeof r.error_message === "string" ? r.error_message : null,
+            stop_generation: Number(r.stop_generation ?? 0),
+            created_at: String(r.created_at),
+          };
+          collected.push(frame);
+          const prevCursor = nextCursors[frame.thread_id] ?? 0;
+          if (frame.thread_seq > prevCursor) {
+            nextCursors[frame.thread_id] = frame.thread_seq;
+          }
+        }
+        if (hasMore) break;
+      }
+
+      const pendingApprovals = (
+        db
+          .query(
+            `SELECT approval_id, channel_id, thread_id, run_id, agent_id, kind,
+                    choices_id, tool_name, prompt, options_json, questions_json,
+                    status, stop_generation, created_at
+             FROM pending_approvals
+             WHERE channel_id = ? AND status = 'pending'
+             ORDER BY created_at ASC`,
+          )
+          .all(channelId) as Array<Record<string, unknown>>
+      ).map((r) => ({
+        approval_id: String(r.approval_id),
+        channel_id: String(r.channel_id),
+        thread_id: String(r.thread_id),
+        run_id: String(r.run_id),
+        agent_id: String(r.agent_id),
+        kind: String(r.kind),
+        choices_id: typeof r.choices_id === "string" ? r.choices_id : null,
+        tool_name: typeof r.tool_name === "string" ? r.tool_name : null,
+        prompt: typeof r.prompt === "string" ? r.prompt : null,
+        ...(typeof r.options_json === "string"
+          ? {
+              options: parseJsonSafe<HostRunEventOption[]>(r.options_json, []),
+            }
+          : {}),
+        ...(typeof r.questions_json === "string"
+          ? { questions: parseJsonSafe<QuestionSpec[]>(r.questions_json, []) }
+          : {}),
+        status: String(r.status),
+        stop_generation: Number(r.stop_generation ?? 0),
+        created_at: String(r.created_at),
+      }));
+
+      const queuedPhoneHops = (
+        db
+          .query(
+            `SELECT run_id, channel_id, thread_id, agent_id, agent_kind,
+                    placeholder_message_id, trigger_message_id, depth, status,
+                    stop_generation, system_prompt_override, queued_coalesced_prompt,
+                    created_at
+             FROM thread_runs
+             WHERE channel_id = ? AND status = 'queued_awaiting_phone'
+             ORDER BY created_at ASC`,
+          )
+          .all(channelId) as Array<Record<string, unknown>>
+      ).map((r) => ({
+        run_id: String(r.run_id),
+        channel_id: String(r.channel_id),
+        thread_id: String(r.thread_id),
+        thread_title: titleByThread.get(String(r.thread_id)) ?? "",
+        agent_id: String(r.agent_id),
+        agent_kind: String(r.agent_kind),
+        placeholder_message_id:
+          typeof r.placeholder_message_id === "string"
+            ? r.placeholder_message_id
+            : null,
+        trigger_message_id:
+          typeof r.trigger_message_id === "string"
+            ? r.trigger_message_id
+            : null,
+        depth: Number(r.depth ?? 0),
+        status: String(r.status),
+        stop_generation: Number(r.stop_generation ?? 0),
+        prompt:
+          typeof r.queued_coalesced_prompt === "string"
+            ? r.queued_coalesced_prompt
+            : "",
+        created_at: String(r.created_at),
+      }));
+
+      return {
+        channel_id: channelId,
+        manifest_version: manifest.manifest_version,
+        threads: threadRows,
+        events: collected,
+        pending_approvals: pendingApprovals,
+        queued_phone_hops: queuedPhoneHops,
+        next_cursors: nextCursors,
+        has_more: hasMore,
+      };
+    } catch (err) {
+      if (err instanceof P2pHttpError || err instanceof P2pStoreUnavailableError) {
+        throw err;
+      }
+      if (isSqliteError(err)) {
+        throw new P2pStoreUnavailableError(
+          `Sync query failed: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Returns sanitized channel state for `GET /p2p/channels/:id/state` and
+   * offline `get_team_channel`. Strictly omits `channel_p2p_key` and
+   * `prev_p2p_key`.
+   */
+  getChannelState(channelId: string): Record<string, unknown> {
+    const db = this.requireDb();
+    try {
+      const manifest = this.loadManifestRow(db, channelId);
+      if (!manifest) {
+        throw new P2pHttpError(
+          404,
+          "channel_not_found",
+          `Channel "${channelId}" not found`,
+        );
+      }
+
+      const threads = db
+        .query(
+          `SELECT thread_id, thread_title, last_seq, stop_generation, updated_at
+           FROM threads WHERE channel_id = ? ORDER BY updated_at DESC, thread_id ASC`,
+        )
+        .all(channelId) as Array<{
+        thread_id: string;
+        thread_title: string;
+        last_seq: number;
+        stop_generation: number;
+        updated_at: string;
+      }>;
+
+      const threadCursors: Record<string, number> = {};
+      for (const th of threads) {
+        threadCursors[th.thread_id] = th.last_seq;
+      }
+
+      const activeThreadRuns = db
+        .query(
+          `SELECT run_id, thread_id, agent_id, agent_kind, placeholder_message_id,
+                  depth, status, pause_reason, stop_generation, created_at, updated_at
+           FROM thread_runs
+           WHERE channel_id = ? AND status IN ('running', 'queued', 'paused', 'queued_awaiting_phone')
+           ORDER BY created_at ASC`,
+        )
+        .all(channelId) as Array<Record<string, unknown>>;
+
+      const pendingCountRow = db
+        .query(
+          `SELECT COUNT(*) AS cnt FROM pending_approvals
+           WHERE channel_id = ? AND status = 'pending'`,
+        )
+        .get(channelId) as { cnt: number } | null;
+
+      return {
+        id: manifest.channel_id,
+        channel_id: manifest.channel_id,
+        name: manifest.name,
+        description: manifest.description,
+        charter: manifest.charter,
+        p2p_mode: true,
+        lead_agent_id: manifest.lead_agent_id,
+        owner_agent_id: manifest.owner_agent_id,
+        manifest_version: manifest.manifest_version,
+        turn_depth_limit: manifest.turn_depth_limit,
+        owner_reachable: true,
+        member_agent_ids: manifest.members.map((m) => m.agent_id),
+        members: manifest.members,
+        thread_cursors: threadCursors,
+        threads,
+        active_thread_runs: activeThreadRuns,
+        pending_approvals_count: Number(pendingCountRow?.cnt ?? 0),
+        updated_at: manifest.updated_at,
+      };
+    } catch (err) {
+      if (err instanceof P2pHttpError || err instanceof P2pStoreUnavailableError) {
+        throw err;
+      }
+      if (isSqliteError(err)) {
+        throw new P2pStoreUnavailableError(
+          `State query failed: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  // ─── Peer Delivery Queue (Retry Scheduler + Cancel Tombstones) ────────────
+
+  enqueuePeerDelivery(entry: {
+    channelId: string;
+    targetAgentId: string;
+    peerUrl: string;
+    kind: "run_start" | "run_message" | "run_cancel" | "run_event";
+    payload: Record<string, unknown>;
+    stopGeneration?: number;
+  }): number {
+    const nowMs = this.nowMs();
+    return this.runInImmediateTx((db) => {
+      const res = db
+        .query(
+          `INSERT INTO peer_delivery_queue (
+             channel_id, target_agent_id, peer_url, kind, payload_json,
+             attempts, next_attempt_at, stop_generation
+           ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+        )
+        .run(
+          entry.channelId,
+          entry.targetAgentId,
+          entry.peerUrl.trim(),
+          entry.kind,
+          JSON.stringify(entry.payload),
+          nowMs,
+          entry.stopGeneration ?? 0,
+        );
+      return Number(res.lastInsertRowid);
+    });
+  }
+
+  getPendingPeerDeliveries(channelId?: string): Array<{
+    id: number;
+    channel_id: string;
+    target_agent_id: string;
+    peer_url: string;
+    kind: string;
+    payload: Record<string, unknown>;
+    attempts: number;
+    next_attempt_at: number;
+    stop_generation: number;
+  }> {
+    const db = this.requireDb();
+    const rows = (
+      channelId
+        ? db
+            .query(
+              `SELECT id, channel_id, target_agent_id, peer_url, kind,
+                      payload_json, attempts, next_attempt_at, stop_generation
+               FROM peer_delivery_queue WHERE channel_id = ? ORDER BY id ASC`,
+            )
+            .all(channelId)
+        : db
+            .query(
+              `SELECT id, channel_id, target_agent_id, peer_url, kind,
+                      payload_json, attempts, next_attempt_at, stop_generation
+               FROM peer_delivery_queue ORDER BY id ASC`,
+            )
+            .all()
+    ) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      id: Number(r.id),
+      channel_id: String(r.channel_id),
+      target_agent_id: String(r.target_agent_id),
+      peer_url: String(r.peer_url),
+      kind: String(r.kind),
+      payload: parseJsonSafe<Record<string, unknown>>(
+        typeof r.payload_json === "string" ? r.payload_json : "{}",
+        {},
+      ),
+      attempts: Number(r.attempts ?? 0),
+      next_attempt_at: Number(r.next_attempt_at ?? 0),
+      stop_generation: Number(r.stop_generation ?? 0),
+    }));
+  }
+
+  async flushPeerDeliveryQueue(overrideNowMs?: number): Promise<{
+    delivered: number;
+    retried: number;
+    dropped: number;
+  }> {
+    if (!this.isHealthy()) {
+      return { delivered: 0, retried: 0, dropped: 0 };
+    }
+    while (this.activeFlushPromise) {
+      await this.activeFlushPromise.catch(() => {});
+    }
+    if (!this.isHealthy()) {
+      return { delivered: 0, retried: 0, dropped: 0 };
+    }
+
+    const run = this.runFlushPeerDeliveryPass(overrideNowMs);
+    this.activeFlushPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.activeFlushPromise === run) {
+        this.activeFlushPromise = null;
+      }
+    }
+  }
+
+  private async runFlushPeerDeliveryPass(overrideNowMs?: number): Promise<{
+    delivered: number;
+    retried: number;
+    dropped: number;
+  }> {
+    let delivered = 0;
+    let retried = 0;
+    let dropped = 0;
+
+    {
+      const db = this.requireDb();
+      const nowMs = overrideNowMs ?? this.nowMs();
+      const dueRows = db
+        .query(
+          `SELECT id, channel_id, target_agent_id, peer_url, kind,
+                  payload_json, attempts, next_attempt_at, stop_generation
+           FROM peer_delivery_queue
+           WHERE next_attempt_at <= ?
+           ORDER BY id ASC
+           LIMIT 50`,
+        )
+        .all(nowMs) as Array<{
+        id: number;
+        channel_id: string;
+        target_agent_id: string;
+        peer_url: string;
+        kind: string;
+        payload_json: string;
+        attempts: number;
+        next_attempt_at: number;
+        stop_generation: number;
+      }>;
+
+      for (const row of dueRows) {
+        if (!this.isHealthy()) break;
+        const manifest = this.loadManifestRow(db, row.channel_id);
+        if (!manifest) {
+          db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(row.id);
+          dropped++;
+          continue;
+        }
+
+        const latestMember = manifest.members.find(
+          (m) => m.agent_id === row.target_agent_id,
+        );
+        const effectivePeerUrl = (
+          latestMember?.peer_url?.trim() ||
+          row.peer_url.trim()
+        ).replace(/\/+$/, "");
+
+        if (!effectivePeerUrl) {
+          const nextAttempts = row.attempts + 1;
+          db.query(
+            `UPDATE peer_delivery_queue
+             SET attempts = ?, next_attempt_at = ?
+             WHERE id = ?`,
+          ).run(
+            nextAttempts,
+            nowMs + getRetryBackoffMs(nextAttempts),
+            row.id,
+          );
+          retried++;
+          continue;
+        }
+
+        let pathAndQuery: string;
+        if (row.kind === "run_start") {
+          pathAndQuery = "/p2p/peers/run_start";
+        } else if (row.kind === "run_message") {
+          pathAndQuery = "/p2p/peers/run_message";
+        } else if (row.kind === "run_cancel") {
+          pathAndQuery = "/p2p/peers/run_cancel";
+        } else if (row.kind === "run_event") {
+          const parsed = parseJsonSafe<Record<string, unknown>>(
+            row.payload_json,
+            {},
+          );
+          const runId = String(parsed.run_id ?? "");
+          pathAndQuery = `/p2p/channels/${encodeURIComponent(row.channel_id)}/runs/${encodeURIComponent(runId)}/events`;
+        } else {
+          db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(row.id);
+          dropped++;
+          continue;
+        }
+
+        const senderAgentId = this.resolveSelfAgentIdForManifest(manifest);
+        const bodyBytes = Buffer.from(row.payload_json, "utf8");
+        const headers = signP2pRequest({
+          channelId: row.channel_id,
+          senderAgentId,
+          manifestVersion: manifest.manifest_version,
+          key: manifest.channel_p2p_key,
+          method: "POST",
+          pathAndQuery,
+          rawBodyBytes: bodyBytes,
+          timestampMs: nowMs,
+        });
+
+        try {
+          const res = await this.fetchFn(`${effectivePeerUrl}${pathAndQuery}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...headers,
+            },
+            body: bodyBytes,
+          });
+
+          if (res.ok || res.status === 404 || res.status === 409) {
+            // 2xx delivered; 404/409 (stale_stop_generation / terminal_already_recorded)
+            // are terminal and should not be retried forever.
+            db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(row.id);
+            if (res.ok) delivered++;
+            else dropped++;
+          } else {
+            const nextAttempts = row.attempts + 1;
+            db.query(
+              `UPDATE peer_delivery_queue
+               SET attempts = ?, next_attempt_at = ?, peer_url = ?
+               WHERE id = ?`,
+            ).run(
+              nextAttempts,
+              nowMs + getRetryBackoffMs(nextAttempts),
+              effectivePeerUrl,
+              row.id,
+            );
+            retried++;
+          }
+        } catch {
+          const nextAttempts = row.attempts + 1;
+          db.query(
+            `UPDATE peer_delivery_queue
+             SET attempts = ?, next_attempt_at = ?, peer_url = ?
+             WHERE id = ?`,
+          ).run(
+            nextAttempts,
+            nowMs + getRetryBackoffMs(nextAttempts),
+            effectivePeerUrl,
+            row.id,
+          );
+          retried++;
+        }
+      }
+    }
+
+    return { delivered, retried, dropped };
+  }
+
+  // ─── Local Channel-Mode FIFO Queue Helpers (claude --channels) ────────────
+
+  enqueueLocalChannelModeTurn(entry: {
+    runId: string;
+    channelId: string;
+    threadId: string;
+    stopGeneration: number;
+    ownerUrl?: string | null;
+    kind: "turn" | "approval_resume";
+    prompt: string;
+    systemPrompt?: string | null;
+  }): LocalChannelModeQueueEntry {
+    const nowIso = new Date(this.nowMs()).toISOString();
+    return this.runInImmediateTx((db) => {
+      const res = db
+        .query(
+          `INSERT INTO local_channel_mode_queue (
+             run_id, channel_id, thread_id, stop_generation, owner_url,
+             kind, prompt, system_prompt, status, enqueued_at, started_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, NULL)`,
+        )
+        .run(
+          entry.runId,
+          entry.channelId,
+          entry.threadId,
+          entry.stopGeneration,
+          entry.ownerUrl ?? null,
+          entry.kind,
+          entry.prompt,
+          entry.systemPrompt ?? null,
+          nowIso,
+        );
+      return {
+        queue_id: Number(res.lastInsertRowid),
+        run_id: entry.runId,
+        channel_id: entry.channelId,
+        thread_id: entry.threadId,
+        stop_generation: entry.stopGeneration,
+        owner_url: entry.ownerUrl ?? null,
+        kind: entry.kind,
+        prompt: entry.prompt,
+        system_prompt: entry.systemPrompt ?? null,
+        status: "queued",
+        enqueued_at: nowIso,
+        started_at: null,
+      };
+    });
+  }
+
+  popNextLocalChannelModeTurn(): LocalChannelModeQueueEntry | null {
+    const nowIso = new Date(this.nowMs()).toISOString();
+    return this.runInImmediateTx((db) => {
+      const active = db
+        .query(
+          `SELECT queue_id FROM local_channel_mode_queue WHERE status = 'active' LIMIT 1`,
+        )
+        .get();
+      if (active) return null;
+
+      const next = db
+        .query(
+          `SELECT queue_id, run_id, channel_id, thread_id, stop_generation,
+                  owner_url, kind, prompt, system_prompt, status, enqueued_at, started_at
+           FROM local_channel_mode_queue
+           WHERE status = 'queued'
+           ORDER BY queue_id ASC
+           LIMIT 1`,
+        )
+        .get() as LocalChannelModeQueueEntry | null;
+      if (!next) return null;
+
+      db.query(
+        `UPDATE local_channel_mode_queue
+         SET status = 'active', started_at = ?
+         WHERE queue_id = ?`,
+      ).run(nowIso, next.queue_id);
+
+      return {
+        ...next,
+        status: "active",
+        started_at: nowIso,
+      };
+    });
+  }
+
+  getActiveLocalChannelModeTurn(): LocalChannelModeQueueEntry | null {
+    const db = this.requireDb();
+    return (
+      (db
+        .query(
+          `SELECT queue_id, run_id, channel_id, thread_id, stop_generation,
+                  owner_url, kind, prompt, system_prompt, status, enqueued_at, started_at
+           FROM local_channel_mode_queue
+           WHERE status = 'active'
+           ORDER BY queue_id ASC
+           LIMIT 1`,
+        )
+        .get() as LocalChannelModeQueueEntry | null) ?? null
+    );
+  }
+
+  releaseLocalChannelModeTurn(
+    selector: { queueId?: number; runId?: string },
+    nextStatus: "completed" | "paused" | "cancelled" | "failed",
+  ): boolean {
+    return this.runInImmediateTx((db) => {
+      if (typeof selector.queueId === "number") {
+        const res = db
+          .query(
+            `UPDATE local_channel_mode_queue
+             SET status = ?
+             WHERE queue_id = ? AND status IN ('active', 'queued')`,
+          )
+          .run(nextStatus, selector.queueId);
+        return res.changes > 0;
+      }
+      if (selector.runId) {
+        const res = db
+          .query(
+            `UPDATE local_channel_mode_queue
+             SET status = ?
+             WHERE run_id = ? AND status = 'active'`,
+          )
+          .run(nextStatus, selector.runId);
+        return res.changes > 0;
+      }
+      return false;
+    });
+  }
+
+  // ─── Lifecycle ────────────────────────────────────────────────────────────
+
+  close(): void {
+    this.closed = true;
+    if (this.retryTimer) {
+      clearInterval(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.eventListeners.clear();
+    this.closeDbQuietly();
+  }
+}

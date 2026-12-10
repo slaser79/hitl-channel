@@ -16,6 +16,7 @@ export interface MdnsMeta {
   mode?: string;
   harness?: string;
   capabilities?: Partial<InstanceCapabilities>;
+  peerUrl?: string | null;
 }
 
 /**
@@ -57,6 +58,9 @@ export function startMDNS(
         }
       }
       txt.capabilities = JSON.stringify(caps);
+    }
+    if (typeof meta?.peerUrl === "string" && meta.peerUrl.trim().length > 0) {
+      txt.peerUrl = meta.peerUrl.trim();
     }
 
     advertisedService = bonjour.publish({
