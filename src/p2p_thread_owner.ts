@@ -31,6 +31,8 @@ import { Database } from "bun:sqlite";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import { dirname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 import type {
@@ -588,6 +590,7 @@ function isDisallowedIpv4(octets: [number, number, number, number]): boolean {
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / metadata)
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a >= 224) return true; // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved/broadcast)
   return false;
 }
 
@@ -989,6 +992,129 @@ export type WakeDnsLookupFn = (
   options: { all: true },
 ) => Promise<Array<{ address: string; family?: number }>>;
 
+export interface PinnedWakeAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export interface WakeTransportParams {
+  endpoint: string;
+  wakeToken: string;
+  body: string;
+  signal: AbortSignal;
+  pinnedAddress: PinnedWakeAddress | null;
+}
+
+export type WakeTransportFn = (
+  params: WakeTransportParams,
+) => Promise<{ ok: boolean; status: number }>;
+
+/**
+ * Default production blind-wake HTTP/HTTPS transport that pins the TCP
+ * connection to an already-validated IP address (eliminating DNS rebinding
+ * TOCTOU), preserves TLS SNI (`servername`) and `Host` header, enforces
+ * `AbortSignal` cancellation, and fails closed on `3xx` redirects.
+ */
+export function sendPinnedWakeHttpRequest(
+  params: WakeTransportParams,
+  impl?: {
+    httpsRequest?: typeof https.request;
+    httpRequest?: typeof http.request;
+  },
+): Promise<{ ok: boolean; status: number }> {
+  const parsedUrl = new URL(params.endpoint);
+  const isHttps = parsedUrl.protocol === "https:";
+  const rawHost = parsedUrl.hostname;
+  const unbracketedHost =
+    rawHost.startsWith("[") && rawHost.endsWith("]")
+      ? rawHost.slice(1, -1)
+      : rawHost;
+  const port = parsedUrl.port
+    ? Number(parsedUrl.port)
+    : isHttps
+      ? 443
+      : 80;
+  const bodyBytes = Buffer.from(params.body, "utf8");
+  const pinned = params.pinnedAddress;
+
+  const lookup = pinned
+    ? (
+        _hostname: string,
+        options: unknown,
+        callback?: (
+          err: NodeJS.ErrnoException | null,
+          address: string | Array<{ address: string; family: number }>,
+          family?: number,
+        ) => void,
+      ) => {
+        const cb =
+          typeof options === "function"
+            ? (options as NonNullable<typeof callback>)
+            : callback!;
+        if (
+          typeof options === "object" &&
+          options !== null &&
+          (options as { all?: boolean }).all
+        ) {
+          cb(null, [{ address: pinned.address, family: pinned.family }]);
+        } else {
+          cb(null, pinned.address, pinned.family);
+        }
+      }
+    : undefined;
+
+  const requestOptions: https.RequestOptions = {
+    hostname: unbracketedHost,
+    port,
+    path: parsedUrl.pathname,
+    method: "POST",
+    headers: {
+      Host: parsedUrl.host,
+      "Content-Type": "application/json",
+      "Content-Length": String(bodyBytes.byteLength),
+      Authorization: `Bearer ${params.wakeToken}`,
+    },
+    signal: params.signal,
+    ...(isHttps ? { servername: unbracketedHost } : {}),
+    ...(lookup ? { lookup: lookup as https.RequestOptions["lookup"] } : {}),
+  };
+
+  const requestFn = isHttps
+    ? (impl?.httpsRequest ?? https.request)
+    : (impl?.httpRequest ?? http.request);
+
+  return new Promise<{ ok: boolean; status: number }>((resolve, reject) => {
+    if (params.signal.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    let settled = false;
+    const req = requestFn(requestOptions, (res) => {
+      if (settled) {
+        res.resume();
+        return;
+      }
+      const status = res.statusCode ?? 0;
+      res.resume();
+      if (status >= 300 && status < 400) {
+        settled = true;
+        reject(new TypeError("Redirect blocked"));
+        return;
+      }
+      settled = true;
+      resolve({ ok: status >= 200 && status < 300, status });
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    req.end(params.body);
+  });
+}
+
 export interface P2pThreadOwnerOptions {
   instanceId: string;
   dbPath?: string;
@@ -1004,6 +1130,7 @@ export interface P2pThreadOwnerOptions {
   wakeDebounceMs?: number;
   wakeTimeoutMs?: number;
   wakeDnsLookupFn?: WakeDnsLookupFn;
+  wakeTransportFn?: WakeTransportFn;
 }
 
 interface OutboundDispatchTask {
@@ -1090,10 +1217,16 @@ export class P2pThreadOwner {
   private peerUrl: string | null;
   private readonly nowMs: () => number;
   private readonly fetchFn: typeof fetch;
+  private readonly hasCustomFetchFn: boolean;
   private hasConnectedPhoneClients: () => boolean;
   private readonly wakeDebounceMs: number;
   private readonly wakeTimeoutMs: number;
   private readonly wakeDnsLookupFn: WakeDnsLookupFn;
+  private readonly wakeTransportFn: WakeTransportFn | null;
+  private readonly activeWakeControllers = new Map<
+    string,
+    Set<AbortController>
+  >();
   private readonly lastWakeByChannel = new Map<
     string,
     { sentAtMs: number; eventType: P2pWakeEventType }
@@ -1124,6 +1257,7 @@ export class P2pThreadOwner {
     this.peerUrl = opts.peerUrl ?? null;
     this.nowMs = opts.nowMs ?? (() => Date.now());
     this.fetchFn = opts.fetchFn ?? globalThis.fetch;
+    this.hasCustomFetchFn = Boolean(opts.fetchFn);
     this.hasConnectedPhoneClients = opts.hasConnectedPhoneClients ?? (() => false);
     this.wakeDebounceMs =
       typeof opts.wakeDebounceMs === "number" &&
@@ -1140,6 +1274,7 @@ export class P2pThreadOwner {
     this.wakeDnsLookupFn =
       opts.wakeDnsLookupFn ??
       ((hostname, options) => dnsLookup(hostname, options));
+    this.wakeTransportFn = opts.wakeTransportFn ?? null;
     this.localDispatch = opts.localDispatch ?? {};
     this.channelModeSendNotification = opts.channelMode?.sendNotification ?? null;
     this.channelModeTurnTimeoutMs = this.resolveChannelModeTurnTimeoutMs(
@@ -1975,7 +2110,8 @@ export class P2pThreadOwner {
         ? input.turn_depth_limit
         : 4;
 
-    return this.runInImmediateTx((db) => {
+    let shouldAbortActiveWakes = false;
+    const result = this.runInImmediateTx((db) => {
       const existing = this.loadManifestRow(db, channelId);
       if (existing && existing.manifest_version > input.manifest_version) {
         throw new P2pHttpError(
@@ -2044,6 +2180,13 @@ export class P2pThreadOwner {
       if (wakeEnabled === 0) {
         this.lastWakeByChannel.delete(channelId);
       }
+      shouldAbortActiveWakes =
+        wakeEnabled === 0 ||
+        (existing !== null &&
+          (existing.owner_agent_id !== ownerAgentId ||
+            existing.wake_token !== wakeToken ||
+            existing.wake_endpoint !== wakeEndpoint ||
+            existing.channel_id_hash !== channelIdHash));
 
       db.query(
         `INSERT INTO channel_manifests (
@@ -2097,6 +2240,11 @@ export class P2pThreadOwner {
         instance_id: this.instanceId,
       };
     });
+
+    if (shouldAbortActiveWakes) {
+      this.abortActiveWakes(channelId);
+    }
+    return result;
   }
 
   revokeManifest(
@@ -2109,7 +2257,7 @@ export class P2pThreadOwner {
     reason?: string;
   } {
     const nowIso = new Date(this.nowMs()).toISOString();
-    return this.runInImmediateTx((db) => {
+    const result = this.runInImmediateTx((db) => {
       const existing = this.loadManifestRow(db, channelId);
       if (!existing) {
         return {
@@ -2163,6 +2311,11 @@ export class P2pThreadOwner {
         manifest_version: manifestVersion ?? existing.manifest_version,
       };
     });
+
+    if (result.revoked) {
+      this.abortActiveWakes(channelId);
+    }
+    return result;
   }
 
   /**
@@ -5647,6 +5800,36 @@ export class P2pThreadOwner {
 
   // ─── SPEC-HITL-APP-10849 Post-Commit Fail-Open Blind Wake Emitter ─────────
 
+  private abortActiveWakes(channelId?: string): void {
+    const cancelSet = (controllers: Set<AbortController> | undefined) => {
+      if (!controllers) return;
+      for (const ac of controllers) {
+        try {
+          if (!ac.signal.aborted) {
+            const err = new Error("Wake cancelled");
+            err.name = "AbortError";
+            ac.abort(err);
+          }
+        } catch {
+          // Ignore abort errors
+        }
+      }
+      controllers.clear();
+    };
+
+    if (channelId !== undefined) {
+      const existing = this.activeWakeControllers.get(channelId);
+      this.activeWakeControllers.delete(channelId);
+      cancelSet(existing);
+      return;
+    }
+
+    for (const controllers of this.activeWakeControllers.values()) {
+      cancelSet(controllers);
+    }
+    this.activeWakeControllers.clear();
+  }
+
   private maybeDispatchBlindWake(pendingWake: PendingBlindWake | null): void {
     if (!pendingWake || this.closed || !this.isHealthy()) return;
     const { manifest, eventType } = pendingWake;
@@ -5708,7 +5891,17 @@ export class P2pThreadOwner {
       eventType,
     });
 
+    const controller = new AbortController();
+    let activeSet = this.activeWakeControllers.get(manifest.channel_id);
+    if (!activeSet) {
+      activeSet = new Set<AbortController>();
+      this.activeWakeControllers.set(manifest.channel_id, activeSet);
+    }
+    activeSet.add(controller);
+
     void this.postBlindWake({
+      channelId: manifest.channel_id,
+      controller,
       endpoint: validEndpoint,
       wakeToken,
       channelIdHash,
@@ -5719,6 +5912,8 @@ export class P2pThreadOwner {
   }
 
   private async postBlindWake(params: {
+    channelId: string;
+    controller: AbortController;
     endpoint: string;
     wakeToken: string;
     channelIdHash: string;
@@ -5726,7 +5921,19 @@ export class P2pThreadOwner {
     seq: number;
     sentAtMs: number;
   }): Promise<void> {
+    const { controller } = params;
     const hashPrefix = params.channelIdHash.slice(0, 8);
+    const timeoutTimer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        const err = new Error("Wake request timed out");
+        err.name = "TimeoutError";
+        controller.abort(err);
+      }
+    }, this.wakeTimeoutMs);
+    if (typeof timeoutTimer.unref === "function") {
+      timeoutTimer.unref();
+    }
+
     try {
       const allowInsecure =
         process.env.HITL_ALLOW_INSECURE_WAKE_ENDPOINT === "1";
@@ -5737,27 +5944,35 @@ export class P2pThreadOwner {
           ? rawHost.slice(1, -1)
           : rawHost;
 
-      const skipDnsCheck =
-        isLiteralIpHost(host) || (allowInsecure && isStrictLoopbackHost(host));
-      if (!skipDnsCheck) {
-        let dnsTimer: ReturnType<typeof setTimeout> | null = null;
+      let pinnedAddress: PinnedWakeAddress | null = null;
+      if (isLiteralIpHost(host)) {
+        pinnedAddress = {
+          address: host,
+          family: host.includes(":") ? 6 : 4,
+        };
+      } else if (!(allowInsecure && isStrictLoopbackHost(host))) {
+        let onAbort: (() => void) | null = null;
         let resolved: Array<{ address: string; family?: number }>;
         try {
           resolved = await Promise.race([
             this.wakeDnsLookupFn(host, { all: true }),
             new Promise<never>((_resolve, reject) => {
-              dnsTimer = setTimeout(() => {
-                const err = new Error("Wake DNS lookup timed out");
-                err.name = "TimeoutError";
-                reject(err);
-              }, this.wakeTimeoutMs);
-              if (typeof dnsTimer.unref === "function") {
-                dnsTimer.unref();
+              if (controller.signal.aborted) {
+                reject(controller.signal.reason ?? new Error("Aborted"));
+                return;
               }
+              onAbort = () => {
+                reject(controller.signal.reason ?? new Error("Aborted"));
+              };
+              controller.signal.addEventListener("abort", onAbort, {
+                once: true,
+              });
             }),
           ]);
         } finally {
-          if (dnsTimer) clearTimeout(dnsTimer);
+          if (onAbort) {
+            controller.signal.removeEventListener("abort", onAbort);
+          }
         }
 
         if (!Array.isArray(resolved) || resolved.length === 0) {
@@ -5778,33 +5993,97 @@ export class P2pThreadOwner {
             return;
           }
         }
+        const first = resolved[0]!;
+        pinnedAddress = {
+          address: first.address,
+          family:
+            first.family === 6 || first.address.includes(":") ? 6 : 4,
+        };
       }
 
-      const res = await this.fetchFn(params.endpoint, {
-        method: "POST",
-        redirect: "error",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${params.wakeToken}`,
-        },
-        body: JSON.stringify({
-          channel_id_hash: params.channelIdHash,
-          event_type: params.eventType,
-          seq: params.seq,
-          sent_at_ms: params.sentAtMs,
-        }),
-        signal: AbortSignal.timeout(this.wakeTimeoutMs),
+      // Re-verify manifest ownership, enabled state, credentials, and abort
+      // status right after DNS resolution and immediately before sending.
+      if (this.closed || !this.isHealthy() || controller.signal.aborted) {
+        return;
+      }
+      const current = this.getManifestInternal(params.channelId);
+      if (
+        !current ||
+        !current.wake_enabled ||
+        !this.isOwnerForManifestInput(
+          current.owner_agent_id,
+          current.members,
+        ) ||
+        current.wake_token?.trim() !== params.wakeToken ||
+        current.wake_endpoint !== params.endpoint ||
+        current.channel_id_hash?.trim() !== params.channelIdHash ||
+        this.hasConnectedPhoneClients()
+      ) {
+        return;
+      }
+
+      const body = JSON.stringify({
+        channel_id_hash: params.channelIdHash,
+        event_type: params.eventType,
+        seq: params.seq,
+        sent_at_ms: params.sentAtMs,
       });
+
+      let res: { ok: boolean; status: number };
+      if (this.wakeTransportFn) {
+        res = await this.wakeTransportFn({
+          endpoint: params.endpoint,
+          wakeToken: params.wakeToken,
+          body,
+          signal: controller.signal,
+          pinnedAddress,
+        });
+      } else if (this.hasCustomFetchFn) {
+        const fetchRes = await this.fetchFn(params.endpoint, {
+          method: "POST",
+          redirect: "error",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${params.wakeToken}`,
+          },
+          body,
+          signal: controller.signal,
+        });
+        res = { ok: fetchRes.ok, status: fetchRes.status };
+      } else {
+        res = await sendPinnedWakeHttpRequest({
+          endpoint: params.endpoint,
+          wakeToken: params.wakeToken,
+          body,
+          signal: controller.signal,
+          pinnedAddress,
+        });
+      }
+
       if (!res.ok) {
         process.stderr.write(
           `[hitl-channel] P2P blind wake skipped/failed (hash=${hashPrefix}, event=${params.eventType}, status=${res.status})\n`,
         );
       }
     } catch (err) {
-      const status = err instanceof Error ? err.name : "error";
+      const reason = controller.signal.aborted ? controller.signal.reason : err;
+      const status = reason instanceof Error ? reason.name : "error";
+      if (controller.signal.aborted && status !== "TimeoutError") {
+        // Intentional revocation / close abort — drop silently.
+        return;
+      }
       process.stderr.write(
         `[hitl-channel] P2P blind wake skipped/failed (hash=${hashPrefix}, event=${params.eventType}, status=${status})\n`,
       );
+    } finally {
+      clearTimeout(timeoutTimer);
+      const set = this.activeWakeControllers.get(params.channelId);
+      if (set) {
+        set.delete(controller);
+        if (set.size === 0) {
+          this.activeWakeControllers.delete(params.channelId);
+        }
+      }
     }
   }
 
@@ -5812,6 +6091,7 @@ export class P2pThreadOwner {
 
   close(): void {
     this.closed = true;
+    this.abortActiveWakes();
     this.clearChannelTurnWatchdog();
     this.activeChannelTurn = null;
     this.p2pContextByMessageId.clear();

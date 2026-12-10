@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
+import http from "node:http";
 import { join } from "node:path";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { appendAudit, getAuditDir, sha256Hex } from "../audit.js";
 import { clients, replyBuffer, startHttpBridge } from "../http_bridge.js";
 import {
   computeP2pChannelIdHash,
+  isBlockedWakeIp,
   P2pThreadOwner,
+  sendPinnedWakeHttpRequest,
   validateWakeEndpointUrl,
 } from "../p2p_thread_owner.js";
 import type { P2pChannelMember, P2pWakeEventType } from "../types.js";
@@ -1034,6 +1037,11 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
         // Unspecified
         "https://0.0.0.0/api/v1/p2p/wake",
         "https://[::]/api/v1/p2p/wake",
+        // IPv4 multicast & reserved/broadcast (224.0.0.0/4 & 240.0.0.0/4)
+        "https://224.0.0.1/api/v1/p2p/wake",
+        "https://239.255.255.255/api/v1/p2p/wake",
+        "https://240.0.0.1/api/v1/p2p/wake",
+        "https://255.255.255.255/api/v1/p2p/wake",
         // Non-HTTPS without opt-in
         "http://relay.hitlrelay.app/api/v1/p2p/wake",
         "http://127.0.0.1:8000/api/v1/p2p/wake",
@@ -1052,6 +1060,9 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
       for (const u of blocked) {
         expect(validateWakeEndpointUrl(u)).toBeNull();
       }
+      expect(isBlockedWakeIp("224.0.0.1")).toBe(true);
+      expect(isBlockedWakeIp("255.255.255.255")).toBe(true);
+      expect(isBlockedWakeIp("34.117.59.81")).toBe(false);
     });
 
     it("allows strictly loopback HTTP only when HITL_ALLOW_INSECURE_WAKE_ENDPOINT=1 or allowInsecureLoopback=true", () => {
@@ -1201,6 +1212,274 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
       expect(wakeCalls.length).toBe(1);
       expect(wakeCalls[0]!.url).toBe(VALID_WAKE_ENDPOINT);
       expect(wakeCalls[0]!.body.event_type).toBe("thread_complete");
+    });
+
+    it("P1: aborts and suppresses wake if manifest disables wake, rotates token, demotes owner, revokes channel, or closes during async DNS lookup", async () => {
+      const scenarios = [
+        "disable_wake",
+        "rotate_token",
+        "demote_owner",
+        "revoke_channel",
+        "close_owner",
+      ] as const;
+
+      for (const scenario of scenarios) {
+        let resolveDns!: (addrs: Array<{ address: string; family?: number }>) => void;
+        let dnsStarted = false;
+        const { owner, wakeCalls } = createWakeHarness({
+          wakeDnsLookupFn: () => {
+            dnsStarted = true;
+            return new Promise((resolve) => {
+              resolveDns = resolve;
+            });
+          },
+        });
+        const channelId = `ch-abort-${scenario}`;
+        owner.upsertManifest(
+          makeWakeManifest({
+            channel_id: channelId,
+            manifest_version: 1,
+            channel_id_hash: computeP2pChannelIdHash(TEST_KEY_V1, channelId),
+          }),
+        );
+
+        const p = owner.postMessage({
+          channelId,
+          senderAgentId: "user",
+          content: "@foreground start before revocation",
+        });
+        owner.recordRunEvent({
+          channelId,
+          runId: p.spawned_run_ids[0]!,
+          kind: "completed",
+          output: "Finished while DNS pending.",
+        });
+        await waitFor(() => dnsStarted);
+
+        // Mutate manifest / close owner while DNS lookup is still in flight!
+        if (scenario === "disable_wake") {
+          owner.upsertManifest(
+            makeWakeManifest({
+              channel_id: channelId,
+              manifest_version: 2,
+              wake_enabled: false,
+              channel_id_hash: computeP2pChannelIdHash(TEST_KEY_V1, channelId),
+            }),
+          );
+        } else if (scenario === "rotate_token") {
+          owner.upsertManifest(
+            makeWakeManifest({
+              channel_id: channelId,
+              manifest_version: 2,
+              wake_token: "p2p_wk_rotated_new_token_1234567890abcdef",
+              channel_id_hash: computeP2pChannelIdHash(TEST_KEY_V1, channelId),
+            }),
+          );
+        } else if (scenario === "demote_owner") {
+          owner.upsertManifest(
+            makeWakeManifest({
+              channel_id: channelId,
+              manifest_version: 2,
+              owner_agent_id: "claude-code:inst-peer",
+              channel_id_hash: computeP2pChannelIdHash(TEST_KEY_V1, channelId),
+            }),
+          );
+        } else if (scenario === "revoke_channel") {
+          owner.revokeManifest(channelId, 1);
+        } else if (scenario === "close_owner") {
+          owner.close();
+        }
+
+        // Now resolve DNS with a valid public IP — wake MUST NOT be sent!
+        resolveDns([{ address: "34.117.59.81", family: 4 }]);
+        await flushMicrotasks(40);
+
+        expect(wakeCalls.length).toBe(0);
+      }
+    });
+
+    it("P1: aborts an in-flight HTTP wake immediately when manifest revokes/disables wake", async () => {
+      let capturedSignal: AbortSignal | undefined;
+      let fetchStarted = false;
+      const { owner } = createWakeHarness({
+        fetchHandler: async (url, init) => {
+          if (!url.includes("/api/v1/p2p/wake")) {
+            return new Response("ok", { status: 200 });
+          }
+          fetchStarted = true;
+          capturedSignal = init.signal ?? undefined;
+          return await new Promise<Response>((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () => {
+              reject(new Error("Aborted"));
+            });
+          });
+        },
+      });
+      owner.upsertManifest(makeWakeManifest({ manifest_version: 1 }));
+
+      const p = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@foreground start inflight abort test",
+      });
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: p.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "Done.",
+      });
+      await waitFor(() => fetchStarted);
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal!.aborted).toBe(false);
+
+      // Disabling wake aborts the active HTTP request immediately!
+      owner.upsertManifest(
+        makeWakeManifest({ manifest_version: 2, wake_enabled: false }),
+      );
+      expect(capturedSignal!.aborted).toBe(true);
+    });
+
+    it("P1: production pinned-IP transport pins the pre-validated IP & TLS servername without re-resolving DNS and blocks 3xx redirects", async () => {
+      // 1. Verify P2pThreadOwner default production path passes pre-validated IP + servername via wakeTransportFn
+      const dir = createTestTempDir("p2p-wake-pin-");
+      let dnsLookupCount = 0;
+      const capturedOptions: Array<Record<string, unknown>> = [];
+      let capturedBody = "";
+
+      const mockReqImpl = ((
+        options: Record<string, unknown>,
+        cb: (res: { statusCode?: number; resume: () => void }) => void,
+      ) => {
+        capturedOptions.push(options);
+        const listeners: Record<string, Array<(...args: unknown[]) => void>> = {};
+        return {
+          on(ev: string, fn: (...args: unknown[]) => void) {
+            (listeners[ev] ??= []).push(fn);
+            return this;
+          },
+          end(chunk?: string) {
+            capturedBody = chunk ?? "";
+            cb({ statusCode: 202, resume: () => {} });
+          },
+          destroy() {},
+        };
+      }) as unknown as typeof http.request;
+
+      const owner = new P2pThreadOwner({
+        instanceId: "inst-owner",
+        dbPath: join(dir, "p2p-channels-pin.db"),
+        retryPollMs: 0,
+        hasConnectedPhoneClients: () => false,
+        wakeDnsLookupFn: async (hostname) => {
+          dnsLookupCount++;
+          expect(hostname).toBe("relay.hitlrelay.app");
+          return [{ address: "34.117.59.81", family: 4 }];
+        },
+        wakeTransportFn: (params) =>
+          sendPinnedWakeHttpRequest(params, { httpsRequest: mockReqImpl as never }),
+      });
+      owners.push(owner);
+      owner.upsertManifest(makeWakeManifest());
+
+      const p = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@foreground pinned tls transport",
+      });
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: p.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "Done.",
+      });
+      await waitFor(() => capturedOptions.length === 1);
+
+      expect(dnsLookupCount).toBe(1);
+      const reqOpts = capturedOptions[0]!;
+      expect(reqOpts.servername).toBe("relay.hitlrelay.app");
+      expect((reqOpts.headers as Record<string, string>).Host).toBe(
+        "relay.hitlrelay.app",
+      );
+      expect((reqOpts.headers as Record<string, string>).Authorization).toBe(
+        `Bearer ${TEST_WAKE_TOKEN}`,
+      );
+      expect(JSON.parse(capturedBody).event_type).toBe("thread_complete");
+
+      // Invoking the pinned lookup callback returns the exact pre-validated IP directly with 0 extra DNS lookups!
+      const lookupFn = reqOpts.lookup as (
+        host: string,
+        opts: unknown,
+        cb: (err: unknown, addr: unknown, fam?: number) => void,
+      ) => void;
+      expect(typeof lookupFn).toBe("function");
+      let pinnedAddr: unknown;
+      let pinnedFam: number | undefined;
+      lookupFn("relay.hitlrelay.app", {}, (_err, addr, fam) => {
+        pinnedAddr = addr;
+        pinnedFam = fam;
+      });
+      expect(pinnedAddr).toBe("34.117.59.81");
+      expect(pinnedFam).toBe(4);
+      expect(dnsLookupCount).toBe(1);
+
+      // Also supports { all: true } lookup mode (Node 20+/Bun)
+      let pinnedAll: unknown;
+      lookupFn("relay.hitlrelay.app", { all: true }, (_err, addrs) => {
+        pinnedAll = addrs;
+      });
+      expect(pinnedAll).toEqual([{ address: "34.117.59.81", family: 4 }]);
+
+      // 2. Verify 3xx redirect is blocked fail-closed (never followed)
+      const redirectReqImpl = ((
+        _options: Record<string, unknown>,
+        cb: (res: { statusCode?: number; resume: () => void }) => void,
+      ) => ({
+        on() {
+          return this;
+        },
+        end() {
+          cb({ statusCode: 302, resume: () => {} });
+        },
+        destroy() {},
+      })) as unknown as typeof http.request;
+
+      await expect(
+        sendPinnedWakeHttpRequest(
+          {
+            endpoint: VALID_WAKE_ENDPOINT,
+            wakeToken: TEST_WAKE_TOKEN,
+            body: "{}",
+            signal: new AbortController().signal,
+            pinnedAddress: { address: "34.117.59.81", family: 4 },
+          },
+          { httpsRequest: redirectReqImpl as never },
+        ),
+      ).rejects.toThrow("Redirect blocked");
+
+      // 3. Real TCP round-trip using pinned IP against an unresolvable hostname ("rebind.invalid")
+      let receivedHostHeader = "";
+      let receivedPath = "";
+      const srv = http.createServer((req, res) => {
+        receivedHostHeader = req.headers.host ?? "";
+        receivedPath = req.url ?? "";
+        req.resume();
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end('{"status":"accepted"}');
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      cleanups.push(() => new Promise<void>((r) => srv.close(() => r())));
+      const port = (srv.address() as { port: number }).port;
+
+      const tcpRes = await sendPinnedWakeHttpRequest({
+        endpoint: `http://rebind.invalid:${port}/api/v1/p2p/wake`,
+        wakeToken: TEST_WAKE_TOKEN,
+        body: JSON.stringify({ ok: true }),
+        signal: new AbortController().signal,
+        pinnedAddress: { address: "127.0.0.1", family: 4 },
+      });
+      expect(tcpRes.status).toBe(202);
+      expect(receivedHostHeader).toBe(`rebind.invalid:${port}`);
+      expect(receivedPath).toBe("/api/v1/p2p/wake");
     });
   });
 
