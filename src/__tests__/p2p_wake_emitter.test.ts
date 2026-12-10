@@ -140,6 +140,10 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
     wakeDebounceMs?: number;
     wakeTimeoutMs?: number;
     dbPath?: string;
+    wakeDnsLookupFn?: (
+      hostname: string,
+      options: { all: true },
+    ) => Promise<Array<{ address: string; family?: number }>>;
     fetchHandler?: (
       url: string,
       init: RequestInit,
@@ -187,6 +191,9 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
       nowMs: opts?.nowMs,
       wakeDebounceMs: opts?.wakeDebounceMs,
       wakeTimeoutMs: opts?.wakeTimeoutMs,
+      wakeDnsLookupFn:
+        opts?.wakeDnsLookupFn ??
+        (async () => [{ address: "34.117.59.81", family: 4 }]),
       fetchFn,
     });
     owners.push(owner);
@@ -1085,6 +1092,116 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
         }),
       ).toBeNull();
     });
+
+    it("blocks hostnames whose DNS resolves to blocked IPs (169.254.169.254, 10.0.0.5, ::1, empty, or DNS error) without calling fetchFn", async () => {
+      const blockedCases: Array<{
+        name: string;
+        endpoint: string;
+        lookup: () => Promise<Array<{ address: string; family?: number }>>;
+      }> = [
+        {
+          name: "metadata_ip_nip_io",
+          endpoint: "https://169.254.169.254.nip.io/api/v1/p2p/wake",
+          lookup: async () => [{ address: "169.254.169.254", family: 4 }],
+        },
+        {
+          name: "rfc1918_10_x",
+          endpoint: "https://internal.attacker.test/api/v1/p2p/wake",
+          lookup: async () => [{ address: "10.0.0.5", family: 4 }],
+        },
+        {
+          name: "ipv6_loopback",
+          endpoint: "https://loopback6.attacker.test/api/v1/p2p/wake",
+          lookup: async () => [{ address: "::1", family: 6 }],
+        },
+        {
+          name: "mixed_public_and_private_multi_record",
+          endpoint: "https://dual.attacker.test/api/v1/p2p/wake",
+          lookup: async () => [
+            { address: "34.117.59.81", family: 4 },
+            { address: "127.0.0.1", family: 4 },
+          ],
+        },
+        {
+          name: "cgnat_tailscale_record",
+          endpoint: "https://tailnet.attacker.test/api/v1/p2p/wake",
+          lookup: async () => [{ address: "100.64.10.2", family: 4 }],
+        },
+        {
+          name: "empty_dns_response",
+          endpoint: "https://nxdomain.attacker.test/api/v1/p2p/wake",
+          lookup: async () => [],
+        },
+        {
+          name: "dns_lookup_throws",
+          endpoint: "https://broken.attacker.test/api/v1/p2p/wake",
+          lookup: async () => {
+            throw new Error("ENOTFOUND");
+          },
+        },
+      ];
+
+      for (const tc of blockedCases) {
+        let lookupCalls = 0;
+        const { owner, wakeCalls } = createWakeHarness({
+          wakeDnsLookupFn: async () => {
+            lookupCalls++;
+            return tc.lookup();
+          },
+        });
+        owner.upsertManifest(
+          makeWakeManifest({
+            channel_id: `ch-${tc.name}`,
+            wake_endpoint: tc.endpoint,
+            channel_id_hash: computeP2pChannelIdHash(TEST_KEY_V1, `ch-${tc.name}`),
+          }),
+        );
+        const p = owner.postMessage({
+          channelId: `ch-${tc.name}`,
+          senderAgentId: "user",
+          content: "@foreground check dns ssrf",
+        });
+        owner.recordRunEvent({
+          channelId: `ch-${tc.name}`,
+          runId: p.spawned_run_ids[0]!,
+          kind: "completed",
+          output: "Done.",
+        });
+        await flushMicrotasks();
+
+        expect(lookupCalls).toBe(1);
+        expect(wakeCalls.length).toBe(0);
+      }
+    });
+
+    it("allows hostname resolving exclusively to public IP (e.g. 34.117.59.81) and calls fetchFn", async () => {
+      const resolvedHosts: string[] = [];
+      const { owner, wakeCalls } = createWakeHarness({
+        wakeDnsLookupFn: async (hostname) => {
+          resolvedHosts.push(hostname);
+          return [{ address: "34.117.59.81", family: 4 }];
+        },
+      });
+      owner.upsertManifest(makeWakeManifest());
+
+      const p = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@foreground public dns check",
+      });
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: p.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "Public DNS OK.",
+      });
+      await flushMicrotasks();
+
+      expect(resolvedHosts).toEqual(["relay.hitlrelay.app"]);
+      expect(wakeCalls.length).toBe(1);
+      expect(wakeCalls[0]!.url).toBe(VALID_WAKE_ENDPOINT);
+      expect(wakeCalls[0]!.body.event_type).toBe("thread_complete");
+    });
   });
 
   // ─── AV4: Fail-Open Resilience (401 / 429 / 500 / Timeout / DNS) ─────────
@@ -1092,7 +1209,7 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
   describe("AV4: Fail-open resilience on relay outages", () => {
     it("completes multi-hop local P2P cleanly with zero errors and zero retries on 401, 429, 500, DNS error, and timeout", async () => {
       const modes = ["401", "429", "500", "dns", "timeout"] as const;
-      let modeIdx = 0;
+      let fetchCallIdx = 0;
       let now = 1_796_890_000_000;
       let abortedCount = 0;
 
@@ -1100,8 +1217,14 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
         nowMs: () => now,
         wakeDebounceMs: 1_000,
         wakeTimeoutMs: 60,
-        fetchHandler: async (_url, init) => {
-          const mode = modes[modeIdx]!;
+        fetchHandler: async (url, init) => {
+          if (!url.includes("/api/v1/p2p/wake")) {
+            return new Response(JSON.stringify({ accepted: true }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const mode = modes[fetchCallIdx++]!;
           if (mode === "401") return new Response("unauth", { status: 401 });
           if (mode === "429") return new Response("rate limited", { status: 429 });
           if (mode === "500") return new Response("boom", { status: 500 });
@@ -1120,7 +1243,6 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
       owner.upsertManifest(makeWakeManifest());
 
       for (let i = 0; i < modes.length; i++) {
-        modeIdx = i;
         now += 5_000;
 
         // Multi-hop local P2P turn: user -> owner -> peer -> completes

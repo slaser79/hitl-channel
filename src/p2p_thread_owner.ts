@@ -29,6 +29,7 @@
 
 import { Database } from "bun:sqlite";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
@@ -671,19 +672,38 @@ function isStrictLoopbackHost(host: string): boolean {
   return host === "127.0.0.1" || host === "localhost" || host === "::1";
 }
 
+function isLiteralIpHost(host: string): boolean {
+  return host.includes(":") || parseIpv4Octets(host) !== null;
+}
+
+/**
+ * Checks whether a literal IPv4 or IPv6 address falls into any blocked SSRF
+ * range (loopback, RFC1918, link-local, ULA, CGNAT, IPv4-mapped/compat IPv6,
+ * multicast, unspecified, or unparseable fail-closed).
+ */
+export function isBlockedWakeIp(address: string): boolean {
+  if (typeof address !== "string") return true;
+  const raw = address.trim().toLowerCase();
+  const clean =
+    raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (!clean) return true;
+  if (clean.includes(":")) {
+    const groups = parseIpv6Groups(clean);
+    return !groups || isDisallowedIpv6(groups);
+  }
+  const octets = parseIpv4Octets(clean);
+  if (!octets) return true;
+  return isDisallowedIpv4(octets);
+}
+
 function isDisallowedPublicWakeHost(host: string): boolean {
   if (!host) return true;
   const trimmed = host.endsWith(".") ? host.slice(0, -1) : host;
   if (trimmed === "localhost" || trimmed.endsWith(".localhost")) {
     return true;
   }
-  if (host.includes(":")) {
-    const groups = parseIpv6Groups(host);
-    return !groups || isDisallowedIpv6(groups);
-  }
-  const octets = parseIpv4Octets(host);
-  if (octets) {
-    return isDisallowedIpv4(octets);
+  if (isLiteralIpHost(host)) {
+    return isBlockedWakeIp(host);
   }
   return false;
 }
@@ -964,6 +984,11 @@ export interface LocalDispatchCallbacks {
   onRunCancel?(payload: Record<string, unknown>): void | Promise<void>;
 }
 
+export type WakeDnsLookupFn = (
+  hostname: string,
+  options: { all: true },
+) => Promise<Array<{ address: string; family?: number }>>;
+
 export interface P2pThreadOwnerOptions {
   instanceId: string;
   dbPath?: string;
@@ -978,6 +1003,7 @@ export interface P2pThreadOwnerOptions {
   hasConnectedPhoneClients?: () => boolean;
   wakeDebounceMs?: number;
   wakeTimeoutMs?: number;
+  wakeDnsLookupFn?: WakeDnsLookupFn;
 }
 
 interface OutboundDispatchTask {
@@ -1067,6 +1093,7 @@ export class P2pThreadOwner {
   private hasConnectedPhoneClients: () => boolean;
   private readonly wakeDebounceMs: number;
   private readonly wakeTimeoutMs: number;
+  private readonly wakeDnsLookupFn: WakeDnsLookupFn;
   private readonly lastWakeByChannel = new Map<
     string,
     { sentAtMs: number; eventType: P2pWakeEventType }
@@ -1110,6 +1137,9 @@ export class P2pThreadOwner {
       opts.wakeTimeoutMs > 0
         ? Math.floor(opts.wakeTimeoutMs)
         : DEFAULT_P2P_WAKE_TIMEOUT_MS;
+    this.wakeDnsLookupFn =
+      opts.wakeDnsLookupFn ??
+      ((hostname, options) => dnsLookup(hostname, options));
     this.localDispatch = opts.localDispatch ?? {};
     this.channelModeSendNotification = opts.channelMode?.sendNotification ?? null;
     this.channelModeTurnTimeoutMs = this.resolveChannelModeTurnTimeoutMs(
@@ -5698,6 +5728,58 @@ export class P2pThreadOwner {
   }): Promise<void> {
     const hashPrefix = params.channelIdHash.slice(0, 8);
     try {
+      const allowInsecure =
+        process.env.HITL_ALLOW_INSECURE_WAKE_ENDPOINT === "1";
+      const parsedUrl = new URL(params.endpoint);
+      const rawHost = parsedUrl.hostname.toLowerCase();
+      const host =
+        rawHost.startsWith("[") && rawHost.endsWith("]")
+          ? rawHost.slice(1, -1)
+          : rawHost;
+
+      const skipDnsCheck =
+        isLiteralIpHost(host) || (allowInsecure && isStrictLoopbackHost(host));
+      if (!skipDnsCheck) {
+        let dnsTimer: ReturnType<typeof setTimeout> | null = null;
+        let resolved: Array<{ address: string; family?: number }>;
+        try {
+          resolved = await Promise.race([
+            this.wakeDnsLookupFn(host, { all: true }),
+            new Promise<never>((_resolve, reject) => {
+              dnsTimer = setTimeout(() => {
+                const err = new Error("Wake DNS lookup timed out");
+                err.name = "TimeoutError";
+                reject(err);
+              }, this.wakeTimeoutMs);
+              if (typeof dnsTimer.unref === "function") {
+                dnsTimer.unref();
+              }
+            }),
+          ]);
+        } finally {
+          if (dnsTimer) clearTimeout(dnsTimer);
+        }
+
+        if (!Array.isArray(resolved) || resolved.length === 0) {
+          process.stderr.write(
+            `[hitl-channel] P2P blind wake skipped/failed (hash=${hashPrefix}, event=${params.eventType}, status=dns_empty)\n`,
+          );
+          return;
+        }
+        for (const entry of resolved) {
+          if (
+            !entry ||
+            typeof entry.address !== "string" ||
+            isBlockedWakeIp(entry.address)
+          ) {
+            process.stderr.write(
+              `[hitl-channel] P2P blind wake skipped/failed (hash=${hashPrefix}, event=${params.eventType}, status=dns_ssrf_blocked)\n`,
+            );
+            return;
+          }
+        }
+      }
+
       const res = await this.fetchFn(params.endpoint, {
         method: "POST",
         redirect: "error",
