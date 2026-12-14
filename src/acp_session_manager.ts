@@ -60,6 +60,7 @@ import type {
   HostRunStartFrame,
   ModelsStateFrame,
   P2pRunContext,
+  P2pToolProgressPayload,
   PhoneRunWakeFrame,
   QuestionAnswer,
   QuestionSpec,
@@ -2074,6 +2075,9 @@ export class AcpSessionManager {
       turn.emittedDeltaBytes = 0;
       turn.deltaTruncated = false;
       turn.pendingDeltaText = "";
+      if (carriedToolSteps.size > 0 && this.isP2pWorkerTurn(turn)) {
+        this.emitToolProgressSnapshot(turn);
+      }
       return true;
     }
 
@@ -2262,17 +2266,54 @@ export class AcpSessionManager {
     }
     turn.toolSteps.set(toolCallId, durableStep);
 
-    const frame = this.buildToolProgressFrame(
-      turn,
-      durableStep,
-      ephemeralSummary,
-    );
+    this.emitToolProgress(turn, durableStep, ephemeralSummary);
+  }
+
+  private emitToolProgress(
+    turn: RunningTurn,
+    step: ToolStepSummary,
+    summaryOverride?: string,
+  ): void {
+    const frame = this.buildToolProgressFrame(turn, step, summaryOverride);
     if (!this.isP2pWorkerTurn(turn)) {
       this.broadcastToCapableFn(
         "streaming",
         frame as unknown as Record<string, unknown>,
       );
+      return;
     }
+
+    const runState = turn.workerRunId
+      ? this.workerRunsById.get(turn.workerRunId)
+      : undefined;
+    const p2pCtx = runState?.p2pContext;
+    if (
+      !p2pCtx ||
+      !this.p2pOwner ||
+      !this.p2pOwner.isHealthy() ||
+      runState.cancelled ||
+      runState.terminalEmitted
+    ) {
+      return;
+    }
+
+    const toolProgress: P2pToolProgressPayload = {
+      toolCallId: frame.toolCallId,
+      name: frame.name,
+      title: frame.title,
+      ...(frame.kind ? { kind: frame.kind } : {}),
+      status: frame.status,
+      ...(frame.summary ? { summary: frame.summary } : {}),
+    };
+    this.p2pOwner.dispatchRunEventToOwner(p2pCtx, {
+      channelId: p2pCtx.channelId,
+      runId: p2pCtx.runId,
+      eventId: `ephemeral-tool-${globalThis.crypto.randomUUID()}`,
+      kind: "tool_progress",
+      stopGeneration: p2pCtx.stopGeneration,
+      acpSessionId: turn.sessionId,
+      toolProgress,
+    });
   }
 
   private buildToolProgressFrame(
@@ -2297,13 +2338,8 @@ export class AcpSessionManager {
   }
 
   private emitToolProgressSnapshot(turn: RunningTurn): void {
-    if (this.isP2pWorkerTurn(turn)) return;
     for (const step of turn.toolSteps.values()) {
-      const frame = this.buildToolProgressFrame(turn, step);
-      this.broadcastToCapableFn(
-        "streaming",
-        frame as unknown as Record<string, unknown>,
-      );
+      this.emitToolProgress(turn, step);
     }
   }
 
@@ -3688,7 +3724,7 @@ export class AcpSessionManager {
         this.recordSeenToolCall(params.sessionId, update.toolCallId, update);
         const workerTurn = this.runningTurns.get(params.sessionId);
         if (workerTurn && workerTurn.isWorker) {
-          if (workerTurn.streamDeltas) {
+          if (workerTurn.streamDeltas || this.isP2pWorkerTurn(workerTurn)) {
             this.handleRunningTurnToolUpdate(workerTurn, update);
           }
           if (workerTurn.chunks.length > 0) {
@@ -7340,7 +7376,7 @@ export class AcpSessionManager {
     this.runningTurns.set(sessionId, turn);
     if (runState) this.bindWorkerRun(entry, runState);
     this.getWorkerProcessForClient(client)?.busySessionIds.add(sessionId);
-    if (turn.streamDeltas && !sameRunSteer) {
+    if ((turn.streamDeltas || this.isP2pWorkerTurn(turn)) && !sameRunSteer) {
       this.emitToolProgressSnapshot(turn);
     }
 

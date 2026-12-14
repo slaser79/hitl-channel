@@ -10,6 +10,7 @@ import { appendAudit, appendBufferDrainAudit, sha256Hex, stableStringify, summar
 import { ReplyBuffer } from "./reply_buffer.js";
 import {
   MAX_P2P_PAYLOAD_BYTES,
+  normalizeP2pToolProgressPayload,
   P2P_HEADER_CHANNEL,
   P2P_HEADER_SIGNATURE,
   P2pHttpError,
@@ -1669,6 +1670,17 @@ export function startHttpBridge(
                 toolResponses: Array.isArray(body.tool_responses)
                   ? (body.tool_responses as Record<string, unknown>[])
                   : undefined,
+                toolProgress:
+                  body.tool_progress !== undefined
+                    ? (normalizeP2pToolProgressPayload(body.tool_progress) ??
+                      (() => {
+                        throw new P2pHttpError(
+                          400,
+                          "invalid_tool_progress",
+                          "Invalid tool_progress payload",
+                        );
+                      })())
+                    : undefined,
                 activityState:
                   body.activity_state &&
                   typeof body.activity_state === "object" &&
@@ -2008,6 +2020,15 @@ export function startHttpBridge(
                 capabilities,
                 peer_url: resolveEffectivePeerUrl(boundServerPort),
               });
+              if (p2pOwner && p2pOwner.isHealthy()) {
+                for (const toolFrame of p2pOwner.getActiveToolProgressFrames()) {
+                  sendControlToClient(
+                    typedWs,
+                    toolFrame as unknown as Record<string, unknown>,
+                    "p2p_channels",
+                  );
+                }
+              }
             }
             if (handlers.onClientHello) {
               void Promise.resolve(handlers.onClientHello(typedWs)).catch((err) => {

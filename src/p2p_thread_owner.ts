@@ -40,14 +40,16 @@ import type {
   HostRunEventOption,
   P2pChannelManifestFrame,
   P2pChannelMember,
+  P2pPersistedThreadEventFrame,
   P2pRunContext,
   P2pThreadEventFrame,
+  P2pToolProgressPayload,
   P2pWakeEventType,
   QuestionAnswer,
   QuestionSpec,
 } from "./types.js";
 
-export type { P2pWakeEventType };
+export type { P2pToolProgressPayload, P2pWakeEventType };
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
@@ -58,6 +60,61 @@ export const P2P_PREV_KEY_GRACE_MS = 60_000;
 export const MAX_CONCURRENT_CHANNEL_THREAD_RUNS = 4;
 export const DEFAULT_P2P_SYNC_LIMIT = 100;
 export const MAX_P2P_SYNC_LIMIT = 500;
+export const MAX_ACTIVE_P2P_TOOL_STEPS_PER_RUN = 24;
+const MAX_P2P_TOOL_PROGRESS_SUMMARY_CHARS = 4096;
+
+export function normalizeP2pToolProgressPayload(
+  raw: unknown,
+): P2pToolProgressPayload | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const rawToolCallId =
+    typeof obj.toolCallId === "string"
+      ? obj.toolCallId.trim()
+      : typeof obj.tool_call_id === "string"
+        ? obj.tool_call_id.trim()
+        : "";
+  if (!rawToolCallId) return null;
+
+  const rawName =
+    typeof obj.name === "string" && obj.name.trim().length > 0
+      ? obj.name.trim()
+      : typeof obj.toolName === "string" && obj.toolName.trim().length > 0
+        ? obj.toolName.trim()
+        : "tool";
+  const rawTitle =
+    typeof obj.title === "string" && obj.title.trim().length > 0
+      ? obj.title.trim()
+      : rawName;
+  const rawKind =
+    typeof obj.kind === "string" && obj.kind.trim().length > 0
+      ? obj.kind.trim()
+      : undefined;
+  const rawStatus =
+    typeof obj.status === "string" && obj.status.trim().length > 0
+      ? obj.status.trim()
+      : "in_progress";
+  const rawSummary =
+    typeof obj.summary === "string" && obj.summary.length > 0
+      ? obj.summary.length > MAX_P2P_TOOL_PROGRESS_SUMMARY_CHARS
+        ? obj.summary.slice(0, MAX_P2P_TOOL_PROGRESS_SUMMARY_CHARS)
+        : obj.summary
+      : undefined;
+
+  return {
+    toolCallId: rawToolCallId,
+    name: rawName,
+    title: rawTitle,
+    ...(rawKind ? { kind: rawKind } : {}),
+    status: rawStatus,
+    ...(rawSummary !== undefined ? { summary: rawSummary } : {}),
+  };
+}
+
+function isTerminalToolProgressStatus(status: string): boolean {
+  const normalized = status.trim().toLowerCase();
+  return normalized === "completed" || normalized === "failed";
+}
 export const DEFAULT_CHANNEL_THREAD_TITLE_MAX_LENGTH = 72;
 export const P2P_RETRY_BACKOFF_SCHEDULE_MS = [2_000, 4_000, 8_000, 30_000] as const;
 export const DEFAULT_CHANNEL_MODE_TURN_TIMEOUT_MS = 900_000;
@@ -865,6 +922,7 @@ export interface RecordRunEventInput {
   attachments?: HitlAttachment[];
   toolCalls?: Record<string, unknown>[];
   toolResponses?: Record<string, unknown>[];
+  toolProgress?: P2pToolProgressPayload;
   activityState?: Record<string, unknown> | null;
   error?: string | null;
   reason?: string | null;
@@ -890,6 +948,7 @@ export interface RecordRunEventResult {
   thread_seq: number;
   stop_generation: number;
   message_id?: string | null;
+  ephemeral?: boolean;
   approval_id?: string;
   spawned_run_ids?: string[];
 }
@@ -1262,6 +1321,30 @@ export class P2pThreadOwner {
   >();
   private localDispatch: LocalDispatchCallbacks;
   private readonly eventListeners = new Set<(event: P2pThreadEventFrame) => void>();
+  private readonly activeToolStepsByRunId = new Map<
+    string,
+    Map<string, P2pToolProgressPayload>
+  >();
+  private readonly activeToolRunMetaByRunId = new Map<
+    string,
+    {
+      channelId: string;
+      threadId: string;
+      threadTitle: string;
+      agentId: string;
+      stopGeneration: number;
+      messageId: string | null;
+    }
+  >();
+  private readonly activeSegmentByRunId = new Map<
+    string,
+    {
+      channelId: string;
+      threadId: string;
+      messageId: string;
+      mintedAtSeq: number;
+    }
+  >();
   private retryTimer: ReturnType<typeof setInterval> | null = null;
   private activeFlushPromise: Promise<{
     delivered: number;
@@ -1888,6 +1971,7 @@ export class P2pThreadOwner {
       ...(input.toolResponses && input.toolResponses.length > 0
         ? { tool_responses: input.toolResponses }
         : {}),
+      ...(input.toolProgress ? { tool_progress: input.toolProgress } : {}),
       ...(input.activityState !== undefined && input.activityState !== null
         ? { activity_state: input.activityState }
         : {}),
@@ -1948,8 +2032,23 @@ export class P2pThreadOwner {
       return;
     }
 
-    const ownerUrl = this.resolveOwnerUrl(ctx.channelId, ctx.ownerUrl) ?? "";
     const wirePayload = this.buildWireRunEventPayload(input);
+    if (input.kind === "tool_progress") {
+      // Ephemeral tool_progress: fire-and-forget best-effort HTTP POST to the
+      // remote Thread Owner. Never persist into `peer_delivery_queue`; drop
+      // silently when offline or rejected.
+      const pathAndQuery = `/p2p/channels/${encodeURIComponent(ctx.channelId)}/runs/${encodeURIComponent(ctx.runId)}/events`;
+      void this.signedRequestToOwner({
+        channelId: ctx.channelId,
+        method: "POST",
+        pathAndQuery,
+        body: wirePayload,
+        ownerUrl: ctx.ownerUrl,
+      }).catch(() => {});
+      return;
+    }
+
+    const ownerUrl = this.resolveOwnerUrl(ctx.channelId, ctx.ownerUrl) ?? "";
     this.enqueuePeerDelivery({
       channelId: ctx.channelId,
       targetAgentId: ctx.ownerAgentId,
@@ -1991,7 +2090,7 @@ export class P2pThreadOwner {
       const isTransient =
         err instanceof P2pHttpError &&
         (err.status === 503 || err.status === 502 || err.status === 504 || err.status === 429);
-      if (isTransient) {
+      if (isTransient && input.kind !== "tool_progress") {
         const ownerUrl = this.resolveOwnerUrl(ctx.channelId, ctx.ownerUrl) ?? "";
         this.enqueuePeerDelivery({
           channelId: ctx.channelId,
@@ -2347,6 +2446,7 @@ export class P2pThreadOwner {
 
     if (result.revoked) {
       this.abortActiveWakes(channelId);
+      this.clearChannelEphemeralState(channelId);
     }
     return result;
   }
@@ -2626,7 +2726,7 @@ export class P2pThreadOwner {
       approval?: Record<string, unknown> | null;
       createdAt: string;
     },
-  ): P2pThreadEventFrame {
+  ): P2pPersistedThreadEventFrame {
     const seqRow = db
       .query(
         `UPDATE threads
@@ -2713,18 +2813,13 @@ export class P2pThreadOwner {
     }));
   }
 
-  private resolveSegmentMessageIdLocked(
+  private isMessageIdUsableForStreaming(
     db: Database,
-    params: {
-      channelId: string;
-      threadId: string;
-      placeholderMessageId: string | null;
-    },
-  ): string {
-    const placeholder = params.placeholderMessageId?.trim();
-    if (!placeholder) {
-      return crypto.randomUUID();
-    }
+    channelId: string,
+    threadId: string,
+    messageId: string,
+    knownStartSeq?: number,
+  ): boolean {
     const alreadyFinalized = db
       .query(
         `SELECT 1 FROM thread_events
@@ -2733,21 +2828,27 @@ export class P2pThreadOwner {
            AND status = 'completed'
          LIMIT 1`,
       )
-      .get(params.channelId, params.threadId, placeholder);
+      .get(channelId, threadId, messageId);
     if (alreadyFinalized) {
-      return crypto.randomUUID();
+      return false;
     }
 
-    const startRow = db
-      .query(
-        `SELECT MIN(thread_seq) AS start_seq
-         FROM thread_events
-         WHERE channel_id = ? AND thread_id = ? AND message_id = ?`,
-      )
-      .get(params.channelId, params.threadId, placeholder) as {
-      start_seq: number | null;
-    } | null;
-    if (typeof startRow?.start_seq === "number") {
+    let startSeq: number | null =
+      typeof knownStartSeq === "number" ? knownStartSeq : null;
+    if (startSeq === null) {
+      const startRow = db
+        .query(
+          `SELECT MIN(thread_seq) AS start_seq
+           FROM thread_events
+           WHERE channel_id = ? AND thread_id = ? AND message_id = ?`,
+        )
+        .get(channelId, threadId, messageId) as {
+        start_seq: number | null;
+      } | null;
+      startSeq =
+        typeof startRow?.start_seq === "number" ? startRow.start_seq : null;
+    }
+    if (typeof startSeq === "number") {
       const newerMsg = db
         .query(
           `SELECT 1 FROM thread_events
@@ -2758,18 +2859,335 @@ export class P2pThreadOwner {
              AND COALESCE(TRIM(content), '') != ''
            LIMIT 1`,
         )
-        .get(
+        .get(channelId, threadId, startSeq, messageId);
+      if (newerMsg) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private resolveActiveSegmentMessageId(
+    db: Database,
+    params: {
+      channelId: string;
+      threadId: string;
+      runId?: string | null;
+      placeholderMessageId: string | null;
+      currentThreadSeq?: number;
+    },
+  ): string {
+    const placeholder = params.placeholderMessageId?.trim();
+    if (
+      placeholder &&
+      this.isMessageIdUsableForStreaming(
+        db,
+        params.channelId,
+        params.threadId,
+        placeholder,
+      )
+    ) {
+      if (params.runId) {
+        this.activeSegmentByRunId.delete(params.runId);
+      }
+      return placeholder;
+    }
+
+    if (params.runId) {
+      const cached = this.activeSegmentByRunId.get(params.runId);
+      if (
+        cached &&
+        cached.channelId === params.channelId &&
+        cached.threadId === params.threadId &&
+        this.isMessageIdUsableForStreaming(
+          db,
           params.channelId,
           params.threadId,
-          startRow.start_seq,
-          placeholder,
+          cached.messageId,
+          cached.mintedAtSeq,
+        )
+      ) {
+        return cached.messageId;
+      }
+
+      const freshId = crypto.randomUUID();
+      let mintedAtSeq =
+        typeof params.currentThreadSeq === "number"
+          ? params.currentThreadSeq
+          : 0;
+      if (typeof params.currentThreadSeq !== "number") {
+        const seqRow = db
+          .query(
+            `SELECT last_seq FROM threads WHERE channel_id = ? AND thread_id = ?`,
+          )
+          .get(params.channelId, params.threadId) as { last_seq: number } | null;
+        mintedAtSeq = seqRow?.last_seq ?? 0;
+      }
+      this.activeSegmentByRunId.set(params.runId, {
+        channelId: params.channelId,
+        threadId: params.threadId,
+        messageId: freshId,
+        mintedAtSeq,
+      });
+      return freshId;
+    }
+
+    return crypto.randomUUID();
+  }
+
+  private resolveSegmentMessageIdLocked(
+    db: Database,
+    params: {
+      channelId: string;
+      threadId: string;
+      runId?: string | null;
+      placeholderMessageId: string | null;
+      currentThreadSeq?: number;
+    },
+  ): string {
+    return this.resolveActiveSegmentMessageId(db, params);
+  }
+
+  private clearRunEphemeralState(runId: string): void {
+    this.activeToolStepsByRunId.delete(runId);
+    this.activeToolRunMetaByRunId.delete(runId);
+    this.activeSegmentByRunId.delete(runId);
+  }
+
+  private clearThreadEphemeralState(channelId: string, threadId: string): void {
+    for (const [runId, meta] of Array.from(this.activeToolRunMetaByRunId.entries())) {
+      if (meta.channelId === channelId && meta.threadId === threadId) {
+        this.clearRunEphemeralState(runId);
+      }
+    }
+    for (const [runId, seg] of Array.from(this.activeSegmentByRunId.entries())) {
+      if (seg.channelId === channelId && seg.threadId === threadId) {
+        this.activeSegmentByRunId.delete(runId);
+      }
+    }
+  }
+
+  private clearChannelEphemeralState(channelId: string): void {
+    for (const [runId, meta] of Array.from(this.activeToolRunMetaByRunId.entries())) {
+      if (meta.channelId === channelId) {
+        this.clearRunEphemeralState(runId);
+      }
+    }
+    for (const [runId, seg] of Array.from(this.activeSegmentByRunId.entries())) {
+      if (seg.channelId === channelId) {
+        this.activeSegmentByRunId.delete(runId);
+      }
+    }
+  }
+
+  private clearSegmentCompletedToolSteps(runId: string): void {
+    this.activeSegmentByRunId.delete(runId);
+    const stepsMap = this.activeToolStepsByRunId.get(runId);
+    if (!stepsMap) return;
+    for (const [toolCallId, step] of Array.from(stepsMap.entries())) {
+      if (isTerminalToolProgressStatus(step.status)) {
+        stepsMap.delete(toolCallId);
+      }
+    }
+    if (stepsMap.size === 0) {
+      this.activeToolStepsByRunId.delete(runId);
+      this.activeToolRunMetaByRunId.delete(runId);
+    }
+  }
+
+  private upsertActiveToolStep(
+    runId: string,
+    step: P2pToolProgressPayload,
+    meta: {
+      channelId: string;
+      threadId: string;
+      threadTitle: string;
+      agentId: string;
+      stopGeneration: number;
+      messageId: string | null;
+    },
+  ): P2pToolProgressPayload {
+    let stepsMap = this.activeToolStepsByRunId.get(runId);
+    if (!stepsMap) {
+      stepsMap = new Map<string, P2pToolProgressPayload>();
+      this.activeToolStepsByRunId.set(runId, stepsMap);
+    }
+    const existing = stepsMap.get(step.toolCallId);
+    if (!existing && stepsMap.size >= MAX_ACTIVE_P2P_TOOL_STEPS_PER_RUN) {
+      // Bounded cap: evict oldest completed/failed step first; fall back to oldest overall.
+      let evictKey: string | undefined;
+      for (const [k, v] of stepsMap.entries()) {
+        if (isTerminalToolProgressStatus(v.status)) {
+          evictKey = k;
+          break;
+        }
+      }
+      if (evictKey === undefined) {
+        evictKey = stepsMap.keys().next().value;
+      }
+      if (evictKey !== undefined) {
+        stepsMap.delete(evictKey);
+      }
+    }
+    const merged: P2pToolProgressPayload = existing
+      ? {
+          toolCallId: step.toolCallId,
+          name: step.name || existing.name,
+          title: step.title || existing.title,
+          ...(step.kind ?? existing.kind
+            ? { kind: step.kind ?? existing.kind }
+            : {}),
+          status: step.status,
+          ...(step.summary !== undefined
+            ? { summary: step.summary }
+            : existing.summary !== undefined
+              ? { summary: existing.summary }
+              : {}),
+        }
+      : { ...step };
+    stepsMap.set(step.toolCallId, merged);
+    this.activeToolRunMetaByRunId.set(runId, meta);
+    return merged;
+  }
+
+  private buildEphemeralToolProgressFrame(params: {
+    channelId: string;
+    threadId: string;
+    threadTitle: string;
+    eventId?: string;
+    messageId: string | null;
+    runId: string;
+    agentId: string;
+    stopGeneration: number;
+    toolProgress: P2pToolProgressPayload;
+    createdAt: string;
+  }): P2pThreadEventFrame {
+    const rawEventId = params.eventId?.trim();
+    const ephemeralEventId = rawEventId
+      ? rawEventId.startsWith("ephemeral-tool-")
+        ? rawEventId
+        : `ephemeral-tool-${rawEventId}`
+      : `ephemeral-tool-${crypto.randomUUID()}`;
+
+    return {
+      type: "p2p_thread_event",
+      channel_id: params.channelId,
+      thread_id: params.threadId,
+      thread_title: params.threadTitle,
+      event_id: ephemeralEventId,
+      event_type: "tool_progress",
+      ephemeral: true,
+      is_terminal: false,
+      message_id: params.messageId,
+      run_id: params.runId,
+      agent_id: params.agentId,
+      role: "assistant",
+      status: "streaming",
+      stop_generation: params.stopGeneration,
+      tool_progress: { ...params.toolProgress },
+      created_at: params.createdAt,
+    };
+  }
+
+  /**
+   * Returns ephemeral `tool_progress` frames for all currently active in-memory
+   * runs (optionally filtered by `channelId`) so reconnecting phone WS clients
+   * immediately see live tool progress without any SQLite WAL writes.
+   */
+  getActiveToolProgressFrames(channelId?: string): P2pThreadEventFrame[] {
+    if (!this.isHealthy() || this.activeToolStepsByRunId.size === 0) {
+      return [];
+    }
+    const db = this.requireDb();
+    const nowIso = new Date(this.nowMs()).toISOString();
+    const frames: P2pThreadEventFrame[] = [];
+
+    for (const [runId, stepsMap] of Array.from(this.activeToolStepsByRunId.entries())) {
+      const meta = this.activeToolRunMetaByRunId.get(runId);
+      if (!meta || stepsMap.size === 0) {
+        this.clearRunEphemeralState(runId);
+        continue;
+      }
+      if (channelId && meta.channelId !== channelId) {
+        continue;
+      }
+
+      const manifest = this.loadManifestRow(db, meta.channelId);
+      if (!manifest) {
+        this.clearChannelEphemeralState(meta.channelId);
+        continue;
+      }
+
+      const runRow = db
+        .query(
+          `SELECT thread_id, agent_id, placeholder_message_id, status, stop_generation
+           FROM thread_runs
+           WHERE run_id = ? AND channel_id = ?`,
+        )
+        .get(runId, meta.channelId) as {
+        thread_id: string;
+        agent_id: string;
+        placeholder_message_id: string | null;
+        status: string;
+        stop_generation: number;
+      } | null;
+
+      if (
+        !runRow ||
+        runRow.status === "completed" ||
+        runRow.status === "failed" ||
+        runRow.status === "cancelled"
+      ) {
+        this.clearRunEphemeralState(runId);
+        continue;
+      }
+
+      const threadRow = db
+        .query(
+          `SELECT thread_title, last_seq, stop_generation
+           FROM threads
+           WHERE channel_id = ? AND thread_id = ?`,
+        )
+        .get(meta.channelId, runRow.thread_id) as {
+        thread_title: string;
+        last_seq: number;
+        stop_generation: number;
+      } | null;
+
+      if (!threadRow || runRow.stop_generation < threadRow.stop_generation) {
+        this.clearRunEphemeralState(runId);
+        continue;
+      }
+
+      const activeMessageId = this.resolveActiveSegmentMessageId(db, {
+        channelId: meta.channelId,
+        threadId: runRow.thread_id,
+        runId,
+        placeholderMessageId: runRow.placeholder_message_id,
+        currentThreadSeq: threadRow.last_seq,
+      });
+      meta.messageId = activeMessageId;
+      meta.threadTitle = threadRow.thread_title;
+      meta.stopGeneration = threadRow.stop_generation;
+
+      for (const step of stepsMap.values()) {
+        frames.push(
+          this.buildEphemeralToolProgressFrame({
+            channelId: meta.channelId,
+            threadId: runRow.thread_id,
+            threadTitle: threadRow.thread_title,
+            messageId: activeMessageId,
+            runId,
+            agentId: runRow.agent_id,
+            stopGeneration: threadRow.stop_generation,
+            toolProgress: step,
+            createdAt: nowIso,
+          }),
         );
-      if (newerMsg) {
-        return crypto.randomUUID();
       }
     }
 
-    return placeholder;
+    return frames;
   }
 
   private enqueueTargetRunLocked(
@@ -3781,13 +4199,174 @@ export class P2pThreadOwner {
       };
     });
 
+    if (result.settled_run_id) {
+      this.clearRunEphemeralState(result.settled_run_id);
+    }
     this.emitThreadEvents(emittedEvents);
     this.executeOutboundDispatches(outboundDispatches);
     this.maybeDispatchBlindWake(pendingWake);
     return result;
   }
 
+  private recordEphemeralToolProgress(
+    input: RecordRunEventInput,
+  ): RecordRunEventResult {
+    const hasExplicitToolProgress = input.toolProgress !== undefined;
+    const toolProgress = hasExplicitToolProgress
+      ? normalizeP2pToolProgressPayload(input.toolProgress)
+      : null;
+    if (hasExplicitToolProgress && !toolProgress) {
+      throw new P2pHttpError(
+        400,
+        "invalid_tool_progress",
+        "Invalid tool_progress payload",
+      );
+    }
+
+    const db = this.requireDb();
+    const manifest = this.loadManifestRow(db, input.channelId);
+    if (!manifest) {
+      throw new P2pHttpError(
+        404,
+        "channel_not_found",
+        `Channel "${input.channelId}" not found`,
+      );
+    }
+
+    const runRow = db
+      .query(
+        `SELECT run_id, channel_id, thread_id, agent_id, agent_kind,
+                placeholder_message_id, depth, status, stop_generation, acp_session_id
+         FROM thread_runs
+         WHERE run_id = ? AND channel_id = ?`,
+      )
+      .get(input.runId, input.channelId) as {
+      run_id: string;
+      channel_id: string;
+      thread_id: string;
+      agent_id: string;
+      agent_kind: string;
+      placeholder_message_id: string | null;
+      depth: number;
+      status: string;
+      stop_generation: number;
+      acp_session_id: string | null;
+    } | null;
+
+    if (!runRow) {
+      throw new P2pHttpError(
+        404,
+        "run_not_found",
+        `Run "${input.runId}" not found in channel "${input.channelId}"`,
+      );
+    }
+
+    if (
+      input.verifiedSenderAgentId &&
+      input.verifiedSenderAgentId !== runRow.agent_id
+    ) {
+      throw new P2pHttpError(
+        403,
+        "sender_run_mismatch",
+        `Sender "${input.verifiedSenderAgentId}" does not own run "${input.runId}"`,
+      );
+    }
+
+    const threadRow = db
+      .query(
+        `SELECT thread_title, last_seq, stop_generation
+         FROM threads WHERE channel_id = ? AND thread_id = ?`,
+      )
+      .get(input.channelId, runRow.thread_id) as {
+      thread_title: string;
+      last_seq: number;
+      stop_generation: number;
+    } | null;
+
+    if (!threadRow) {
+      throw new P2pHttpError(404, "thread_not_found", "Thread not found");
+    }
+
+    const eventStopGen =
+      typeof input.stopGeneration === "number"
+        ? input.stopGeneration
+        : runRow.stop_generation;
+    if (
+      eventStopGen < threadRow.stop_generation ||
+      runRow.stop_generation < threadRow.stop_generation ||
+      runRow.status === "cancelled"
+    ) {
+      this.clearRunEphemeralState(input.runId);
+      throw new P2pHttpError(
+        409,
+        "stale_stop_generation",
+        `Event stop_generation ${eventStopGen} is stale (current ${threadRow.stop_generation})`,
+        { current_stop_generation: threadRow.stop_generation },
+      );
+    }
+
+    if (runRow.status === "completed" || runRow.status === "failed") {
+      this.clearRunEphemeralState(input.runId);
+      throw new P2pHttpError(
+        409,
+        "terminal_already_recorded",
+        `Run "${input.runId}" is already terminal (${runRow.status})`,
+      );
+    }
+
+    const nowIso = new Date(this.nowMs()).toISOString();
+    const activeMessageId = this.resolveActiveSegmentMessageId(db, {
+      channelId: input.channelId,
+      threadId: runRow.thread_id,
+      runId: input.runId,
+      placeholderMessageId: runRow.placeholder_message_id,
+      currentThreadSeq: threadRow.last_seq,
+    });
+
+    if (toolProgress) {
+      const mergedStep = this.upsertActiveToolStep(input.runId, toolProgress, {
+        channelId: input.channelId,
+        threadId: runRow.thread_id,
+        threadTitle: threadRow.thread_title,
+        agentId: runRow.agent_id,
+        stopGeneration: threadRow.stop_generation,
+        messageId: activeMessageId,
+      });
+
+      const frame = this.buildEphemeralToolProgressFrame({
+        channelId: input.channelId,
+        threadId: runRow.thread_id,
+        threadTitle: threadRow.thread_title,
+        eventId: input.eventId,
+        messageId: activeMessageId,
+        runId: input.runId,
+        agentId: runRow.agent_id,
+        stopGeneration: threadRow.stop_generation,
+        toolProgress: mergedStep,
+        createdAt: nowIso,
+      });
+
+      // Ephemeral WS broadcast ONLY: ZERO SQLite WAL writes, ZERO blind push wakes!
+      this.emitThreadEvents([frame]);
+    }
+
+    return {
+      status: "accepted",
+      channel_id: input.channelId,
+      thread_id: runRow.thread_id,
+      run_id: input.runId,
+      thread_seq: threadRow.last_seq,
+      stop_generation: threadRow.stop_generation,
+      message_id: activeMessageId,
+      ephemeral: true,
+    };
+  }
+
   recordRunEvent(input: RecordRunEventInput): RecordRunEventResult {
+    if (input.kind === "tool_progress") {
+      return this.recordEphemeralToolProgress(input);
+    }
+
     const eventId = input.eventId?.trim() || crypto.randomUUID();
     const nowMs = this.nowMs();
     const nowIso = new Date(nowMs).toISOString();
@@ -4045,7 +4624,9 @@ export class P2pThreadOwner {
               ? this.resolveSegmentMessageIdLocked(db, {
                   channelId: input.channelId,
                   threadId: runRow.thread_id,
+                  runId: input.runId,
                   placeholderMessageId: runRow.placeholder_message_id,
+                  currentThreadSeq: threadRow.last_seq,
                 })
               : runRow.placeholder_message_id;
 
@@ -4296,7 +4877,9 @@ export class P2pThreadOwner {
           const segMessageId = this.resolveSegmentMessageIdLocked(db, {
             channelId: input.channelId,
             threadId: runRow.thread_id,
+            runId: input.runId,
             placeholderMessageId: runRow.placeholder_message_id,
+            currentThreadSeq: threadRow.last_seq,
           });
           const participants: MentionParticipant[] = manifest.members.map(
             (m) => ({
@@ -4465,6 +5048,21 @@ export class P2pThreadOwner {
         stop_generation: threadRow.stop_generation,
       };
     });
+
+    if (
+      input.kind === "completed" ||
+      input.kind === "failed" ||
+      input.kind === "cancelled"
+    ) {
+      this.clearRunEphemeralState(input.runId);
+    } else if (
+      input.kind === "agent_message" &&
+      input.segmentFinal === true &&
+      result.status === "accepted" &&
+      result.message_id
+    ) {
+      this.clearSegmentCompletedToolSteps(input.runId);
+    }
 
     this.emitThreadEvents(emittedEvents);
     this.executeOutboundDispatches(outboundDispatches);
@@ -4725,6 +5323,13 @@ export class P2pThreadOwner {
         cancelled_approval_ids: cancelledApprovalIds,
       };
     });
+
+    for (const runId of result.cancelled_run_ids) {
+      this.clearRunEphemeralState(runId);
+    }
+    for (const th of result.stopped_threads) {
+      this.clearThreadEphemeralState(input.channelId, th.thread_id);
+    }
 
     this.emitThreadEvents(emittedEvents);
     this.executeOutboundDispatches(outboundDispatches);
@@ -5084,7 +5689,7 @@ export class P2pThreadOwner {
       stop_generation: number;
       updated_at: string;
     }>;
-    events: P2pThreadEventFrame[];
+    events: P2pPersistedThreadEventFrame[];
     pending_approvals: Array<Record<string, unknown>>;
     queued_phone_hops: Array<Record<string, unknown>>;
     next_cursors: Record<string, number>;
@@ -5139,7 +5744,7 @@ export class P2pThreadOwner {
       }
 
       // Collect unseen events across threads in deterministic order up to limit + 1.
-      const collected: P2pThreadEventFrame[] = [];
+      const collected: P2pPersistedThreadEventFrame[] = [];
       let hasMore = false;
 
       for (const th of threadRows) {
@@ -5173,7 +5778,7 @@ export class P2pThreadOwner {
             hasMore = true;
             break;
           }
-          const frame: P2pThreadEventFrame = {
+          const frame: P2pPersistedThreadEventFrame = {
             type: "p2p_thread_event",
             channel_id: String(r.channel_id),
             thread_id: String(r.thread_id),
@@ -6568,6 +7173,9 @@ export class P2pThreadOwner {
     this.activeChannelTurn = null;
     this.p2pContextByMessageId.clear();
     this.lastWakeByChannel.clear();
+    this.activeToolStepsByRunId.clear();
+    this.activeToolRunMetaByRunId.clear();
+    this.activeSegmentByRunId.clear();
     if (this.retryTimer) {
       clearInterval(this.retryTimer);
       this.retryTimer = null;

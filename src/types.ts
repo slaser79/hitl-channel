@@ -603,14 +603,24 @@ export interface P2pChannelManifestRevokeFrame {
   manifest_version: number;
 }
 
+export interface P2pToolProgressPayload {
+  toolCallId: string;
+  name: string;
+  title: string;
+  kind?: string;
+  status: string;
+  summary?: string;
+}
+
 export interface P2pThreadEventFrame {
   type: "p2p_thread_event";
   channel_id: string;
   thread_id: string;
   thread_title?: string | null;
-  thread_seq: number;
+  thread_seq?: number;
   event_id: string;
   event_type: string;
+  ephemeral?: boolean;
   is_terminal?: boolean;
   message_id?: string | null;
   run_id?: string | null;
@@ -621,6 +631,7 @@ export interface P2pThreadEventFrame {
   attachments?: HitlAttachment[];
   tool_calls?: Record<string, unknown>[];
   tool_responses?: Record<string, unknown>[];
+  tool_progress?: P2pToolProgressPayload;
   activity_state?: Record<string, unknown> | null;
   status?: string | null;
   error_message?: string | null;
@@ -628,6 +639,10 @@ export interface P2pThreadEventFrame {
   approval?: Record<string, unknown> | null;
   created_at: string;
 }
+
+export type P2pPersistedThreadEventFrame = P2pThreadEventFrame & {
+  thread_seq: number;
+};
 
 export interface P2pRunContext {
   channelId: string;
