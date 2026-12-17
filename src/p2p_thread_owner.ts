@@ -120,6 +120,9 @@ export const P2P_RETRY_BACKOFF_SCHEDULE_MS = [2_000, 4_000, 8_000, 30_000] as co
 export const DEFAULT_CHANNEL_MODE_TURN_TIMEOUT_MS = 900_000;
 export const DEFAULT_P2P_WAKE_DEBOUNCE_MS = 30_000;
 export const DEFAULT_P2P_WAKE_TIMEOUT_MS = 5_000;
+export const DEFAULT_P2P_PEER_DELIVERY_TIMEOUT_MS = 10_000;
+export const DEFAULT_P2P_MAX_DELIVERY_ATTEMPTS = 240;
+const P2P_PEER_DELIVERY_BATCH_PER_PEER = 50;
 const P2P_CHANNEL_ID_HASH_RE = /^[0-9a-f]{32}$/;
 
 export const P2P_HEADER_CHANNEL = "x-hitl-p2p-channel";
@@ -1190,6 +1193,8 @@ export interface P2pThreadOwnerOptions {
   localDispatch?: LocalDispatchCallbacks;
   channelMode?: ChannelModeConfig;
   retryPollMs?: number;
+  peerDeliveryTimeoutMs?: number;
+  maxDeliveryAttempts?: number;
   throwOnInitError?: boolean;
   hasConnectedPhoneClients?: () => boolean;
   wakeDebounceMs?: number;
@@ -1309,6 +1314,8 @@ export class P2pThreadOwner {
   private hasConnectedPhoneClients: () => boolean;
   private readonly wakeDebounceMs: number;
   private readonly wakeTimeoutMs: number;
+  private readonly peerDeliveryTimeoutMs: number;
+  private readonly maxDeliveryAttempts: number;
   private readonly wakeDnsLookupFn: WakeDnsLookupFn;
   private readonly wakeTransportFn: WakeTransportFn | null;
   private readonly activeWakeControllers = new Map<
@@ -1383,6 +1390,18 @@ export class P2pThreadOwner {
       opts.wakeTimeoutMs > 0
         ? Math.floor(opts.wakeTimeoutMs)
         : DEFAULT_P2P_WAKE_TIMEOUT_MS;
+    this.peerDeliveryTimeoutMs =
+      typeof opts.peerDeliveryTimeoutMs === "number" &&
+      Number.isFinite(opts.peerDeliveryTimeoutMs) &&
+      opts.peerDeliveryTimeoutMs > 0
+        ? Math.floor(opts.peerDeliveryTimeoutMs)
+        : DEFAULT_P2P_PEER_DELIVERY_TIMEOUT_MS;
+    this.maxDeliveryAttempts =
+      typeof opts.maxDeliveryAttempts === "number" &&
+      Number.isFinite(opts.maxDeliveryAttempts) &&
+      opts.maxDeliveryAttempts > 0
+        ? Math.floor(opts.maxDeliveryAttempts)
+        : DEFAULT_P2P_MAX_DELIVERY_ATTEMPTS;
     this.wakeDnsLookupFn =
       opts.wakeDnsLookupFn ??
       ((hostname, options) => dnsLookup(hostname, options));
@@ -1919,6 +1938,7 @@ export class P2pThreadOwner {
           ...headers,
         },
         ...(params.body !== undefined ? { body: bodyBytes } : {}),
+        signal: AbortSignal.timeout(this.peerDeliveryTimeoutMs),
       });
     } catch (err) {
       throw new P2pHttpError(
@@ -6135,84 +6155,205 @@ export class P2pThreadOwner {
     let retried = 0;
     let dropped = 0;
 
-    {
-      const db = this.requireDb();
-      const nowMs = overrideNowMs ?? this.nowMs();
-      const dueRows = db
-        .query(
-          `SELECT id, channel_id, target_agent_id, peer_url, kind,
-                  payload_json, attempts, next_attempt_at, stop_generation
+    const db = this.requireDb();
+    const passStartNowMs = overrideNowMs ?? this.nowMs();
+    type DuePeerDeliveryRow = {
+      id: number;
+      channel_id: string;
+      target_agent_id: string;
+      peer_url: string;
+      kind: string;
+      payload_json: string;
+      attempts: number;
+      next_attempt_at: number;
+      stop_generation: number;
+    };
+    type PreparedPeerDelivery = {
+      row: DuePeerDeliveryRow;
+      manifest: StoredChannelManifest;
+      effectivePeerUrl: string;
+      pathAndQuery: string;
+    };
+
+    const recordRetryOrDrop = (
+      row: DuePeerDeliveryRow,
+      effectivePeerUrl: string,
+      doneNowMs: number,
+    ): { wasDropped: boolean; retryAt: number; rowExisted: boolean } => {
+      const nextAttempts = row.attempts + 1;
+      const retryAt = doneNowMs + getRetryBackoffMs(nextAttempts);
+      if (nextAttempts >= this.maxDeliveryAttempts) {
+        const res = db
+          .query(`DELETE FROM peer_delivery_queue WHERE id = ?`)
+          .run(row.id);
+        return { wasDropped: true, retryAt, rowExisted: res.changes > 0 };
+      }
+      const res = effectivePeerUrl
+        ? db
+            .query(
+              `UPDATE peer_delivery_queue
+               SET attempts = ?, next_attempt_at = ?, peer_url = ?
+               WHERE id = ?`,
+            )
+            .run(nextAttempts, retryAt, effectivePeerUrl, row.id)
+        : db
+            .query(
+              `UPDATE peer_delivery_queue
+               SET attempts = ?, next_attempt_at = ?
+               WHERE id = ?`,
+            )
+            .run(nextAttempts, retryAt, row.id);
+      return { wasDropped: false, retryAt, rowExisted: res.changes > 0 };
+    };
+
+    const deferPeerRemainingRows = (
+      group: PreparedPeerDelivery[],
+      startIndex: number,
+      failedRowId: number,
+      retryAt: number,
+    ): void => {
+      const deferredPairs = new Set<string>();
+      for (let j = startIndex; j < group.length; j++) {
+        const rem = group[j]!.row;
+        const pairKey = `${rem.channel_id}\0${rem.target_agent_id}`;
+        if (deferredPairs.has(pairKey)) continue;
+        deferredPairs.add(pairKey);
+        db.query(
+          `UPDATE peer_delivery_queue
+           SET next_attempt_at = MAX(next_attempt_at, ?)
+           WHERE channel_id = ? AND target_agent_id = ?
+             AND id != ? AND next_attempt_at <= ?`,
+        ).run(
+          retryAt,
+          rem.channel_id,
+          rem.target_agent_id,
+          failedRowId,
+          passStartNowMs,
+        );
+      }
+    };
+
+    // Per-peer bounded window prevents one dead peer's backlog from starving others.
+    const dueRows = db
+      .query(
+        `SELECT id, channel_id, target_agent_id, peer_url, kind,
+                payload_json, attempts, next_attempt_at, stop_generation
+         FROM (
+           SELECT id, channel_id, target_agent_id, peer_url, kind,
+                  payload_json, attempts, next_attempt_at, stop_generation,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY channel_id, target_agent_id
+                    ORDER BY id ASC
+                  ) AS rn
            FROM peer_delivery_queue
            WHERE next_attempt_at <= ?
-           ORDER BY id ASC
-           LIMIT 50`,
-        )
-        .all(nowMs) as Array<{
-        id: number;
-        channel_id: string;
-        target_agent_id: string;
-        peer_url: string;
-        kind: string;
-        payload_json: string;
-        attempts: number;
-        next_attempt_at: number;
-        stop_generation: number;
-      }>;
+         )
+         WHERE rn <= ?
+         ORDER BY id ASC`,
+      )
+      .all(passStartNowMs, P2P_PEER_DELIVERY_BATCH_PER_PEER) as DuePeerDeliveryRow[];
 
-      for (const row of dueRows) {
-        if (!this.isHealthy()) break;
-        const manifest = this.loadManifestRow(db, row.channel_id);
-        if (!manifest) {
-          db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(row.id);
-          dropped++;
-          continue;
-        }
+    const peerGroups = new Map<string, PreparedPeerDelivery[]>();
 
-        const latestMember = manifest.members.find(
-          (m) => m.agent_id === row.target_agent_id,
+    for (const row of dueRows) {
+      if (!this.isHealthy()) break;
+
+      if (row.attempts >= this.maxDeliveryAttempts) {
+        db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(row.id);
+        dropped++;
+        continue;
+      }
+
+      const manifest = this.loadManifestRow(db, row.channel_id);
+      if (!manifest) {
+        db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(row.id);
+        dropped++;
+        continue;
+      }
+
+      // Drop run_start/run_message whose referenced run is already terminal.
+      // Never drop run_cancel here: cancel tombstones must still reach the peer.
+      if (row.kind === "run_start" || row.kind === "run_message") {
+        const parsed = parseJsonSafe<Record<string, unknown>>(
+          row.payload_json,
+          {},
         );
-        const effectivePeerUrl = (
-          latestMember?.peer_url?.trim() ||
-          row.peer_url.trim()
-        ).replace(/\/+$/, "");
-
-        if (!effectivePeerUrl) {
-          const nextAttempts = row.attempts + 1;
-          db.query(
-            `UPDATE peer_delivery_queue
-             SET attempts = ?, next_attempt_at = ?
-             WHERE id = ?`,
-          ).run(
-            nextAttempts,
-            nowMs + getRetryBackoffMs(nextAttempts),
-            row.id,
-          );
-          retried++;
-          continue;
+        const runId =
+          typeof parsed.run_id === "string" ? parsed.run_id.trim() : "";
+        if (runId) {
+          const runRow = db
+            .query(
+              `SELECT status FROM thread_runs
+               WHERE run_id = ? AND channel_id = ?`,
+            )
+            .get(runId, row.channel_id) as { status?: string } | null;
+          if (
+            runRow?.status === "completed" ||
+            runRow?.status === "failed" ||
+            runRow?.status === "cancelled"
+          ) {
+            db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(row.id);
+            dropped++;
+            continue;
+          }
         }
+      }
 
-        let pathAndQuery: string;
-        if (row.kind === "run_start") {
-          pathAndQuery = "/p2p/peers/run_start";
-        } else if (row.kind === "run_message") {
-          pathAndQuery = "/p2p/peers/run_message";
-        } else if (row.kind === "run_cancel") {
-          pathAndQuery = "/p2p/peers/run_cancel";
-        } else if (row.kind === "run_event") {
-          const parsed = parseJsonSafe<Record<string, unknown>>(
-            row.payload_json,
-            {},
-          );
-          const runId = String(parsed.run_id ?? "");
-          pathAndQuery = `/p2p/channels/${encodeURIComponent(row.channel_id)}/runs/${encodeURIComponent(runId)}/events`;
-        } else {
-          db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(row.id);
-          dropped++;
-          continue;
-        }
+      const latestMember = manifest.members.find(
+        (m) => m.agent_id === row.target_agent_id,
+      );
+      const effectivePeerUrl = (
+        latestMember?.peer_url?.trim() ||
+        row.peer_url.trim()
+      ).replace(/\/+$/, "");
+
+      if (!effectivePeerUrl) {
+        const doneNowMs = overrideNowMs ?? this.nowMs();
+        const outcome = recordRetryOrDrop(row, "", doneNowMs);
+        if (outcome.wasDropped) dropped++;
+        else retried++;
+        continue;
+      }
+
+      let pathAndQuery: string;
+      if (row.kind === "run_start") {
+        pathAndQuery = "/p2p/peers/run_start";
+      } else if (row.kind === "run_message") {
+        pathAndQuery = "/p2p/peers/run_message";
+      } else if (row.kind === "run_cancel") {
+        pathAndQuery = "/p2p/peers/run_cancel";
+      } else if (row.kind === "run_event") {
+        const parsed = parseJsonSafe<Record<string, unknown>>(
+          row.payload_json,
+          {},
+        );
+        const runId = String(parsed.run_id ?? "");
+        pathAndQuery = `/p2p/channels/${encodeURIComponent(row.channel_id)}/runs/${encodeURIComponent(runId)}/events`;
+      } else {
+        db.query(`DELETE FROM peer_delivery_queue WHERE id = ?`).run(row.id);
+        dropped++;
+        continue;
+      }
+
+      const peerKey = effectivePeerUrl || row.target_agent_id;
+      let group = peerGroups.get(peerKey);
+      if (!group) {
+        group = [];
+        peerGroups.set(peerKey, group);
+      }
+      group.push({ row, manifest, effectivePeerUrl, pathAndQuery });
+    }
+
+    const flushPeerGroup = async (
+      group: PreparedPeerDelivery[],
+    ): Promise<void> => {
+      for (let i = 0; i < group.length; i++) {
+        if (!this.isHealthy()) break;
+        const { row, manifest, effectivePeerUrl, pathAndQuery } = group[i]!;
 
         const senderAgentId = this.resolveSelfAgentIdForManifest(manifest);
         const bodyBytes = Buffer.from(row.payload_json, "utf8");
+        const signNowMs = overrideNowMs ?? this.nowMs();
         const headers = signP2pRequest({
           channelId: row.channel_id,
           senderAgentId,
@@ -6221,7 +6362,7 @@ export class P2pThreadOwner {
           method: "POST",
           pathAndQuery,
           rawBodyBytes: bodyBytes,
-          timestampMs: nowMs,
+          timestampMs: signNowMs,
         });
 
         try {
@@ -6232,7 +6373,9 @@ export class P2pThreadOwner {
               ...headers,
             },
             body: bodyBytes,
+            signal: AbortSignal.timeout(this.peerDeliveryTimeoutMs),
           });
+          if (!this.isHealthy()) break;
 
           if (res.ok || res.status === 404 || res.status === 409) {
             // 2xx delivered; 404/409 (stale_stop_generation / terminal_already_recorded)
@@ -6242,6 +6385,7 @@ export class P2pThreadOwner {
               const resJson = (await res.json().catch(() => null)) as
                 | { accepted?: unknown }
                 | null;
+              if (!this.isHealthy()) break;
               if (resJson && resJson.accepted === false) {
                 steerRejected = true;
               }
@@ -6257,7 +6401,7 @@ export class P2pThreadOwner {
                 typeof parsed.thread_id === "string" &&
                 typeof parsed.text === "string"
               ) {
-                const senderAgentId =
+                const msgSenderAgentId =
                   typeof parsed.sender_agent_id === "string"
                     ? parsed.sender_agent_id
                     : undefined;
@@ -6282,8 +6426,8 @@ export class P2pThreadOwner {
                       ? parsed.trigger_message_id
                       : String(parsed.event_id ?? crypto.randomUUID()),
                   depth: messageHop,
-                  isUserInitiated: senderAgentId === "user",
-                  ...(senderAgentId ? { senderAgentId } : {}),
+                  isUserInitiated: msgSenderAgentId === "user",
+                  ...(msgSenderAgentId ? { senderAgentId: msgSenderAgentId } : {}),
                   ...(senderName ? { senderName } : {}),
                 });
               }
@@ -6291,35 +6435,34 @@ export class P2pThreadOwner {
             if (res.ok && !steerRejected) delivered++;
             else dropped++;
           } else {
-            const nextAttempts = row.attempts + 1;
-            db.query(
-              `UPDATE peer_delivery_queue
-               SET attempts = ?, next_attempt_at = ?, peer_url = ?
-               WHERE id = ?`,
-            ).run(
-              nextAttempts,
-              nowMs + getRetryBackoffMs(nextAttempts),
-              effectivePeerUrl,
-              row.id,
-            );
-            retried++;
+            const doneNowMs = overrideNowMs ?? this.nowMs();
+            const outcome = recordRetryOrDrop(row, effectivePeerUrl, doneNowMs);
+            if (outcome.rowExisted) {
+              if (outcome.wasDropped) dropped++;
+              else retried++;
+            }
+            if (res.status >= 500 && outcome.rowExisted) {
+              deferPeerRemainingRows(group, i, row.id, outcome.retryAt);
+              break;
+            }
           }
         } catch {
-          const nextAttempts = row.attempts + 1;
-          db.query(
-            `UPDATE peer_delivery_queue
-             SET attempts = ?, next_attempt_at = ?, peer_url = ?
-             WHERE id = ?`,
-          ).run(
-            nextAttempts,
-            nowMs + getRetryBackoffMs(nextAttempts),
-            effectivePeerUrl,
-            row.id,
-          );
-          retried++;
+          if (!this.isHealthy()) break;
+          const doneNowMs = overrideNowMs ?? this.nowMs();
+          const outcome = recordRetryOrDrop(row, effectivePeerUrl, doneNowMs);
+          if (outcome.rowExisted) {
+            if (outcome.wasDropped) dropped++;
+            else retried++;
+            deferPeerRemainingRows(group, i, row.id, outcome.retryAt);
+            break;
+          }
         }
       }
-    }
+    };
+
+    await Promise.allSettled(
+      Array.from(peerGroups.values(), (group) => flushPeerGroup(group)),
+    );
 
     return { delivered, retried, dropped };
   }
