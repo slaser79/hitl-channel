@@ -125,7 +125,11 @@ describe("Windows compatibility fixes", () => {
       windowsVerbatimArguments: true,
     });
 
-    expect(quoteCmdArg('say "hi"')).toBe('"say "^""hi"^"""');
+    expect(quoteCmdArg('say "hi"')).toBe('"say "\\^""hi"\\^"""');
+    expect(quoteCmdArg('"a b"')).toBe('""\\^""a b"\\^"""');
+    expect(quoteCmdArg('"')).toBe('""\\^"""');
+    expect(quoteCmdArg("foo\\%PATH%")).toBe('"foo\\\\"^%"PATH"^%""');
+    expect(quoteCmdArg("foo\\!")).toBe('"foo\\\\"^!""');
     expect(quoteCmdArg("C:\\dir\\")).toBe('"C:\\dir\\\\"');
     expect(() => quoteCmdArg("bad\narg")).toThrow();
   });

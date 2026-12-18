@@ -1,8 +1,8 @@
 import { describe, expect, it, beforeEach, afterEach } from "bun:test";
 import { mcp } from "../server.js";
 import { clients, correlator } from "../http_bridge.js";
-import { writeFileSync, unlinkSync, mkdirSync, symlinkSync, rmSync, existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { writeFileSync, unlinkSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, existsSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 
 describe("push_file MCP Tool", () => {
@@ -103,13 +103,14 @@ describe("push_file MCP Tool", () => {
   it("should reject symlink-escaping paths", async () => {
     const callHandler = (mcp as any)._requestHandlers.get("tools/call");
 
-    // Create an outside directory + file inside the test root parent, then symlink to it
-    const outsideDir = resolvePath(process.env.HOME || homedir(), "..", `hitl-outside-sym-${Date.now()}`);
+    // Create two writable sibling directories under tmpdir() so the test works
+    // even when the parent of HOME is not writable.
+    const allowedDir = mkdtempSync(join(tmpdir(), "hitl-push-allowed-"));
+    const outsideDir = mkdtempSync(join(tmpdir(), "hitl-push-outside-"));
     const outsideFile = join(outsideDir, "secret.txt");
-    const symlinkPath = join(process.env.HOME || homedir(), "hitl-escape-link");
-    if (existsSync(symlinkPath)) unlinkSync(symlinkPath);
-    mkdirSync(outsideDir, { recursive: true });
+    const symlinkPath = join(allowedDir, "hitl-escape-link");
     writeFileSync(outsideFile, "TOP_SECRET", "utf8");
+    process.env.HITL_CHANNEL_ATTACHMENT_ROOTS = allowedDir;
     try {
       symlinkSync(outsideDir, symlinkPath);
 
@@ -128,6 +129,7 @@ describe("push_file MCP Tool", () => {
       expect(result.content[0].text).toContain("path outside allowlist");
     } finally {
       if (existsSync(symlinkPath)) unlinkSync(symlinkPath);
+      if (existsSync(allowedDir)) rmSync(allowedDir, { recursive: true, force: true });
       if (existsSync(outsideDir)) rmSync(outsideDir, { recursive: true, force: true });
     }
   });

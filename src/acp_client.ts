@@ -201,10 +201,10 @@ export function quoteCmdArg(arg: string): string {
       backslashes++;
       out += ch;
     } else if (ch === '"') {
-      out += "\\".repeat(backslashes) + '"^""';
+      out += "\\".repeat(backslashes) + '"\\^""';
       backslashes = 0;
     } else if (ch === "%" || ch === "!") {
-      out += `"^${ch}"`;
+      out += "\\".repeat(backslashes) + `"^${ch}"`;
       backslashes = 0;
     } else {
       backslashes = 0;
