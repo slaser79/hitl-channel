@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import type { AcpModelInfo } from "./types.js";
 
 export interface AcpMcpHttpHeader {
@@ -183,6 +183,38 @@ export class AcpRpcError extends Error {
   }
 }
 
+/**
+ * Resolve Windows `.cmd`/`.bat` shims to `cmd.exe /d /c <resolved> ...args`.
+ * Direct `spawn` of `.cmd`/`.bat` fails with `EINVAL` without a shell, while
+ * `shell: true` breaks when the resolved path contains spaces.
+ */
+export function resolveSpawnTarget(
+  command: string,
+  args: string[],
+  env?: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+  whichFn: (cmd: string) => string | null = (cmd) =>
+    Bun.which(cmd, { PATH: env?.PATH ?? env?.Path }),
+): { spawnCmd: string; spawnArgs: string[] } {
+  if (platform !== "win32") {
+    return { spawnCmd: command, spawnArgs: args };
+  }
+  const isWinScript = (p: string) => /\.(cmd|bat)$/i.test(p);
+  if (isWinScript(command)) {
+    return { spawnCmd: "cmd.exe", spawnArgs: ["/d", "/c", command, ...args] };
+  }
+  if (!command.includes("/") && !command.includes("\\")) {
+    const resolved = whichFn(command);
+    if (resolved && isWinScript(resolved)) {
+      return {
+        spawnCmd: "cmd.exe",
+        spawnArgs: ["/d", "/c", resolved, ...args],
+      };
+    }
+  }
+  return { spawnCmd: command, spawnArgs: args };
+}
+
 export function spawnAcpTransport(
   command: string,
   args: string[],
@@ -197,10 +229,14 @@ export function spawnAcpTransport(
     HITL_DAEMON_SESSION: "1",
   };
 
-  const child = spawn(command, args, {
+  const { spawnCmd, spawnArgs } = resolveSpawnTarget(command, args, childEnv);
+  const isWin = process.platform === "win32";
+  const child = spawn(spawnCmd, spawnArgs, {
     cwd: opts?.cwd,
     stdio: ["pipe", "pipe", "pipe"],
-    detached: true,
+    // On Windows, detached: true breaks stdout piping on .cmd shims and pops consoles.
+    detached: !isWin,
+    windowsHide: true,
     env: childEnv as NodeJS.ProcessEnv,
   });
 
@@ -277,6 +313,24 @@ export function spawnAcpTransport(
 
   const killGroup = (signal: NodeJS.Signals) => {
     if (child.pid === undefined) return;
+    if (process.platform === "win32") {
+      try {
+        const res = spawnSync(
+          "taskkill",
+          ["/T", "/F", "/PID", String(child.pid)],
+          { stdio: "ignore", windowsHide: true },
+        );
+        if (res.status === 0) return;
+      } catch {
+        // Fall back to direct child kill
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // ignore
+      }
+      return;
+    }
     try {
       process.kill(-child.pid, signal);
     } catch (err) {

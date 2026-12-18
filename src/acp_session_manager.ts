@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AcpClient,
@@ -542,7 +542,7 @@ function expandHomeAndResolve(rawPath: string, baseDir: string): string {
   if (rawPath === "~") {
     return home;
   }
-  if (rawPath.startsWith("~/")) {
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
     return resolvePath(join(home, rawPath.slice(2)));
   }
   return resolvePath(baseDir, rawPath);
@@ -4696,7 +4696,14 @@ export class AcpSessionManager {
 
       if (tokens.length === 1) {
         const tok = tokens[0]!;
-        if (tok.startsWith("/") || tok.startsWith("~") || tok.startsWith(".")) {
+        if (
+          isAbsolute(tok) ||
+          tok.startsWith("/") ||
+          tok.startsWith("~") ||
+          tok.startsWith(".") ||
+          /^[A-Za-z]:[\\/]/.test(tok) ||
+          tok.startsWith("\\\\")
+        ) {
           rawCwd = tok;
         } else {
           targetHarness = tok;

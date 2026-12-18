@@ -102,19 +102,23 @@ describe("push_file MCP Tool", () => {
   it("should reject symlink-escaping paths", async () => {
     const callHandler = (mcp as any)._requestHandlers.get("tools/call");
 
-    // Create a symlink to escape the roots
+    // Create an outside directory + file inside the test root parent, then symlink to it
+    const outsideDir = resolvePath(process.env.HOME!, "..", `hitl-outside-sym-${Date.now()}`);
+    const outsideFile = join(outsideDir, "secret.txt");
     const symlinkPath = join(process.env.HOME!, "hitl-escape-link");
     if (existsSync(symlinkPath)) unlinkSync(symlinkPath);
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(outsideFile, "TOP_SECRET", "utf8");
     try {
-      symlinkSync("/etc", symlinkPath);
+      symlinkSync(outsideDir, symlinkPath);
 
       const result = await callHandler({
         method: "tools/call",
         params: {
           name: "push_file",
           arguments: {
-            local_path: join(symlinkPath, "passwd"),
-            dest: "documents/passwd",
+            local_path: join(symlinkPath, "secret.txt"),
+            dest: "documents/secret.txt",
           },
         },
       });
@@ -123,6 +127,7 @@ describe("push_file MCP Tool", () => {
       expect(result.content[0].text).toContain("path outside allowlist");
     } finally {
       if (existsSync(symlinkPath)) unlinkSync(symlinkPath);
+      if (existsSync(outsideDir)) rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
