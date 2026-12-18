@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve, sep } from "node:path";
-import { resolveSpawnTarget, type AcpTransport } from "../acp_client.js";
+import { quoteCmdArg, resolveSpawnTarget, type AcpTransport } from "../acp_client.js";
 import { AcpSessionManager } from "../acp_session_manager.js";
 import { processAttachments } from "../http_bridge.js";
 import { attachmentRoots, isPathAllowed } from "../mcp_tools.js";
@@ -59,7 +59,7 @@ describe("Windows compatibility fixes", () => {
     }
   });
 
-  it("resolveSpawnTarget wraps .cmd and .bat commands with cmd.exe /d /c on win32", () => {
+  it("resolveSpawnTarget wraps .cmd and .bat commands with cmd.exe /d /s /c and cmd-safe quoting on win32", () => {
     expect(
       resolveSpawnTarget(
         "C:\\Program Files\\nodejs\\npx.cmd",
@@ -72,24 +72,43 @@ describe("Windows compatibility fixes", () => {
       spawnCmd: "cmd.exe",
       spawnArgs: [
         "/d",
+        "/s",
         "/c",
-        "C:\\Program Files\\nodejs\\npx.cmd",
-        "-y",
-        "@agentclientprotocol/codex-acp",
+        '"' +
+          [
+            '"C:\\Program Files\\nodejs\\npx.cmd"',
+            '"-y"',
+            '"@agentclientprotocol/codex-acp"',
+          ].join(" ") +
+          '"',
       ],
+      windowsVerbatimArguments: true,
     });
 
     expect(
       resolveSpawnTarget(
         "npx",
-        ["--version"],
+        ["--version", "a&echo PWNED", "100%PATH%"],
         undefined,
         "win32",
         () => "C:\\Program Files\\nodejs\\npx.cmd",
       ),
     ).toEqual({
       spawnCmd: "cmd.exe",
-      spawnArgs: ["/d", "/c", "C:\\Program Files\\nodejs\\npx.cmd", "--version"],
+      spawnArgs: [
+        "/d",
+        "/s",
+        "/c",
+        '"' +
+          [
+            '"C:\\Program Files\\nodejs\\npx.cmd"',
+            '"--version"',
+            '"a&echo PWNED"',
+            '"100"^%"PATH"^%""',
+          ].join(" ") +
+          '"',
+      ],
+      windowsVerbatimArguments: true,
     });
 
     expect(
@@ -102,8 +121,13 @@ describe("Windows compatibility fixes", () => {
       ),
     ).toEqual({
       spawnCmd: "cmd.exe",
-      spawnArgs: ["/d", "/c", "script.BAT", "arg1"],
+      spawnArgs: ["/d", "/s", "/c", '""script.BAT" "arg1""'],
+      windowsVerbatimArguments: true,
     });
+
+    expect(quoteCmdArg('say "hi"')).toBe('"say "^""hi"^"""');
+    expect(quoteCmdArg("C:\\dir\\")).toBe('"C:\\dir\\\\"');
+    expect(() => quoteCmdArg("bad\narg")).toThrow();
   });
 
   it("resolveSpawnTarget passes .exe, unresolved commands, and POSIX targets through directly", () => {
@@ -115,7 +139,11 @@ describe("Windows compatibility fixes", () => {
         "win32",
         () => "C:\\Users\\user\\AppData\\Local\\Microsoft\\WinGet\\Links\\agy.exe",
       ),
-    ).toEqual({ spawnCmd: "agy", spawnArgs: ["acp"] });
+    ).toEqual({
+      spawnCmd: "agy",
+      spawnArgs: ["acp"],
+      windowsVerbatimArguments: false,
+    });
 
     expect(
       resolveSpawnTarget(
@@ -125,7 +153,11 @@ describe("Windows compatibility fixes", () => {
         "win32",
         () => null,
       ),
-    ).toEqual({ spawnCmd: "missing-binary", spawnArgs: ["--flag"] });
+    ).toEqual({
+      spawnCmd: "missing-binary",
+      spawnArgs: ["--flag"],
+      windowsVerbatimArguments: false,
+    });
 
     expect(
       resolveSpawnTarget(
@@ -135,7 +167,11 @@ describe("Windows compatibility fixes", () => {
         "linux",
         () => "/usr/local/bin/npx.cmd",
       ),
-    ).toEqual({ spawnCmd: "npx.cmd", spawnArgs: ["--version"] });
+    ).toEqual({
+      spawnCmd: "npx.cmd",
+      spawnArgs: ["--version"],
+      windowsVerbatimArguments: false,
+    });
   });
 
   it("isPathAllowed enforces separator boundaries and attachmentRoots splits on path.delimiter", () => {
@@ -160,8 +196,9 @@ describe("Windows compatibility fixes", () => {
       }
     });
 
-    const dirA = join(process.env.HOME!, "root-a");
-    const dirB = join(process.env.HOME!, "root-b");
+    const baseHome = process.env.HOME || homedir();
+    const dirA = join(baseHome, "root-a");
+    const dirB = join(baseHome, "root-b");
     process.env.HITL_CHANNEL_ATTACHMENT_ROOTS = `${dirA}${delimiter}${dirB}`;
     const roots = attachmentRoots();
     expect(roots).toContain(resolve(dirA));
@@ -207,7 +244,7 @@ describe("Windows compatibility fixes", () => {
   });
 
   it("/new recognizes Windows-style drive and UNC paths as cwd rather than harness name", async () => {
-    const root = mkdtempSync(join(process.env.HOME!, "hitl-win-new-"));
+    const root = mkdtempSync(join(process.env.HOME || homedir(), "hitl-win-new-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
 
     const replies: string[] = [];

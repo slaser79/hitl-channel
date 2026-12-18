@@ -184,9 +184,42 @@ export class AcpRpcError extends Error {
 }
 
 /**
- * Resolve Windows `.cmd`/`.bat` shims to `cmd.exe /d /c <resolved> ...args`.
- * Direct `spawn` of `.cmd`/`.bat` fails with `EINVAL` without a shell, while
- * `shell: true` breaks when the resolved path contains spaces.
+ * Quote a single argument for `cmd.exe /d /s /c "..."` so shell metacharacters
+ * (`&`, `|`, `<`, `>`, `^`, `(`, `)`), `%VAR%` / `!VAR!` expansion, spaces,
+ * quotes, and trailing backslashes are passed literally without shell injection.
+ */
+export function quoteCmdArg(arg: string): string {
+  if (/[\r\n\0]/.test(arg)) {
+    throw new Error("Windows cmd.exe argument cannot contain CR, LF, or NUL");
+  }
+  if (arg.length === 0) return '""';
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < arg.length; i++) {
+    const ch = arg[i]!;
+    if (ch === "\\") {
+      backslashes++;
+      out += ch;
+    } else if (ch === '"') {
+      out += "\\".repeat(backslashes) + '"^""';
+      backslashes = 0;
+    } else if (ch === "%" || ch === "!") {
+      out += `"^${ch}"`;
+      backslashes = 0;
+    } else {
+      backslashes = 0;
+      out += ch;
+    }
+  }
+  out += "\\".repeat(backslashes) + '"';
+  return out;
+}
+
+/**
+ * Resolve Windows `.cmd`/`.bat` shims to `cmd.exe /d /s /c "<quoted>"` with
+ * `windowsVerbatimArguments: true`. Direct `spawn` of `.cmd`/`.bat` fails
+ * with `EINVAL` without a shell, while `shell: true` breaks on paths with
+ * spaces and exposes unescaped args to `cmd.exe` metacharacter parsing.
  */
 export function resolveSpawnTarget(
   command: string,
@@ -195,24 +228,41 @@ export function resolveSpawnTarget(
   platform: NodeJS.Platform = process.platform,
   whichFn: (cmd: string) => string | null = (cmd) =>
     Bun.which(cmd, { PATH: env?.PATH ?? env?.Path }),
-): { spawnCmd: string; spawnArgs: string[] } {
+): {
+  spawnCmd: string;
+  spawnArgs: string[];
+  windowsVerbatimArguments: boolean;
+} {
   if (platform !== "win32") {
-    return { spawnCmd: command, spawnArgs: args };
+    return {
+      spawnCmd: command,
+      spawnArgs: args,
+      windowsVerbatimArguments: false,
+    };
   }
   const isWinScript = (p: string) => /\.(cmd|bat)$/i.test(p);
+  let targetScript: string | null = null;
   if (isWinScript(command)) {
-    return { spawnCmd: "cmd.exe", spawnArgs: ["/d", "/c", command, ...args] };
-  }
-  if (!command.includes("/") && !command.includes("\\")) {
+    targetScript = command;
+  } else if (!command.includes("/") && !command.includes("\\")) {
     const resolved = whichFn(command);
     if (resolved && isWinScript(resolved)) {
-      return {
-        spawnCmd: "cmd.exe",
-        spawnArgs: ["/d", "/c", resolved, ...args],
-      };
+      targetScript = resolved;
     }
   }
-  return { spawnCmd: command, spawnArgs: args };
+  if (targetScript !== null) {
+    const commandLine = [targetScript, ...args].map(quoteCmdArg).join(" ");
+    return {
+      spawnCmd: "cmd.exe",
+      spawnArgs: ["/d", "/s", "/c", `"${commandLine}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return {
+    spawnCmd: command,
+    spawnArgs: args,
+    windowsVerbatimArguments: false,
+  };
 }
 
 export function spawnAcpTransport(
@@ -229,7 +279,11 @@ export function spawnAcpTransport(
     HITL_DAEMON_SESSION: "1",
   };
 
-  const { spawnCmd, spawnArgs } = resolveSpawnTarget(command, args, childEnv);
+  const { spawnCmd, spawnArgs, windowsVerbatimArguments } = resolveSpawnTarget(
+    command,
+    args,
+    childEnv,
+  );
   const isWin = process.platform === "win32";
   const child = spawn(spawnCmd, spawnArgs, {
     cwd: opts?.cwd,
@@ -237,6 +291,7 @@ export function spawnAcpTransport(
     // On Windows, detached: true breaks stdout piping on .cmd shims and pops consoles.
     detached: !isWin,
     windowsHide: true,
+    windowsVerbatimArguments,
     env: childEnv as NodeJS.ProcessEnv,
   });
 
