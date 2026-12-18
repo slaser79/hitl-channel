@@ -1,4 +1,6 @@
-import { basename, join, resolve } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, join, resolve, sep } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { sendChannelNotification } from "./notification.js";
 import { ChoicesPayload, HitlAttachment, HitlMessage, HitlWebSocket, HitlWebSocketData, HostRunEventOption, InstanceCapabilities, P2pChannelManifestFrame, QuestionAnswer, QuestionSpec, ReplyPayload, ToolStepSummary } from "./types.js";
@@ -661,13 +663,13 @@ export async function processAttachments(
   if (!attachments || attachments.length === 0) return message;
 
   const inboxDir = join(
-    process.env.HOME ?? "",
+    process.env.HOME?.trim() || homedir(),
     ".claude",
     "channels",
     "hitl-channel",
     "inbox",
   );
-  await Bun.$`mkdir -p ${inboxDir}`.quiet();
+  await mkdir(inboxDir, { recursive: true });
   const resolvedInbox = resolve(inboxDir);
 
   let contentForNotification = message;
@@ -706,9 +708,12 @@ export async function processAttachments(
     // Only allow strict child files of the inbox — not the inbox dir itself
     // (e.g. join(inbox, "/") / join(inbox, "") collapsing to inboxDir) and
     // not anything outside it.
+    const inboxPrefix = resolvedInbox.endsWith(sep)
+      ? resolvedInbox
+      : resolvedInbox + sep;
     const isStrictChild =
-      resolvedPath.startsWith(resolvedInbox + "/") &&
-      resolvedPath.length > resolvedInbox.length + 1;
+      resolvedPath.startsWith(inboxPrefix) &&
+      resolvedPath.length > inboxPrefix.length;
     if (!isStrictChild) {
       process.stderr.write(
         `[hitl-channel] Skipping attachment (path not a strict inbox child): fileName=${fileName}\n`,

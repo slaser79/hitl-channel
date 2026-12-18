@@ -13,7 +13,7 @@ import {
   beforeEach,
 } from "bun:test";
 import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { getAuditDir } from "../audit.js";
 import {
@@ -123,11 +123,11 @@ describe("processAttachments (unit — AV1–AV4)", () => {
       const match = content.match(/\[File: ([^\]]+)\]/);
       expect(match).not.toBeNull();
       const writtenPath = match![1]!;
-      expect(writtenPath.startsWith(inboxDir + "/")).toBe(true);
+      expect(writtenPath.startsWith(inboxDir + sep)).toBe(true);
       expect(writtenPath.includes("..")).toBe(false);
       // Only basename should remain under inbox.
       const base = writtenPath.slice(inboxDir.length + 1);
-      expect(base.includes("/")).toBe(false);
+      expect(base.includes("/") || base.includes("\\")).toBe(false);
       const onDisk = await readFile(writtenPath, "utf8");
       expect(onDisk).toBe(body);
     }
@@ -192,12 +192,12 @@ describe("processAttachments (unit — AV1–AV4)", () => {
     const match = content.match(/\[File: ([^\]]+)\]/);
     expect(match).not.toBeNull();
     const writtenPath = match![1]!;
-    expect(writtenPath.startsWith(inboxDir + "/")).toBe(true);
+    expect(writtenPath.startsWith(inboxDir + sep)).toBe(true);
     expect(writtenPath).not.toBe(inboxDir);
     // Must be a file under inbox, not the directory itself.
     const base = writtenPath.slice(inboxDir.length + 1);
     expect(base.length).toBeGreaterThan(0);
-    expect(base.includes("/")).toBe(false);
+    expect(base.includes("/") || base.includes("\\")).toBe(false);
     expect(await readFile(writtenPath, "utf8")).toBe(body);
   });
 

@@ -1,6 +1,6 @@
 import { readFile, stat, realpath } from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { basename, extname, resolve as resolvePath } from "node:path";
+import { basename, delimiter, extname, resolve as resolvePath, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
@@ -377,15 +377,16 @@ export function buildPublishReportPayload(params: {
 
 // Allowlist of directory prefixes a `path` attachment may resolve under.
 // Defaults to the user's home directory + tmpdir; an operator can widen
-// or narrow via HITL_CHANNEL_ATTACHMENT_ROOTS (colon-separated absolute
-// paths). The check uses `path.resolve` to normalise away `..` segments
-// before the prefix match so a caller can't escape via `~/../etc/passwd`.
+// or narrow via HITL_CHANNEL_ATTACHMENT_ROOTS (path.delimiter-separated
+// absolute paths: `:` on POSIX, `;` on Windows). The check uses `path.resolve`
+// to normalise away `..` segments before the prefix match so a caller can't
+// escape via `~/../etc/passwd`.
 export function attachmentRoots(): string[] {
   const env = process.env.HITL_CHANNEL_ATTACHMENT_ROOTS;
   let rawRoots: string[];
   if (env && env.trim().length > 0) {
     rawRoots = env
-      .split(":")
+      .split(delimiter)
       .map((p) => p.trim())
       .filter((p) => p.length > 0)
       .map((p) => resolvePath(p));
@@ -409,11 +410,14 @@ export function attachmentRoots(): string[] {
 }
 
 export function isPathAllowed(absolute: string, roots: string[]): boolean {
+  const isWin = process.platform === "win32";
+  const normAbs = isWin ? absolute.toLowerCase() : absolute;
   for (const root of roots) {
-    if (absolute === root) return true;
+    const normRoot = isWin ? root.toLowerCase() : root;
+    if (normAbs === normRoot) return true;
     // Append a separator to the root so /home/foo doesn't match /home/foobar.
-    const prefix = root.endsWith("/") ? root : root + "/";
-    if (absolute.startsWith(prefix)) return true;
+    const prefix = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+    if (normAbs.startsWith(prefix)) return true;
   }
   return false;
 }

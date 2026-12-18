@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import type { AcpModelInfo } from "./types.js";
 
 export interface AcpMcpHttpHeader {
@@ -183,6 +183,88 @@ export class AcpRpcError extends Error {
   }
 }
 
+/**
+ * Quote a single argument for `cmd.exe /d /s /c "..."` so shell metacharacters
+ * (`&`, `|`, `<`, `>`, `^`, `(`, `)`), `%VAR%` / `!VAR!` expansion, spaces,
+ * quotes, and trailing backslashes are passed literally without shell injection.
+ */
+export function quoteCmdArg(arg: string): string {
+  if (/[\r\n\0]/.test(arg)) {
+    throw new Error("Windows cmd.exe argument cannot contain CR, LF, or NUL");
+  }
+  if (arg.length === 0) return '""';
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < arg.length; i++) {
+    const ch = arg[i]!;
+    if (ch === "\\") {
+      backslashes++;
+      out += ch;
+    } else if (ch === '"') {
+      out += "\\".repeat(backslashes) + '"\\^""';
+      backslashes = 0;
+    } else if (ch === "%" || ch === "!") {
+      out += "\\".repeat(backslashes) + `"^${ch}"`;
+      backslashes = 0;
+    } else {
+      backslashes = 0;
+      out += ch;
+    }
+  }
+  out += "\\".repeat(backslashes) + '"';
+  return out;
+}
+
+/**
+ * Resolve Windows `.cmd`/`.bat` shims to `cmd.exe /d /s /c "<quoted>"` with
+ * `windowsVerbatimArguments: true`. Direct `spawn` of `.cmd`/`.bat` fails
+ * with `EINVAL` without a shell, while `shell: true` breaks on paths with
+ * spaces and exposes unescaped args to `cmd.exe` metacharacter parsing.
+ */
+export function resolveSpawnTarget(
+  command: string,
+  args: string[],
+  env?: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+  whichFn: (cmd: string) => string | null = (cmd) =>
+    Bun.which(cmd, { PATH: env?.PATH ?? env?.Path }),
+): {
+  spawnCmd: string;
+  spawnArgs: string[];
+  windowsVerbatimArguments: boolean;
+} {
+  if (platform !== "win32") {
+    return {
+      spawnCmd: command,
+      spawnArgs: args,
+      windowsVerbatimArguments: false,
+    };
+  }
+  const isWinScript = (p: string) => /\.(cmd|bat)$/i.test(p);
+  let targetScript: string | null = null;
+  if (isWinScript(command)) {
+    targetScript = command;
+  } else if (!command.includes("/") && !command.includes("\\")) {
+    const resolved = whichFn(command);
+    if (resolved && isWinScript(resolved)) {
+      targetScript = resolved;
+    }
+  }
+  if (targetScript !== null) {
+    const commandLine = [targetScript, ...args].map(quoteCmdArg).join(" ");
+    return {
+      spawnCmd: "cmd.exe",
+      spawnArgs: ["/d", "/s", "/c", `"${commandLine}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return {
+    spawnCmd: command,
+    spawnArgs: args,
+    windowsVerbatimArguments: false,
+  };
+}
+
 export function spawnAcpTransport(
   command: string,
   args: string[],
@@ -197,10 +279,19 @@ export function spawnAcpTransport(
     HITL_DAEMON_SESSION: "1",
   };
 
-  const child = spawn(command, args, {
+  const { spawnCmd, spawnArgs, windowsVerbatimArguments } = resolveSpawnTarget(
+    command,
+    args,
+    childEnv,
+  );
+  const isWin = process.platform === "win32";
+  const child = spawn(spawnCmd, spawnArgs, {
     cwd: opts?.cwd,
     stdio: ["pipe", "pipe", "pipe"],
-    detached: true,
+    // On Windows, detached: true breaks stdout piping on .cmd shims and pops consoles.
+    detached: !isWin,
+    windowsHide: true,
+    windowsVerbatimArguments,
     env: childEnv as NodeJS.ProcessEnv,
   });
 
@@ -277,6 +368,24 @@ export function spawnAcpTransport(
 
   const killGroup = (signal: NodeJS.Signals) => {
     if (child.pid === undefined) return;
+    if (process.platform === "win32") {
+      try {
+        const res = spawnSync(
+          "taskkill",
+          ["/T", "/F", "/PID", String(child.pid)],
+          { stdio: "ignore", windowsHide: true },
+        );
+        if (res.status === 0) return;
+      } catch {
+        // Fall back to direct child kill
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // ignore
+      }
+      return;
+    }
     try {
       process.kill(-child.pid, signal);
     } catch (err) {

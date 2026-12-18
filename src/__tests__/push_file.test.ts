@@ -1,14 +1,15 @@
 import { describe, expect, it, beforeEach, afterEach } from "bun:test";
 import { mcp } from "../server.js";
 import { clients, correlator } from "../http_bridge.js";
-import { writeFileSync, unlinkSync, mkdirSync, symlinkSync, rmSync, existsSync } from "node:fs";
+import { writeFileSync, unlinkSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, existsSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 
 describe("push_file MCP Tool", () => {
   const originalEnv = process.env.HITL_CHANNEL_ATTACHMENT_ROOTS;
 
   beforeEach(() => {
-    process.env.HITL_CHANNEL_ATTACHMENT_ROOTS = process.env.HOME!;
+    process.env.HITL_CHANNEL_ATTACHMENT_ROOTS = process.env.HOME || homedir();
   });
 
   afterEach(() => {
@@ -83,7 +84,7 @@ describe("push_file MCP Tool", () => {
   it("should reject local_path outside allowlisted roots", async () => {
     const callHandler = (mcp as any)._requestHandlers.get("tools/call");
 
-    const outsideFile = join(process.env.HOME!, "..", "missing.txt");
+    const outsideFile = join(process.env.HOME || homedir(), "..", "missing.txt");
     const result = await callHandler({
       method: "tools/call",
       params: {
@@ -102,19 +103,24 @@ describe("push_file MCP Tool", () => {
   it("should reject symlink-escaping paths", async () => {
     const callHandler = (mcp as any)._requestHandlers.get("tools/call");
 
-    // Create a symlink to escape the roots
-    const symlinkPath = join(process.env.HOME!, "hitl-escape-link");
-    if (existsSync(symlinkPath)) unlinkSync(symlinkPath);
+    // Create two writable sibling directories under tmpdir() so the test works
+    // even when the parent of HOME is not writable.
+    const allowedDir = mkdtempSync(join(tmpdir(), "hitl-push-allowed-"));
+    const outsideDir = mkdtempSync(join(tmpdir(), "hitl-push-outside-"));
+    const outsideFile = join(outsideDir, "secret.txt");
+    const symlinkPath = join(allowedDir, "hitl-escape-link");
+    writeFileSync(outsideFile, "TOP_SECRET", "utf8");
+    process.env.HITL_CHANNEL_ATTACHMENT_ROOTS = allowedDir;
     try {
-      symlinkSync("/etc", symlinkPath);
+      symlinkSync(outsideDir, symlinkPath);
 
       const result = await callHandler({
         method: "tools/call",
         params: {
           name: "push_file",
           arguments: {
-            local_path: join(symlinkPath, "passwd"),
-            dest: "documents/passwd",
+            local_path: join(symlinkPath, "secret.txt"),
+            dest: "documents/secret.txt",
           },
         },
       });
@@ -123,13 +129,15 @@ describe("push_file MCP Tool", () => {
       expect(result.content[0].text).toContain("path outside allowlist");
     } finally {
       if (existsSync(symlinkPath)) unlinkSync(symlinkPath);
+      if (existsSync(allowedDir)) rmSync(allowedDir, { recursive: true, force: true });
+      if (existsSync(outsideDir)) rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
   it("should reject destination paths containing dot (.) or dot-dot (..)", async () => {
     const callHandler = (mcp as any)._requestHandlers.get("tools/call");
 
-    const tempFile = join(process.env.HOME!, "hitl-dot-dest-test.txt");
+    const tempFile = join(process.env.HOME || homedir(), "hitl-dot-dest-test.txt");
     writeFileSync(tempFile, "hello from push_file dot test", "utf8");
 
     try {
@@ -168,7 +176,7 @@ describe("push_file MCP Tool", () => {
   it("should succeed with a path inside the attachment root and invoke write_file on client for general paths", async () => {
     const callHandler = (mcp as any)._requestHandlers.get("tools/call");
 
-    const tempFile = join(process.env.HOME!, "hitl-push-test.txt");
+    const tempFile = join(process.env.HOME || homedir(), "hitl-push-test.txt");
     writeFileSync(tempFile, "hello from push_file test", "utf8");
 
     let receivedFrame: any = null;
@@ -236,7 +244,7 @@ describe("push_file MCP Tool", () => {
   it("should invoke write_skill_file on client for skills paths", async () => {
     const callHandler = (mcp as any)._requestHandlers.get("tools/call");
 
-    const tempFile = join(process.env.HOME!, "hitl-skill-push-test.txt");
+    const tempFile = join(process.env.HOME || homedir(), "hitl-skill-push-test.txt");
     writeFileSync(tempFile, "my skill script content", "utf8");
 
     let receivedFrame: any = null;
@@ -305,7 +313,7 @@ describe("push_file MCP Tool", () => {
   it("must not leak media_type/overwrite or alias keys into the phone args", async () => {
     const callHandler = (mcp as any)._requestHandlers.get("tools/call");
 
-    const tempFile = join(process.env.HOME!, "hitl-infer-test.json");
+    const tempFile = join(process.env.HOME || homedir(), "hitl-infer-test.json");
     writeFileSync(tempFile, '{"hello": "world"}', "utf8");
 
     let receivedFrame: any = null;
