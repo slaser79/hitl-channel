@@ -6,7 +6,8 @@
  * - Persistent across restarts
  */
 
-import { $ } from "bun";
+import { Database } from "bun:sqlite";
+import { chmod, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 
@@ -26,43 +27,78 @@ export interface AllowlistData {
   entries: Record<string, AllowlistEntry>;
 }
 
-/**
- * Ensure the allowlist directory exists.
- */
-async function ensureDir(dir: string): Promise<void> {
-  try {
-    await $`mkdir -p ${dir}`.quiet();
-  } catch (error) {
-    process.stderr.write(`[hitl-channel] Failed to create directory: ${error}\n`);
-  }
-}
-
-/**
- * Load the allowlist from disk.
- * Returns empty allowlist if file doesn't exist.
- */
 export async function loadAllowlist(): Promise<AllowlistData> {
-  const path = getAllowlistFile();
-  try {
-    const file = Bun.file(path);
-    if (!(await file.exists())) {
-      return { entries: {} };
+  return readAllowlist(getAllowlistFile());
+}
+
+async function readAllowlist(path: string): Promise<AllowlistData> {
+  // Older channels truncate and rewrite in place during rolling upgrades.
+  // Only a missing file is an empty allowlist.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const data = JSON.parse(await readFile(path, "utf8"));
+      if (!data?.entries || typeof data.entries !== "object" || Array.isArray(data.entries)) {
+        throw new SyntaxError("Invalid allowlist entries");
+      }
+      return data;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { entries: {} };
+      if (!(error instanceof SyntaxError) || attempt >= 6) throw error;
+      await Bun.sleep(10 * 2 ** attempt);
     }
-    const content = await file.text();
-    return JSON.parse(content) as AllowlistData;
-  } catch (error) {
-    process.stderr.write(`[hitl-channel] Failed to load allowlist: ${error}\n`);
-    return { entries: {} };
   }
 }
 
-/**
- * Save the allowlist to disk.
- */
-async function saveAllowlist(data: AllowlistData): Promise<void> {
+async function saveAllowlist(path: string, data: AllowlistData): Promise<void> {
+  // Only the lock holder uses this sibling. Discard any interrupted save.
+  const temp = path + ".tmp";
+  await rm(temp, { force: true });
+  const existing = await stat(path).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  try {
+    if (existing) {
+      // Start private and restore the original mode even under a different umask.
+      const file = await open(temp, "wx", 0o600);
+      await file.close();
+    }
+    const content = JSON.stringify(data, null, 2);
+    if (await Bun.write(temp, content) !== Buffer.byteLength(content)) {
+      throw new Error("Incomplete allowlist write");
+    }
+    if (existing) await chmod(temp, existing.mode & 0o777);
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+async function updateAllowlist(change: (data: AllowlistData) => boolean): Promise<boolean> {
   const path = getAllowlistFile();
-  await ensureDir(dirname(path));
-  await Bun.write(path, JSON.stringify(data, null, 2));
+  await mkdir(dirname(path), { recursive: true });
+  // SQLite supplies an OS-backed writer lock only. No pairing data lives
+  // here, and closing the connection or process releases the lock.
+  const lockPath = path + ".lock";
+  assertTestStatePath(lockPath);
+  const lock = new Database(lockPath);
+  try {
+    // Wait asynchronously so a writer in this event loop can finish.
+    for (;;) {
+      try {
+        lock.exec("BEGIN IMMEDIATE");
+        break;
+      } catch (error) {
+        if ((error as Error & { code?: string }).code !== "SQLITE_BUSY") throw error;
+        await Bun.sleep(10);
+      }
+    }
+    const data = await readAllowlist(path);
+    if (!change(data)) return false;
+    await saveAllowlist(path, data);
+    return true;
+  } finally {
+    lock.close();
+  }
 }
 
 /**
@@ -81,15 +117,11 @@ export function hashToken(token: string): string {
  * Stores the hash, not the plaintext token.
  */
 export async function addToAllowlist(token: string): Promise<void> {
-  const allowlist = await loadAllowlist();
   const tokenHash = hashToken(token);
-  
-  allowlist.entries[tokenHash] = {
-    tokenHash,
-    addedAt: new Date().toISOString(),
-  };
-  
-  await saveAllowlist(allowlist);
+  await updateAllowlist(({ entries }) => {
+    entries[tokenHash] = { tokenHash, addedAt: new Date().toISOString() };
+    return true;
+  });
   process.stderr.write(`[hitl-channel] Added device to allowlist (hash: ${tokenHash.slice(0, 8)}...)\n`);
 }
 
@@ -98,30 +130,25 @@ export async function addToAllowlist(token: string): Promise<void> {
  * Updates lastUsed timestamp if found.
  */
 export async function isTokenAllowed(token: string): Promise<boolean> {
-  const allowlist = await loadAllowlist();
   const tokenHash = hashToken(token);
-  
-  if (allowlist.entries[tokenHash]) {
-    allowlist.entries[tokenHash].lastUsed = new Date().toISOString();
-    await saveAllowlist(allowlist);
+  return updateAllowlist(({ entries }) => {
+    if (!entries[tokenHash]) return false;
+    entries[tokenHash].lastUsed = new Date().toISOString();
     return true;
-  }
-  
-  return false;
+  });
 }
 
 /**
  * Remove a token from the allowlist.
  */
 export async function removeFromAllowlist(token: string): Promise<void> {
-  const allowlist = await loadAllowlist();
   const tokenHash = hashToken(token);
-  
-  if (allowlist.entries[tokenHash]) {
-    delete allowlist.entries[tokenHash];
-    await saveAllowlist(allowlist);
-    process.stderr.write(`[hitl-channel] Removed device from allowlist\n`);
-  }
+  const removed = await updateAllowlist(({ entries }) => {
+    if (!entries[tokenHash]) return false;
+    delete entries[tokenHash];
+    return true;
+  });
+  if (removed) process.stderr.write(`[hitl-channel] Removed device from allowlist\n`);
 }
 
 /**
