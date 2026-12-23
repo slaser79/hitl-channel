@@ -125,6 +125,17 @@ export const DEFAULT_P2P_MAX_DELIVERY_ATTEMPTS = 240;
 const P2P_PEER_DELIVERY_BATCH_PER_PEER = 50;
 const P2P_CHANNEL_ID_HASH_RE = /^[0-9a-f]{32}$/;
 
+// Bun 1.2 can defer AbortSignal.timeout until unrelated I/O completes.
+// Keep the deadline active through response body reads without pinning the process.
+function peerDeliverySignal(timeoutMs: number): AbortSignal {
+  if (!Bun.version.startsWith("1.2.")) return AbortSignal.timeout(timeoutMs);
+  const controller = new AbortController();
+  setTimeout(() => {
+    controller.abort(new DOMException("Peer delivery timed out", "TimeoutError"));
+  }, timeoutMs).unref();
+  return controller.signal;
+}
+
 export const P2P_HEADER_CHANNEL = "x-hitl-p2p-channel";
 export const P2P_HEADER_SENDER = "x-hitl-p2p-sender";
 export const P2P_HEADER_MANIFEST_VERSION = "x-hitl-p2p-manifest-version";
@@ -1938,7 +1949,7 @@ export class P2pThreadOwner {
           ...headers,
         },
         ...(params.body !== undefined ? { body: bodyBytes } : {}),
-        signal: AbortSignal.timeout(this.peerDeliveryTimeoutMs),
+        signal: peerDeliverySignal(this.peerDeliveryTimeoutMs),
       });
     } catch (err) {
       throw new P2pHttpError(
@@ -6373,7 +6384,7 @@ export class P2pThreadOwner {
               ...headers,
             },
             body: bodyBytes,
-            signal: AbortSignal.timeout(this.peerDeliveryTimeoutMs),
+            signal: peerDeliverySignal(this.peerDeliveryTimeoutMs),
           });
           if (!this.isHealthy()) break;
 
