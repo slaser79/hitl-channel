@@ -35,10 +35,10 @@ export const correlator = new FrameCorrelator();
 // next WS reconnect (see `drainBufferToClient` + the WS `open` handler).
 export const replyBuffer = new ReplyBuffer();
 
-function wsSendAccepted(ws: HitlWebSocket, data: string): boolean {
+export function wsSendAccepted(ws: HitlWebSocket, data: string): boolean {
   try {
-    const result = ws.send(data);
-    return typeof result !== "number" || result > 0;
+    // Bun queues the frame on backpressure (-1). Only 0 means it was dropped.
+    return ws.send(data) !== 0;
   } catch {
     return false;
   }
@@ -1945,6 +1945,8 @@ export function startHttpBridge(
       return new Response("Not Found", { status: 404 });
     },
     websocket: {
+      // Allow 20 MiB of phone attachments after base64 expansion plus JSON.
+      maxPayloadLength: 32 * 1024 * 1024,
       idleTimeout: 15,
       open(ws) {
         const typedWs = ws as unknown as HitlWebSocket;
