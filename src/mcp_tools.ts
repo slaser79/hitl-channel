@@ -24,7 +24,7 @@ import {
   stableStringify,
   summariseAttachments,
 } from "./audit.js";
-import { kMaxTransferBytes, openChecked } from "./file_links.js";
+import { fileInboxDir, kInboxKeepDays, kMaxTransferBytes, openChecked, saveToInbox } from "./file_links.js";
 import {
   isSecretPath,
   isSkillsPath,
@@ -252,6 +252,47 @@ function resolveDaemonAcpSessionId(
 }
 
 const kSeePhones = "list_devices shows which phones are connected.";
+
+interface Picture {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
+function picturesIn(attachments: unknown): Picture[] {
+  if (!Array.isArray(attachments)) return [];
+  return attachments
+    .filter((a) => a?.type === "image" && typeof a.data === "string" && typeof a.media_type === "string")
+    .map((a) => ({ type: "image", data: a.data, mimeType: a.media_type }));
+}
+
+/** Save the pictures in a reply as files too. The reply goes out even if that fails. */
+async function savePictures(tool: string, pictures: Picture[]): Promise<Record<string, unknown>> {
+  if (pictures.length === 0) return {};
+  const saved: Array<{ path: string; media_type: string; size_bytes: number }> = [];
+  try {
+    for (const { data, mimeType } of pictures) {
+      const bytes = Buffer.from(data, "base64");
+      const kind = /^image\/([a-z0-9]+)/i.exec(mimeType)?.[1]?.toLowerCase() ?? "img";
+      const path = await saveToInbox(`${tool}.${kind === "jpeg" ? "jpg" : kind}`, bytes);
+      saved.push({ path, media_type: mimeType, size_bytes: bytes.length });
+    }
+    return {
+      saved_files: saved,
+      saved_files_note: `Deleted after ${kInboxKeepDays} days. Copy them elsewhere to keep them.`,
+    };
+  } catch (err) {
+    process.stderr.write(
+      `[hitl-channel] could not save a picture: ${err instanceof Error ? err.message : err}\n`,
+    );
+    return {
+      saved_files: saved,
+      saved_files_note:
+        `Not every picture could be saved as a file in ${fileInboxDir()}. ` +
+        "Check that it is a normal folder and the disk is not full. The pictures are still in this reply.",
+    };
+  }
+}
 
 function generateRequestId(): string {
   return globalThis.crypto.randomUUID();
@@ -698,6 +739,7 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
         "phone; the call returns with approval = 'auto' | 'user_approved' | " +
         "'user_denied' | 'timeout'. Free-tier tools run silently. " +
         "The default timeout is 90 seconds. Long renders need more than 60 seconds to return a run ID. " +
+        "Pictures in the answer, such as a screenshot, are also saved on this computer: see `saved_files` for the paths. " +
         "Use list_phone_tools() for the live catalog.",
       inputSchema: {
         type: "object",
@@ -1901,47 +1943,28 @@ export function registerHitlTools(
             ],
           };
         }
-        const content: Array<
-          | { type: "text"; text: string }
-          | { type: "image"; data: string; mimeType: string }
-        > = [
-          {
-            type: "text" as const,
-            text: JSON.stringify(
-              {
-                success: true,
-                output: result.output ?? null,
-                data: result.data ?? null,
-                approval: result.approval ?? null,
-                attachment_count: attachmentCount,
-                attachment_bytes: attachmentBytes,
-              },
-              null,
-              2,
-            ),
-          },
-        ];
-        const rawAttachments = (result as { attachments?: unknown }).attachments;
-        if (Array.isArray(rawAttachments)) {
-          for (const att of rawAttachments) {
-            if (
-              att != null &&
-              typeof att === "object" &&
-              typeof (att as { type?: unknown }).type === "string" &&
-              (att as { type: string }).type === "image" &&
-              typeof (att as { data?: unknown }).data === "string" &&
-              typeof (att as { media_type?: unknown }).media_type === "string"
-            ) {
-              const a = att as { data: string; media_type: string };
-              content.push({
-                type: "image" as const,
-                data: a.data,
-                mimeType: a.media_type,
-              });
-            }
-          }
-        }
-        return { content };
+        const pictures = picturesIn((result as { attachments?: unknown }).attachments);
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify(
+                {
+                  success: true,
+                  output: result.output ?? null,
+                  data: result.data ?? null,
+                  approval: result.approval ?? null,
+                  attachment_count: attachmentCount,
+                  attachment_bytes: attachmentBytes,
+                  ...(await savePictures(name, pictures)),
+                },
+                null,
+                2,
+              ),
+            },
+            ...pictures,
+          ],
+        };
       } catch (err) {
         const duration = Date.now() - startedAt;
         const msg = err instanceof Error ? err.message : String(err);

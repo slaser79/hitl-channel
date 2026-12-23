@@ -109,7 +109,7 @@ The channel home contains the following files.
 - `identity.json` — Instance ID on default channel port `8789` (non-default channel ports generate their own `identity-port-<port>.json` and pair once rather than reusing `identity.json`; daemons use `identity-daemon-<harness>.json`; each file is stable across restarts)
 - `allowlist.json` — Paired device token hashes (SHA-256)
 - `audit/<YYYY-MM-DD>.jsonl` — Daily audit log (UTC)
-- `inbox/pull-*/` — Files brought back with `pull_file`, readable by you only and deleted after 7 days
+- `inbox/pull-*/` — Files brought back with `pull_file` and screenshots returned by `call_phone_tool`, readable by you only and deleted after 7 days
 
 ## API Endpoints
 

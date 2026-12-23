@@ -7,7 +7,7 @@
  * call closes it. The link is the only key, so it
  * is never logged.
  */
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, type FileHandle } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 import { sanitizeAttachmentFileName } from "./http_bridge.js";
@@ -316,6 +316,22 @@ async function newTransferFolder(): Promise<string> {
   }
   await chmod(inbox, 0o700);
   return mkdtemp(join(inbox, kTransferFolderPrefix));
+}
+
+/** Save bytes that are already here. The file is there under its name only once it is whole. */
+export async function saveToInbox(name: string, bytes: Uint8Array): Promise<string> {
+  await tidyFileInbox().catch(() => {});
+  const folder = await newTransferFolder();
+  try {
+    const partial = join(folder, kPartialName);
+    await writeFile(partial, bytes, { flag: "wx", mode: 0o600 });
+    const path = join(folder, cleanReceivedFileName(name));
+    await rename(partial, path);
+    return path;
+  } catch (err) {
+    await rm(folder, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 /**

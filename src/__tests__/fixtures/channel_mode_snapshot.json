@@ -112,7 +112,7 @@
     },
     {
       "name": "call_phone_tool",
-      "description": "Invoke an on-device tool on the paired HITL phone (e.g. list_events, compose_email, navigate_to_agent, create_local_agent). Soft/hard-confirm tools surface the existing trust-tier sheet on the phone; the call returns with approval = 'auto' | 'user_approved' | 'user_denied' | 'timeout'. Free-tier tools run silently. The default timeout is 90 seconds. Long renders need more than 60 seconds to return a run ID. Use list_phone_tools() for the live catalog.",
+      "description": "Invoke an on-device tool on the paired HITL phone (e.g. list_events, compose_email, navigate_to_agent, create_local_agent). Soft/hard-confirm tools surface the existing trust-tier sheet on the phone; the call returns with approval = 'auto' | 'user_approved' | 'user_denied' | 'timeout'. Free-tier tools run silently. The default timeout is 90 seconds. Long renders need more than 60 seconds to return a run ID. Pictures in the answer, such as a screenshot, are also saved on this computer: see `saved_files` for the paths. Use list_phone_tools() for the live catalog.",
       "inputSchema": {
         "type": "object",
         "properties": {
