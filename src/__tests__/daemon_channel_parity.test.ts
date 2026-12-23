@@ -140,6 +140,7 @@ describe("AV1 & AV7 — Channel mode snapshot parity and daemon tool/instruction
       "list_phone_tools",
       "call_phone_tool",
       "push_file",
+      "pull_file",
       "present_questions_to_hitl",
       "publish_report",
       ...PEER_TOOL_NAMES,

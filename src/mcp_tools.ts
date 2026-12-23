@@ -1,4 +1,5 @@
 import { readFile, stat, realpath } from "node:fs/promises";
+import { isUtf8 } from "node:buffer";
 import { realpathSync } from "node:fs";
 import { basename, delimiter, extname, resolve as resolvePath, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -23,6 +24,16 @@ import {
   stableStringify,
   summariseAttachments,
 } from "./audit.js";
+import { kMaxTransferBytes, openChecked } from "./file_links.js";
+import {
+  isSecretPath,
+  isSkillsPath,
+  mayLeaveThisComputer,
+  PULL_FILE_TOOL,
+  pullFile,
+  PUSH_FILE_TOOL,
+  pushByLink,
+} from "./file_transfer.js";
 import type {
   HitlAttachment,
   ListToolsResultFrame,
@@ -705,40 +716,8 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
         required: ["name"],
       },
     },
-    {
-      name: "push_file",
-      description:
-        "Push a text file from the console filesystem to the phone's app storage. " +
-        "Gates the push on-device via a softConfirm approval sheet. Only text files are supported.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          local_path: {
-            type: "string",
-            description: "Absolute or relative path to the local file on the console.",
-          },
-          dest: {
-            type: "string",
-            description:
-              "Rooted relative path on the phone's storage (e.g. 'skills/my-skill/scripts/board.html', 'documents/notes.txt'). " +
-              "Must be relative/rooted (no arbitrary absolute paths).",
-          },
-          media_type: {
-            type: "string",
-            description: "Optional MIME type. If omitted, inferred from the file extension.",
-          },
-          overwrite: {
-            type: "boolean",
-            description: "Whether to overwrite the file on the phone if it already exists (default: true).",
-          },
-          device: {
-            type: "string",
-            description: "Optional device token hash or device ID to target a specific connected phone.",
-          },
-        },
-        required: ["local_path", "dest"],
-      },
-    },
+    PUSH_FILE_TOOL,
+    PULL_FILE_TOOL,
     // ─── SPEC-HC-004 ─────────────────────────────────────────────────────
     PRESENT_QUESTIONS_TOOL_DEFINITION,
     // ─── SPEC-HITL-APP-10841 Phase 2 — Zero-confirm inline report cards ──
@@ -1991,13 +1970,24 @@ export function registerHitlTools(
       }
     }
 
+    if (req.params.name === "pull_file") {
+      if (clients.size === 0) {
+        return failPhoneOffline(
+          "phone_offline_for_device_tool",
+          "pull_file",
+          "Phone is offline; 'pull_file' requires a connected paired phone.",
+        );
+      }
+      return pullFile(args.path, {
+        targetDevice: resolveUnicastTargetDevice(args.device, acpSessionId, options),
+        auditFields: acpAuditField,
+        signal: (extra as { signal?: AbortSignal } | undefined)?.signal,
+      });
+    }
+
     if (req.params.name === "push_file") {
       const localPath = args.local_path as string | undefined;
       const dest = args.dest as string | undefined;
-      const _overwrite = args.overwrite as boolean | undefined;
-      const _mediaType = args.media_type as string | undefined;
-      void _overwrite;
-      void _mediaType;
 
       if (!localPath || typeof localPath !== "string") {
         return {
@@ -2059,7 +2049,24 @@ export function registerHitlTools(
         };
       }
 
+      if (!mayLeaveThisComputer(realAbsolute) || isSecretPath(`/${basename(absolute)}`)) {
+        process.stderr.write(
+          `[hitl-channel] push_file: refusing a path that may hold secrets: ${realAbsolute}\n`,
+        );
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text: `push_file failed: this folder or file usually holds keys or secrets, so it is not sent to the phone: ${localPath}`,
+            },
+          ],
+        };
+      }
+
       // Verify it is a file and meets size constraints
+      const isSkill = isSkillsPath(dest);
+      let size: number;
       try {
         const st = await stat(realAbsolute);
         if (!st.isFile()) {
@@ -2076,7 +2083,9 @@ export function registerHitlTools(
             ],
           };
         }
-        if (st.size > kMaxFileReadBytes) {
+        size = st.size;
+        const maxBytes = isSkill ? kMaxFileReadBytes : kMaxTransferBytes;
+        if (size > maxBytes) {
           process.stderr.write(
             `[hitl-channel] push_file: file size exceeds limit: ${realAbsolute}\n`,
           );
@@ -2085,7 +2094,7 @@ export function registerHitlTools(
             content: [
               {
                 type: "text" as const,
-                text: `push_file failed: file size exceeds limit: ${localPath}`,
+                text: `push_file failed: file size exceeds limit of ${maxBytes / (1024 * 1024)} MB: ${localPath}`,
               },
             ],
           };
@@ -2129,10 +2138,35 @@ export function registerHitlTools(
         );
       }
 
-      // Read the local file content as text
+      const pushOverLink = () =>
+        pushByLink(
+          { path: realAbsolute, size, dest: normalizedDest, overwrite: args.overwrite === true },
+          {
+            targetDevice: resolveUnicastTargetDevice(args.device, acpSessionId, options),
+            auditFields: acpAuditField,
+            signal: (extra as { signal?: AbortSignal } | undefined)?.signal,
+          },
+        );
+
+      // Text up to 5 MB goes inside the request; everything else by link.
       let fileContent: string;
       try {
-        fileContent = await readFile(realAbsolute, "utf8");
+        if (size > kMaxFileReadBytes) return await pushOverLink();
+        const file = await openChecked(realAbsolute);
+        const bytes = await file.readFile().finally(() => file.close());
+        if (!isUtf8(bytes) || bytes.includes(0)) {
+          if (!isSkill) return await pushOverLink();
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text: `push_file failed: files under skills/ must be text: ${localPath}`,
+              },
+            ],
+          };
+        }
+        fileContent = bytes.toString("utf8");
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         process.stderr.write(

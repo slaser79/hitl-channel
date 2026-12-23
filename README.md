@@ -11,6 +11,7 @@ hitl-channel is a TypeScript MCP and ACP bridge that enables bidirectional commu
 - **ACP Daemon Mode (`:8790`–`:8792`)**: Long-lived host daemons for Antigravity (`agy`), Codex (`codex`), and Hermes (`hermes`) with native session switching, live streaming, tool progress, mid-turn queueing, correlated approvals, and one-tap turn cancellation
 - **Pairing flow**: Secure 6-digit code pairing with device token allowlist
 - **mDNS discovery**: Auto-discovery on local network (`_hitl-channel._tcp`)
+- **Files both ways**: `push_file` and `pull_file` move any file up to 50 MB over one-time links, approved on the phone
 - **WebSocket bridge**: Real-time bidirectional messaging with `client_hello` capability negotiation
 - **Multi-instance**: Run Claude Code channels and multiple ACP harnesses side by side with distinct identities
 
@@ -108,6 +109,7 @@ The channel home contains the following files.
 - `identity.json` — Instance ID on default channel port `8789` (non-default channel ports generate their own `identity-port-<port>.json` and pair once rather than reusing `identity.json`; daemons use `identity-daemon-<harness>.json`; each file is stable across restarts)
 - `allowlist.json` — Paired device token hashes (SHA-256)
 - `audit/<YYYY-MM-DD>.jsonl` — Daily audit log (UTC)
+- `inbox/pull-*/` — Files brought back with `pull_file`, readable by you only and deleted after 7 days
 
 ## API Endpoints
 
@@ -118,6 +120,7 @@ The channel home contains the following files.
 | `/pair/request` | POST | No | Request pairing code (sent via channel notification or printed/notified by daemon) |
 | `/pair/validate` | POST | No | Validate code, returns device token |
 | `/` | POST | Yes | Send message or structured `choices_id`/`option_id` selection to host agent |
+| `/files/<link>` | GET, PUT | One-time link | One file for one `push_file` or `pull_file` call |
 | `/ws` | GET | Yes | WebSocket for replies, `client_hello` capability negotiation (`sessions`, `choices_settled`, `streaming`), live deltas, tool progress, and turn controls |
 
 ## Development

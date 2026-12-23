@@ -2,7 +2,8 @@ import { describe, expect, it, beforeAll, afterAll } from "bun:test";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { startHttpBridge } from "../http_bridge.js";
 
-const TEST_PORT = 8791;
+// Not a daemon port: a live daemon there would get these requests.
+const TEST_PORT = 18791;
 const TEST_API_KEY = "test-key-pairing";
 
 describe("hitl-channel Pairing Endpoints", () => {

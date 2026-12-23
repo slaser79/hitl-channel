@@ -10,6 +10,7 @@ import { getIdentity, resolveAdvertisedPeerUrl } from "./identity.js";
 import { FrameCorrelator } from "./correlator.js";
 import { appendAudit, appendBufferDrainAudit, sha256Hex, stableStringify, summariseAttachments, type BufferDrainAuditLine } from "./audit.js";
 import { ReplyBuffer } from "./reply_buffer.js";
+import { handleFileLink, kFileLinkPrefix, tidyFileInbox } from "./file_links.js";
 import {
   MAX_P2P_PAYLOAD_BYTES,
   normalizeP2pToolProgressPayload,
@@ -1814,6 +1815,17 @@ export function startHttpBridge(
         })();
       }
 
+      // One-time file links: the random link is the key, so no Bearer token.
+      if (url.pathname.startsWith(kFileLinkPrefix)) {
+        return handleFileLink(
+          req,
+          url.pathname.slice(kFileLinkPrefix.length),
+          server.requestIP(req)?.address,
+          // A phone on a weak network can pause for longer than Bun's default 10 s.
+          () => server.timeout(req, 120),
+        );
+      }
+
       // Auth check for protected endpoints
       const authResult = await isAuthenticated(req, url);
       if (!authResult.valid) {
@@ -1828,7 +1840,16 @@ export function startHttpBridge(
         const tokenHash = authResult.tokenHash;
         const deviceKey = authResult.deviceKey;
         const nowIso = new Date().toISOString();
-        if (server.upgrade(req, { data: { tokenHash, deviceKey, connectedAt: nowIso, lastSeen: nowIso } })) return undefined;
+        const data: HitlWebSocketData = {
+          tokenHash,
+          deviceKey,
+          connectedAt: nowIso,
+          lastSeen: nowIso,
+          remoteAddress: server.requestIP(req)?.address,
+          connectedVia: req.headers.get("host") ?? undefined,
+          advertisedUrl: () => resolveEffectivePeerUrl(boundServerPort),
+        };
+        if (server.upgrade(req, { data })) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
 
@@ -2489,6 +2510,11 @@ export function startHttpBridge(
   });
 
   boundServerPort = bunServer.port ?? port;
+  tidyFileInbox().catch((err) => {
+    process.stderr.write(
+      `[hitl-channel] could not tidy the file inbox: ${err instanceof Error ? err.message : err}\n`,
+    );
+  });
   if (unsubscribeP2pEvents) {
     const origStop = bunServer.stop.bind(bunServer);
     (bunServer as unknown as { stop: typeof bunServer.stop }).stop = (

@@ -286,6 +286,9 @@ describe("Issue #67: Multi-device liveness vs interaction, per-session affinity,
       }),
     );
     await waiter;
+    // Leave the server's socket callback before the test ends and closes its
+    // sockets; Bun 1.2.19's test runner crashes otherwise.
+    await new Promise((r) => setTimeout(r, 1));
     expect(getMostRecentlyActiveClient()?.data?.tokenHash).toBe(hashA);
   });
 
