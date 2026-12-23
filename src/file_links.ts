@@ -118,6 +118,7 @@ export class SendLink extends FileLink {
         if (bytesRead === 0) throw new Error("the file became shorter");
         at += bytesRead;
       }
+      if ((await this.file.stat()).size !== this.size) throw new Error("the file became longer");
       this.started = true;
       return new Response(bytes, { headers: { "content-type": "application/octet-stream" } });
     } catch (err) {

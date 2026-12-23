@@ -152,11 +152,11 @@ describe("one-time file links", () => {
     await link.close();
   });
 
-  it("a file that became shorter is not sent", async () => {
-    const path = join(process.env.HOME!, "shrinks.bin");
+  it.each([["shorter", 40], ["longer", 160]])("a file that became %s is not sent", async (_, size) => {
+    const path = join(process.env.HOME!, "changes.bin");
     writeFileSync(path, randomBytes(100));
     const link = await openSendLink({ path, size: 100 });
-    writeFileSync(path, randomBytes(40));
+    writeFileSync(path, randomBytes(size));
     expect((await fetch(url(link))).status).toBe(500);
     await link.close();
   });
