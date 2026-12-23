@@ -180,6 +180,17 @@ describe("one-time file links", () => {
     await link.close();
   });
 
+  it.skipIf(process.platform === "win32")("does not open a checked path that was since replaced by a link", async () => {
+    const home = process.env.HOME!;
+    mkdirSync(join(home, "secret"));
+    writeFileSync(join(home, "secret", "key"), randomBytes(100));
+    symlinkSync(join(home, "secret", "key"), join(home, "replaced-file"));
+    symlinkSync(join(home, "secret"), join(home, "replaced-folder"));
+    for (const path of [join(home, "replaced-file"), join(home, "replaced-folder", "key")]) {
+      await expect(openSendLink({ path, size: 100 })).rejects.toThrow("replaced");
+    }
+  });
+
   it("only the phone's own network address may use the link", async () => {
     const link = openReceiveLink({ name: "a.bin", size: 10, allowsAddress: (a) => a === "100.64.0.9" });
     expect((await put(url(link), randomBytes(10))).status).toBe(404);

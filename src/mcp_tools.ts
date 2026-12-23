@@ -24,7 +24,7 @@ import {
   stableStringify,
   summariseAttachments,
 } from "./audit.js";
-import { kMaxTransferBytes } from "./file_links.js";
+import { kMaxTransferBytes, openChecked } from "./file_links.js";
 import {
   isSecretPath,
   isSkillsPath,
@@ -2146,7 +2146,8 @@ export function registerHitlTools(
       let fileContent: string;
       try {
         if (size > kMaxFileReadBytes) return await pushOverLink();
-        const bytes = await readFile(realAbsolute);
+        const file = await openChecked(realAbsolute);
+        const bytes = await file.readFile().finally(() => file.close());
         if (!isUtf8(bytes) || bytes.includes(0)) {
           if (!isSkill) return await pushOverLink();
           return {

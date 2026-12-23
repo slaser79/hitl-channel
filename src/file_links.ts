@@ -7,7 +7,7 @@
  * call closes it. The link is the only key, so it
  * is never logged.
  */
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, rename, rm, stat, type FileHandle } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, type FileHandle } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 import { sanitizeAttachmentFileName } from "./http_bridge.js";
@@ -135,13 +135,32 @@ export class SendLink extends FileLink {
   }
 }
 
+/**
+ * Open a path that was checked before, and make sure it is still that file:
+ * something may have put a link to a secret in its place meanwhile.
+ * `path` must have its links resolved.
+ */
+export async function openChecked(path: string): Promise<FileHandle> {
+  const file = await open(path, "r");
+  try {
+    const [opened, there] = [await file.stat(), await stat(path)];
+    if ((await realpath(path)) !== path || opened.ino !== there.ino || opened.dev !== there.dev) {
+      throw new Error("the file was replaced after it was checked");
+    }
+    return file;
+  } catch (err) {
+    await file.close().catch(() => {});
+    throw err;
+  }
+}
+
 /** Opens the file now, so what was checked is what gets sent. */
 export async function openSendLink(opts: {
   path: string;
   size: number;
   allowsAddress?: (address: string | undefined) => boolean;
 }): Promise<SendLink> {
-  return new SendLink(await open(opts.path, "r"), opts.size, opts.allowsAddress ?? (() => true));
+  return new SendLink(await openChecked(opts.path), opts.size, opts.allowsAddress ?? (() => true));
 }
 
 // ─── Phone → computer ───────────────────────────────────────────────────────
