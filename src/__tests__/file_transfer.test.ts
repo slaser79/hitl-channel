@@ -399,7 +399,7 @@ describe("the time a transfer may take", () => {
         ["http_request", 660, 660_000],
         ["download_file", 660, 660_000],
         ["list_files", 300, 300_000],
-        ["list_files", 60, 60_000],
+        ["list_files", 90, 90_000],
       ]);
     } finally {
       waits.mockRestore();
