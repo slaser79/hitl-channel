@@ -26,7 +26,7 @@ describe("push_file MCP Tool", () => {
     const result = await listHandler({ method: "tools/list" });
     const pushFileTool = result.tools.find((t: any) => t.name === "push_file");
     expect(pushFileTool).toBeDefined();
-    expect(pushFileTool.description).toContain("Push a text file");
+    expect(pushFileTool.description).toContain("Send a file from this computer");
     expect(pushFileTool.inputSchema.properties.local_path).toBeDefined();
     expect(pushFileTool.inputSchema.properties.dest).toBeDefined();
   });

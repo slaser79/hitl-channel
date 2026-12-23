@@ -140,7 +140,7 @@
     },
     {
       "name": "push_file",
-      "description": "Push a text file from the console filesystem to the phone's app storage. Gates the push on-device via a softConfirm approval sheet. Only text files are supported.",
+      "description": "Send a file from this computer to the phone's app storage: text, audio, video, images or any other file, up to 50 MB. The user approves it on the phone. Text files up to 5 MB replace an existing file at `dest`. For every other file, an existing one is kept unless `overwrite` is true. Files under skills/ must be text, up to 5 MB. Folders and files that hold keys or secrets are refused.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -150,15 +150,15 @@
           },
           "dest": {
             "type": "string",
-            "description": "Rooted relative path on the phone's storage (e.g. 'skills/my-skill/scripts/board.html', 'documents/notes.txt'). Must be relative/rooted (no arbitrary absolute paths)."
+            "description": "Rooted relative path on the phone's storage (e.g. 'music/track.mp3', 'documents/notes.txt', 'skills/my-skill/scripts/board.html'). Must be relative/rooted (no arbitrary absolute paths)."
           },
           "media_type": {
             "type": "string",
-            "description": "Optional MIME type. If omitted, inferred from the file extension."
+            "description": "Not used: the file is sent as it is. Kept for older callers."
           },
           "overwrite": {
             "type": "boolean",
-            "description": "Whether to overwrite the file on the phone if it already exists (default: true)."
+            "description": "Replace the file on the phone if it already exists (default: false). Text files up to 5 MB always replace it."
           },
           "device": {
             "type": "string",
@@ -168,6 +168,26 @@
         "required": [
           "local_path",
           "dest"
+        ]
+      }
+    },
+    {
+      "name": "pull_file",
+      "description": "Bring a file from the phone's app storage to this computer, such as a rendered video, up to 50 MB. Returns the local `path` only once the whole file has arrived. It lands in a private inbox and is deleted after 7 days, so copy what you want to keep. The user approves on the phone with one or two cards; if they ask, the right choices are 'Approve' and 'Allow once'. For now, do not rely on or suggest 'Always approve' or 'Always for this host' for pulls, because they open far more than this file: this computer could make any web request from the phone and send any stored file anywhere, and every agent on the phone could reach any port on this computer, without asking.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path of the file in the phone's app storage (e.g. 'image_studio/clip.mp4'). An agent-file:/// link works too. Use call_phone_tool('list_files') to look around."
+          },
+          "device": {
+            "type": "string",
+            "description": "Optional device token hash or device ID to target a specific connected phone."
+          }
+        },
+        "required": [
+          "path"
         ]
       }
     },
