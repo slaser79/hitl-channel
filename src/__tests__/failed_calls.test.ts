@@ -70,8 +70,7 @@ describe("a phone that never answers", () => {
   it("is named, with when it was last heard from", async () => {
     const result = await capture();
     expect(result.isError).toBe(true);
-    // The old text is still there, at the start.
-    expect(text(result)).toMatch(new RegExp(`^call_phone_tool failed: timeout after \\d+ms on device ${id} \\(request_id=[^)]+\\)`));
+    expect(text(result)).toMatch(new RegExp(`^call_phone_tool got no answer, so its outcome is unknown: timeout after \\d+ms on device ${id} \\(request_id=[^)]+\\)`));
     expect(text(result)).toMatch(/The phone never answered\. It was last heard from \d seconds? ago and is still connected\./);
   });
 
@@ -93,10 +92,40 @@ describe("a phone that never answers", () => {
     expect(text(await pending)).toContain("has connected again");
   });
 
+  it.each(["stays connected", "goes away", "comes back"])("is not said to have failed when it %s, since a clip may still be rendering", async (what) => {
+    phone.overrides.set("image_animate", () => null);
+    const pending = h.callTool("call_phone_tool", { name: "image_animate", timeout_seconds: 1 });
+    await until(() => phone.calls.length === 1);
+    if (what !== "stays connected") await phone.close();
+    if (what === "comes back") phone = await FakePhone.connect(h.port);
+    const said = text(await pending);
+    if (what === "goes away") phone = await FakePhone.connect(h.port);
+    expect(said).not.toContain("failed");
+    expect(said).toContain("outcome is unknown");
+    expect(said).toContain("rendering a clip, may still be running on the phone");
+    expect(said).toContain("list_files");
+    // Checking comes before any advice to repeat the call.
+    const again = said.search(/try again/i);
+    expect(said.indexOf("check before you repeat")).toBeGreaterThan(0);
+    if (again >= 0) expect(again).toBeGreaterThan(said.indexOf("check before you repeat"));
+  });
+
+  it("an answer that arrives after a reconnect, in time, still counts", async () => {
+    transferLimits.replyGraceMs = 3000;
+    phone.overrides.set("image_animate", () => null);
+    const pending = h.callTool("call_phone_tool", { name: "image_animate", timeout_seconds: 1 });
+    await until(() => phone.calls.length === 1);
+    const { request_id } = phone.calls[0]!;
+    await phone.close();
+    phone = await FakePhone.connect(h.port);
+    phone.send({ type: "tool_call_result", request_id, success: true, approval: "user_approved", output: "Handle: run-1." });
+    expect(parseResult(await pending)).toMatchObject({ success: true, output: "Handle: run-1." });
+  });
+
   it("says the same for the other tools that call the phone", async () => {
     transferLimits.listMs = 200;
     const agents = await h.callTool("list_phone_agents", { timeout_seconds: 1 });
-    expect(text(agents)).toContain("list_phone_agents failed: timeout after");
+    expect(text(agents)).toContain("list_phone_agents got no answer, so its outcome is unknown: timeout after");
     expect(text(agents)).toContain("still connected");
     const pull = parseResult(await h.callTool("pull_file", { path: "a.mp4" }));
     expect(pull).toMatchObject({ success: false, error: "phone_unreachable", phone: { device_id: id } });

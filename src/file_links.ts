@@ -20,6 +20,10 @@ export const kFileLinkPrefix = "/files/";
 const kPartialName = ".part";
 const kPartialKeepMs = 60 * 60_000;
 const kTransferFolderPrefix = "pull-";
+const kPictureFolderPrefix = "screenshot-";
+
+/** What the inbox keeps of saved screenshots; the oldest go first. Changed only by tests. */
+export const pictureLimits = { count: 200, bytes: 500 * 1024 * 1024 };
 
 export interface ReceivedFile {
   path: string;
@@ -306,8 +310,8 @@ export function cleanReceivedFileName(raw: string): string {
   return stem + ext || "file";
 }
 
-/** A new folder per transfer, so a pull can never replace an existing file. */
-async function newTransferFolder(): Promise<string> {
+/** A new folder per file, so nothing can replace an existing one. */
+async function newTransferFolder(prefix = kTransferFolderPrefix): Promise<string> {
   const inbox = fileInboxDir();
   assertTestStatePath(inbox);
   await mkdir(inbox, { recursive: true, mode: 0o700 });
@@ -315,13 +319,15 @@ async function newTransferFolder(): Promise<string> {
     throw new Error("the inbox is a link or a file, not a folder");
   }
   await chmod(inbox, 0o700);
-  return mkdtemp(join(inbox, kTransferFolderPrefix));
+  return mkdtemp(join(inbox, prefix));
 }
 
-/** Save bytes that are already here. The file is there under its name only once it is whole. */
-export async function saveToInbox(name: string, bytes: Uint8Array): Promise<string> {
-  await tidyFileInbox().catch(() => {});
-  const folder = await newTransferFolder();
+/**
+ * Save a screenshot that is already here. The file is there under its name only
+ * once it is whole. Call `tidyFileInbox` afterwards to keep to `pictureLimits`.
+ */
+export async function savePicture(name: string, bytes: Uint8Array): Promise<string> {
+  const folder = await newTransferFolder(kPictureFolderPrefix);
   try {
     const partial = join(folder, kPartialName);
     await writeFile(partial, bytes, { flag: "wx", mode: 0o600 });
@@ -337,25 +343,41 @@ export async function saveToInbox(name: string, bytes: Uint8Array): Promise<stri
 /**
  * Remove finished transfers after `kInboxKeepDays` and partial ones left by a
  * crash after an hour. Several channels share the inbox, so age is the only
- * safe sign that a folder is no longer in use.
+ * safe sign that a folder is no longer in use. Of the finished screenshots,
+ * keep the newest that fit in `pictureLimits`.
  */
 export async function tidyFileInbox(now = Date.now()): Promise<void> {
   const inbox = fileInboxDir();
   assertTestStatePath(inbox);
   const info = await lstat(inbox).catch(() => null);
   if (!info?.isDirectory()) return;
+  const pictures: Array<{ folder: string; savedAt: number; bytes: number }> = [];
   for (const entry of await readdir(inbox, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith(kTransferFolderPrefix)) continue;
+    const isPicture = entry.name.startsWith(kPictureFolderPrefix);
+    if (!entry.isDirectory() || !(isPicture || entry.name.startsWith(kTransferFolderPrefix))) continue;
     const folder = join(inbox, entry.name);
     try {
-      const age = now - (await stat(folder)).mtimeMs;
-      const partial = (await readdir(folder)).every((name) => name === kPartialName);
-      if (age > (partial ? kPartialKeepMs : kInboxKeepDays * 24 * 60 * 60_000)) {
+      const savedAt = (await stat(folder)).mtimeMs;
+      const names = await readdir(folder);
+      const partial = names.every((name) => name === kPartialName);
+      if (now - savedAt > (partial ? kPartialKeepMs : kInboxKeepDays * 24 * 60 * 60_000)) {
         await rm(folder, { recursive: true, force: true });
+      } else if (isPicture && !partial) {
+        const sizes = await Promise.all(names.map(async (name) => (await lstat(join(folder, name))).size));
+        pictures.push({ folder, savedAt, bytes: sizes.reduce((a, b) => a + b, 0) });
       }
     } catch {
       // Another channel may have removed it first.
     }
+  }
+  pictures.sort((a, b) => b.savedAt - a.savedAt);
+  let total = 0;
+  const firstToGo = pictures.findIndex(
+    ({ bytes }, i) => i >= pictureLimits.count || (total += bytes) > pictureLimits.bytes,
+  );
+  if (firstToGo < 0) return;
+  for (const { folder } of pictures.slice(firstToGo)) {
+    await rm(folder, { recursive: true, force: true }).catch(() => {});
   }
 }
 
