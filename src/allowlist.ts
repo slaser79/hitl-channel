@@ -67,13 +67,27 @@ async function saveAllowlist(path: string, data: AllowlistData): Promise<void> {
       throw new Error("Incomplete allowlist write");
     }
     if (existing) await chmod(temp, existing.mode & 0o777);
-    await rename(temp, path);
+    // Windows readers can briefly prevent replacement of the destination.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(temp, path);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform !== "win32" || attempt >= 5 ||
+            !["EPERM", "EACCES", "EBUSY"].includes(code ?? "")) throw error;
+        await Bun.sleep(15 * 2 ** attempt);
+      }
+    }
   } finally {
     await rm(temp, { force: true });
   }
 }
 
-async function updateAllowlist(change: (data: AllowlistData) => boolean): Promise<boolean> {
+async function updateAllowlist(
+  change: (data: AllowlistData) => boolean,
+  lockTimeoutMs = 5000,
+): Promise<boolean> {
   const path = getAllowlistFile();
   await mkdir(dirname(path), { recursive: true });
   // SQLite supplies an OS-backed writer lock only. No pairing data lives
@@ -83,12 +97,16 @@ async function updateAllowlist(change: (data: AllowlistData) => boolean): Promis
   const lock = new Database(lockPath);
   try {
     // Wait asynchronously so a writer in this event loop can finish.
+    const deadline = performance.now() + lockTimeoutMs;
     for (;;) {
       try {
         lock.exec("BEGIN IMMEDIATE");
         break;
       } catch (error) {
         if ((error as Error & { code?: string }).code !== "SQLITE_BUSY") throw error;
+        if (performance.now() >= deadline) {
+          throw new Error(`Timed out waiting for allowlist writer lock after ${lockTimeoutMs} ms`, { cause: error });
+        }
         await Bun.sleep(10);
       }
     }
@@ -131,11 +149,24 @@ export async function addToAllowlist(token: string): Promise<void> {
  */
 export async function isTokenAllowed(token: string): Promise<boolean> {
   const tokenHash = hashToken(token);
-  return updateAllowlist(({ entries }) => {
-    if (!entries[tokenHash]) return false;
-    entries[tokenHash].lastUsed = new Date().toISOString();
-    return true;
-  });
+  try {
+    if (!(await loadAllowlist()).entries[tokenHash]) return false;
+  } catch (error) {
+    console.error("[hitl-channel] Failed to read allowlist", error);
+    return false;
+  }
+
+  // Authentication uses the snapshot. Only refresh a pairing that still exists.
+  try {
+    await updateAllowlist(({ entries }) => {
+      if (!entries[tokenHash]) return false;
+      entries[tokenHash].lastUsed = new Date().toISOString();
+      return true;
+    }, 1000);
+  } catch (error) {
+    console.error("[hitl-channel] Failed to update allowlist lastUsed", error);
+  }
+  return true;
 }
 
 /**

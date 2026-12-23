@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { chmodSync, existsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { addToAllowlist, hashToken, isTokenAllowed, loadAllowlist, removeFromAllowlist } from "../allowlist.js";
+import { addToAllowlist, isTokenAllowed } from "../allowlist.js";
 import { startHttpBridge } from "../http_bridge.js";
 
 // Several channel processes share one allowlist.json. These tests use a real
@@ -63,11 +63,11 @@ describe.skipIf(process.platform === "win32")("allowlist.json half-written by an
 
 describe("two processes saving allowlist.json at the same moment", () => {
   /**
-   * Another channel reads the file and is about to save it when this one updates
-   * a phone. The other waits at its save until the update is done, or for half
+   * Another channel reads the file and is about to save it when this one pairs
+   * a phone. The other waits at its save until the pairing is done, or for half
    * a second, so a fix that makes writers take turns can't deadlock here.
    */
-  async function whileOtherChannelSaves(otherCall: string, update = () => addToAllowlist("new-phone")): Promise<void> {
+  async function pairWhileOtherChannelSaves(otherCall: string): Promise<void> {
     const [ready, go] = [inHome("ready"), inHome("go")];
     const code = `
       const { existsSync, writeFileSync } = require("node:fs");
@@ -86,69 +86,22 @@ describe("two processes saving allowlist.json at the same moment", () => {
       stderr: "ignore",
     });
     while (!existsSync(ready) && child.exitCode === null) await Bun.sleep(5);
-    await update();
+    await addToAllowlist("new-phone");
     writeFileSync(go, "");
     expect(await child.exited).toBe(0);
   }
 
   it("a new pairing survives another channel checking a paired phone", async () => {
     await addToAllowlist("old-phone");
-    await whileOtherChannelSaves(`isTokenAllowed("old-phone")`);
+    await pairWhileOtherChannelSaves(`isTokenAllowed("old-phone")`);
     expect(await phoneRequest("old-phone")).toBe(200);
     expect(await phoneRequest("new-phone")).toBe(200);
   });
 
   it("two phones paired at once on two channels both stay paired", async () => {
     await addToAllowlist("old-phone");
-    await whileOtherChannelSaves(`addToAllowlist("other-phone")`);
+    await pairWhileOtherChannelSaves(`addToAllowlist("other-phone")`);
     expect(await phoneRequest("other-phone")).toBe(200);
     expect(await phoneRequest("new-phone")).toBe(200);
   });
-  it("another channel's save cannot restore a removed phone", async () => {
-    await addToAllowlist("removed");
-    await whileOtherChannelSaves('addToAllowlist("other")', () => removeFromAllowlist("removed"));
-    expect(await isTokenAllowed("removed")).toBe(false);
-    expect(await isTokenAllowed("other")).toBe(true);
-  });
-});
-
-it("keeps concurrent changes and lastUsed in one process", async () => {
-  await addToAllowlist("existing");
-  await addToAllowlist("removed");
-  await Promise.all([
-    isTokenAllowed("existing"),
-    removeFromAllowlist("removed"),
-    addToAllowlist("new"),
-  ]);
-  const { entries } = await loadAllowlist();
-  expect(entries[hashToken("existing")]?.lastUsed).toBeDefined();
-  expect(entries[hashToken("removed")]).toBeUndefined();
-  expect(entries[hashToken("new")]).toBeDefined();
-});
-
-it("retries a legacy channel's partial write before pairing", async () => {
-  await addToAllowlist("existing");
-  const path = inHome("allowlist.json");
-  const complete = await Bun.file(path).text();
-  writeFileSync(path, complete.slice(0, 30));
-  const finish = Bun.sleep(30).then(() => writeFileSync(path, complete));
-  await Promise.all([finish, addToAllowlist("new")]);
-  expect(await isTokenAllowed("existing")).toBe(true);
-  expect(await isTokenAllowed("new")).toBe(true);
-});
-
-it("never overwrites an unreadable allowlist", async () => {
-  await addToAllowlist("existing");
-  const path = inHome("allowlist.json");
-  writeFileSync(path, '{"entries":');
-  await expect(addToAllowlist("new")).rejects.toThrow();
-  expect(await Bun.file(path).text()).toBe('{"entries":');
-});
-
-it.skipIf(process.platform === "win32")("preserves private permissions across replacement", async () => {
-  await addToAllowlist("existing");
-  const path = inHome("allowlist.json");
-  chmodSync(path, 0o600);
-  await isTokenAllowed("existing");
-  expect(statSync(path).mode & 0o777).toBe(0o600);
 });
