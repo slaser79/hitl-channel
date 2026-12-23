@@ -85,6 +85,12 @@ export interface HitlWebSocketData {
   lastInteractionAt?: string;
   proto?: number;
   features?: Set<string>;
+  /** Network address the phone's socket comes from. */
+  remoteAddress?: string;
+  /** `Host` the phone used to reach this computer, e.g. `100.64.0.1:8788`. */
+  connectedVia?: string;
+  /** The address this computer advertises, for phones that came by loopback. */
+  advertisedUrl?: () => string | null;
   [key: string]: unknown;
 }
 

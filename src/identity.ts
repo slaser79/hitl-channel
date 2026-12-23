@@ -186,7 +186,7 @@ function isPrivateLanIpv4(address: string): boolean {
   return false;
 }
 
-function isDisallowedPeerHostname(hostname: string): boolean {
+export function isDisallowedPeerHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (!normalized) return true;
   if (
