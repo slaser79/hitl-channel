@@ -334,7 +334,7 @@ describe("Multi-device routing and arbitration (Issue #40)", () => {
       clientA.sent.push(data);
       // Simulate another device becoming most-active and the target replying
       // synchronously during send.
-      clientB.data!.lastSeen = new Date(Date.now() + 1000).toISOString();
+      clientB.data!.lastInteractionAt = new Date(Date.now() + 1000).toISOString();
       expect(correlator.getTargetDevice(requestId)).toBe("hash-device-A");
       correlator.resolve(requestId, { success: true }, "hash-device-A");
       return 1;

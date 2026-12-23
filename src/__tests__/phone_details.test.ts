@@ -133,6 +133,51 @@ describe("an old app", () => {
   });
 });
 
+describe("the default phone while nobody has written or tapped", () => {
+  const reached = async (phones: FakePhone[]) => {
+    const before = phones.map((p) => p.calls.length);
+    await h.callTool("call_phone_tool", { name: "view_semantic_snapshot" });
+    return phones.findIndex((p, i) => p.calls.length > before[i]!);
+  };
+  async function phones(...tokens: string[]) {
+    const all: FakePhone[] = [];
+    for (const token of tokens) {
+      const phone = await phoneNamed(token);
+      phone.overrides.set("view_semantic_snapshot", () => ({ success: true, output: "x", approval: "auto" }));
+      all.push(phone);
+      await Bun.sleep(5); // Connected at different times.
+    }
+    return all;
+  }
+
+  it("stays the same one, whichever phone was heard from last", async () => {
+    const all = await phones("a", "b", "c", "d");
+    const went: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      all[i % 4]!.send({ type: "heartbeat" });
+      await Bun.sleep(8);
+      went.push(await reached(all));
+    }
+    expect(went).toEqual(Array(8).fill(3)); // The one that connected last.
+  });
+
+  it("is the phone the person was using, once that has reconnected", async () => {
+    const all = await phones("a", "b", "c");
+    all[0]!.send({ type: "user_message", message: "hello from A" });
+    await until(() => [...clients].some((c) => c.data?.lastInteractionAt));
+    await all[0]!.close();
+    open = open.filter((p) => p !== all[0]);
+    [all[0]] = await phones("a") as [FakePhone];
+    const went: number[] = [];
+    for (const i of [1, 2, 1, 2]) {
+      all[i]!.send({ type: "heartbeat" });
+      await Bun.sleep(8);
+      went.push(await reached(all));
+    }
+    expect(went).toEqual([0, 0, 0, 0]);
+  });
+});
+
 describe("the default phone", () => {
   /** The person writes from A; the agent then calls B by name. */
   async function afterACallToB(reply: Record<string, unknown> | null) {

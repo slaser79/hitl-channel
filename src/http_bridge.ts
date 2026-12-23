@@ -86,15 +86,14 @@ function compareClientsByActivityDesc(a: HitlWebSocket, b: HitlWebSocket): numbe
   if (interA !== interB) {
     return interB - interA;
   }
-  const seenA = parseTimestampMs(a.data?.lastSeen);
-  const seenB = parseTimestampMs(b.data?.lastSeen);
-  return seenB - seenA;
+  return parseTimestampMs(b.data?.connectedAt) - parseTimestampMs(a.data?.connectedAt);
 }
 
 /**
  * Find the most-recently-active connected client, or target a specific device by tokenHash.
- * Prioritizes genuine human interaction (`lastInteractionAt`) over passive keepalive/ACK
- * liveness (`lastSeen`), falling back to `lastSeen` only when neither has interacted.
+ * Genuine human interaction (`lastInteractionAt`) comes first. When nobody has interacted,
+ * the phone that connected last is used. Not `lastSeen`: every heartbeat moves that, so
+ * calls in a row would go to different phones.
  */
 export function getMostRecentlyActiveClient(targetDevice?: string): HitlWebSocket | undefined {
   const openClients = Array.from(clients).filter((ws) => ws.readyState === 1);
