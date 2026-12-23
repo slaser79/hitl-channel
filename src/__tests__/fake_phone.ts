@@ -119,6 +119,15 @@ export class FakePhone {
     return this.calls.filter((c) => c.name !== "list_files");
   }
 
+  send(frame: Record<string, unknown>): void {
+    this.ws.send(JSON.stringify(frame));
+  }
+
+  /** What the app sends as soon as it is connected. */
+  hello(): void {
+    this.send({ type: "client_hello", proto: 4, features: ["sessions"] });
+  }
+
   async close(): Promise<void> {
     const before = clients.size;
     this.ws.close();

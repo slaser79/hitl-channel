@@ -6,6 +6,7 @@ import { sendChannelNotification } from "./notification.js";
 import { ChoicesPayload, HitlAttachment, HitlMessage, HitlWebSocket, HitlWebSocketData, HostRunEventOption, InstanceCapabilities, P2pChannelManifestFrame, QuestionAnswer, QuestionSpec, ReplyPayload, ToolStepSummary } from "./types.js";
 import { createPairingRequest, consumePairingCode, validatePairingCode } from "./pairing.js";
 import { addToAllowlist, isTokenAllowed, hashToken } from "./allowlist.js";
+import { askForPhoneDetails, takePhoneDetails } from "./phone_status.js";
 import { getIdentity, resolveAdvertisedPeerUrl } from "./identity.js";
 import { FrameCorrelator } from "./correlator.js";
 import { appendAudit, appendBufferDrainAudit, sha256Hex, stableStringify, summariseAttachments, type BufferDrainAuditLine } from "./audit.js";
@@ -2061,6 +2062,11 @@ export function startHttpBridge(
                 }
               }
             }
+            void askForPhoneDetails(typedWs).catch((err) => {
+              process.stderr.write(
+                `[hitl-channel] could not ask the phone for its details: ${err instanceof Error ? err.message : err}\n`,
+              );
+            });
             if (handlers.onClientHello) {
               void Promise.resolve(handlers.onClientHello(typedWs)).catch((err) => {
                 process.stderr.write(
@@ -2306,6 +2312,7 @@ export function startHttpBridge(
               );
               return;
             }
+            if (takePhoneDetails(typedWs, data)) return;
             // SPEC-HC-004 — `questions_batch_result` payload validation: drop
             // frames missing the `answers` array. Keeps the closed-schema
             // contract symmetric with the missing-request_id branch above.
@@ -2379,9 +2386,13 @@ export function startHttpBridge(
               return;
             }
             // Reached only after target-device validation and correlator.resolve(...) succeeded.
+            // A call that needed no tap, or that nobody answered, says nothing
+            // about which phone the person is using.
             if (
               frameType === "questions_batch_result" ||
-              frameType === "tool_call_result"
+              (frameType === "tool_call_result" &&
+                data.approval !== "auto" &&
+                data.approval !== "timeout")
             ) {
               typedWs.data.lastInteractionAt = nowIso;
             }

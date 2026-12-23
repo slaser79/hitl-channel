@@ -35,7 +35,7 @@ import {
   pushByLink,
   transferLimits,
 } from "./file_transfer.js";
-import { explainSilence, kMaxPhoneSeconds, refusalFields } from "./phone_status.js";
+import { explainSilence, kMaxPhoneSeconds, phoneFacts, refusalFields } from "./phone_status.js";
 import type {
   HitlAttachment,
   ListToolsResultFrame,
@@ -630,7 +630,9 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
     },
     {
       name: "list_devices",
-      description: "List currently connected HITL mobile devices and their status.",
+      description: "List the phones connected now: `platform`, `app_version`, when each was last heard from (`last_seen`), " +
+        "when the person last used it (`last_interaction_at`), and which one gets calls that name no `device` (`is_active`). " +
+        "`platform` and `app_version` are null until the phone has said, or when its app does not say.",
       inputSchema: {
         type: "object",
         properties: {},
@@ -1288,6 +1290,7 @@ export function registerHitlTools(
         const tokenHash = ws.data?.tokenHash ?? "unknown";
         return {
           token_hash: tokenHash,
+          ...phoneFacts(ws),
           device_id: tokenHash,
           connected_at: ws.data?.connectedAt ?? null,
           last_seen: ws.data?.lastSeen ?? null,

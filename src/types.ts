@@ -89,6 +89,10 @@ export interface HitlWebSocketData {
   remoteAddress?: string;
   /** `Host` the phone used to reach this computer, e.g. `100.64.0.1:8788`. */
   connectedVia?: string;
+  /** What the phone said about itself, asked once per connection. Null when it did not say. */
+  platform?: string | null;
+  appVersion?: string | null;
+  askedForDetails?: boolean;
   /** The address this computer advertises, for phones that came by loopback. */
   advertisedUrl?: () => string | null;
   [key: string]: unknown;
