@@ -6,7 +6,8 @@ import { replyBuffer, startHttpBridge } from "../http_bridge.js";
 import { registerHitlTools } from "../mcp_tools.js";
 import type { ReplyPayload } from "../types.js";
 
-const TEST_PORT = 8790;
+// Not a daemon port: a live daemon there would get these requests.
+const TEST_PORT = 18790;
 const TEST_API_KEY = "test-key";
 
 describe("hitl-channel HTTP Bridge", () => {
