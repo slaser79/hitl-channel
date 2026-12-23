@@ -282,7 +282,8 @@ def main() -> int:
     parser.add_argument(
         "--handshake-only",
         action="store_true",
-        help="Verify daemon boot, /new, /sessions, /resume, and SIGTERM cleanup without running an LLM prompt turn",
+        help="Verify daemon boot, /new, /sessions, /resume, and SIGTERM cleanup "
+        "without running an LLM prompt turn",
     )
     parser.add_argument("--bun", help="Path to bun executable")
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-turn timeout in seconds")
@@ -325,7 +326,8 @@ def main() -> int:
         },
         {
             "name": "smoke_slow_steer",
-            "description": "Smoke tool 4 that holds briefly so concurrent mid-turn steering can execute.",
+            "description": "Smoke tool 4 that holds briefly so "
+            "concurrent mid-turn steering can execute.",
             "inputSchema": {"type": "object", "properties": {}},
             "tier": "free",
         },
@@ -373,8 +375,12 @@ def main() -> int:
                     del sink[:50]
             sys.stderr.write(f"{prefix}{line}")
 
-    threading.Thread(target=pump_stream, args=(daemon_proc.stdout, None, "[daemon:out] "), daemon=True).start()
-    threading.Thread(target=pump_stream, args=(daemon_proc.stderr, stderr_lines, "[daemon:err] "), daemon=True).start()
+    threading.Thread(
+        target=pump_stream, args=(daemon_proc.stdout, None, "[daemon:out] "), daemon=True
+    ).start()
+    threading.Thread(
+        target=pump_stream, args=(daemon_proc.stderr, stderr_lines, "[daemon:err] "), daemon=True
+    ).start()
 
     ws: MinimalWsClient | None = None
     replies: queue.Queue[dict] = queue.Queue()
@@ -474,7 +480,11 @@ def main() -> int:
         # ── Check 1: Session 1 (+ full prompt/MCP check unless --handshake-only) ──────
         print(f"[smoke] Step 1 ({args.harness}/{args.mcp_transport}): /new /tmp")
         post_msg({"message": "/new /tmp"})
-        r_new1 = wait_for_reply(replies, lambda f: f"New {args.harness} session" in f.get("text", ""), timeout=args.timeout)
+        r_new1 = wait_for_reply(
+            replies,
+            lambda f: f"New {args.harness} session" in f.get("text", ""),
+            timeout=args.timeout,
+        )
         m1 = re.search(r"\(id ([^)]+)\)", r_new1["text"])
         if not m1:
             raise RuntimeError(f"Could not parse session1 id from: {r_new1['text']}")
@@ -493,7 +503,9 @@ def main() -> int:
             print(f"[smoke]   /sessions top line={r_sess['text'].splitlines()[0]!r}")
 
             post_msg({"message": f"/resume {session1_id}"})
-            r_res = wait_for_reply(replies, lambda f: "Resumed" in f.get("text", ""), timeout=args.timeout)
+            r_res = wait_for_reply(
+                replies, lambda f: "Resumed" in f.get("text", ""), timeout=args.timeout
+            )
             print(f"[smoke]   /resume reply={r_res['text']!r}")
         else:
             drain_choices()
@@ -503,17 +515,23 @@ def main() -> int:
                     "and arguments={}. Reply with ONLY the exact token string it returns."
                 ),
             })
-            r_p1 = wait_for_reply(replies, lambda f: tokens["smoke_ping"] in f.get("text", ""), timeout=args.timeout)
+            r_p1 = wait_for_reply(
+                replies, lambda f: tokens["smoke_ping"] in f.get("text", ""), timeout=args.timeout
+            )
             print(f"[smoke]   session1 reply={r_p1['text']!r}")
             if "smoke_ping" not in tool_calls_seen:
                 raise RuntimeError("smoke_ping did not reach simulated phone")
             extra_choices_1 = drain_choices()
             if extra_choices_1:
-                raise RuntimeError(f"Expected 0 choices frames for auto-allowed hitl tool, got {extra_choices_1}")
+                raise RuntimeError(
+                    f"Expected 0 choices frames for auto-allowed hitl tool, got {extra_choices_1}"
+                )
             if hook_debug_file.exists():
                 hook_log = hook_debug_file.read_text(encoding="utf-8")
                 if args.harness == "agy" and "daemon_session_skip" not in hook_log:
-                    raise RuntimeError(f"Hook guard marker missing from {hook_debug_file}: {hook_log!r}")
+                    raise RuntimeError(
+                        f"Hook guard marker missing from {hook_debug_file}: {hook_log!r}"
+                    )
                 print(f"[smoke]   hook debug log lines={len(hook_log.splitlines())}")
             elif args.harness == "agy":
                 raise RuntimeError(f"Hook debug file was not created: {hook_debug_file}")
@@ -522,7 +540,11 @@ def main() -> int:
             # ── Check 2: Session 2 via stateless loopback MCP ────────────────────────────
             print("[smoke] Step 2: /new /tmp + smoke_ping_2 (second sequential session)")
             post_msg({"message": "/new /tmp"})
-            r_new2 = wait_for_reply(replies, lambda f: f"New {args.harness} session" in f.get("text", ""), timeout=args.timeout)
+            r_new2 = wait_for_reply(
+                replies,
+                lambda f: f"New {args.harness} session" in f.get("text", ""),
+                timeout=args.timeout,
+            )
             m2 = re.search(r"\(id ([^)]+)\)", r_new2["text"])
             if not m2:
                 raise RuntimeError(f"Could not parse session2 id from: {r_new2['text']}")
@@ -538,7 +560,9 @@ def main() -> int:
                     "and arguments={}. Reply with ONLY the exact token string it returns."
                 ),
             })
-            r_p2 = wait_for_reply(replies, lambda f: tokens["smoke_ping_2"] in f.get("text", ""), timeout=args.timeout)
+            r_p2 = wait_for_reply(
+                replies, lambda f: tokens["smoke_ping_2"] in f.get("text", ""), timeout=args.timeout
+            )
             print(f"[smoke]   session2 reply={r_p2['text']!r}")
             if "smoke_ping_2" not in tool_calls_seen:
                 raise RuntimeError("smoke_ping_2 did not reach simulated phone")
@@ -550,21 +574,32 @@ def main() -> int:
             # ── Check 3: /sessions + /resume <session1_id> ───────────────────────────────
             print(f"[smoke] Step 3: /sessions + /resume {session1_id}")
             post_msg({"message": "/sessions"})
-            r_sess = wait_for_reply(replies, lambda f: "1. " in f.get("text", ""), timeout=args.timeout)
+            r_sess = wait_for_reply(
+                replies, lambda f: "1. " in f.get("text", ""), timeout=args.timeout
+            )
             print(f"[smoke]   /sessions top line={r_sess['text'].splitlines()[0]!r}")
 
             post_msg({"message": f"/resume {session1_id}"})
-            r_res = wait_for_reply(replies, lambda f: "Resumed" in f.get("text", ""), timeout=args.timeout)
+            r_res = wait_for_reply(
+                replies, lambda f: "Resumed" in f.get("text", ""), timeout=args.timeout
+            )
             print(f"[smoke]   /resume reply={r_res['text']!r}")
 
             drain_choices()
-            post_msg({
-                "message": (
-                    "Call the hitl-channel MCP tool call_phone_tool with name=\"smoke_ping_resume\" "
-                    "and arguments={}. Reply with ONLY the exact token string it returns."
-                ),
-            })
-            r_p3 = wait_for_reply(replies, lambda f: tokens["smoke_ping_resume"] in f.get("text", ""), timeout=args.timeout)
+            post_msg(
+                {
+                    "message": (
+                        'Call the hitl-channel MCP tool call_phone_tool '
+                        'with name="smoke_ping_resume" '
+                        "and arguments={}. Reply with ONLY the exact token string it returns."
+                    ),
+                }
+            )
+            r_p3 = wait_for_reply(
+                replies,
+                lambda f: tokens["smoke_ping_resume"] in f.get("text", ""),
+                timeout=args.timeout,
+            )
             print(f"[smoke]   resumed session reply={r_p3['text']!r}")
             if drain_choices():
                 raise RuntimeError("Expected 0 choices frames on resumed session hitl tool")
@@ -582,7 +617,10 @@ def main() -> int:
                 ),
             })
             perm_card = choices_frames.get(timeout=args.timeout)
-            print(f"[smoke]   received permission choices card: {perm_card.get('content')!r} options={perm_card.get('choices')}")
+            print(
+                f"[smoke]   received permission choices card: {perm_card.get('content')!r} "
+                f"options={perm_card.get('choices')}"
+            )
             options = perm_card.get("choices") or []
             allow_label = next(
                 (c for c in options if any(tok in str(c).lower() for tok in ("allow", "yes"))),
@@ -595,12 +633,15 @@ def main() -> int:
             })
             r_perm = wait_for_reply(
                 replies,
-                lambda f: "DONE" in f.get("text", "").upper() or "SMOKE_PERM_OK" in f.get("text", ""),
+                lambda f: "DONE" in f.get("text", "").upper()
+                or "SMOKE_PERM_OK" in f.get("text", ""),
                 timeout=args.timeout,
             )
             print(f"[smoke]   permission turn reply={r_perm['text']!r}")
             if not perm_target_file.exists():
-                raise RuntimeError(f"Expected shell command to create {perm_target_file} after Allow")
+                raise RuntimeError(
+                    f"Expected shell command to create {perm_target_file} after Allow"
+                )
             print("[smoke]   PASS: Permission card -> choice_response Allow -> command executed")
 
             # ── Check 4b: Concurrent mid-turn steering (agy) ─────────────────────────────
@@ -626,13 +667,16 @@ def main() -> int:
                 while not turn_state_frames.empty():
                     turn_state_frames.get_nowait()
 
-                post_msg({
-                    "message": (
-                        "Call the hitl-channel MCP tool call_phone_tool with name=\"smoke_slow_steer\" "
-                        "and arguments={}. After it completes, reply with ORIGINAL_DONE."
-                    ),
-                    "id": "smoke-steer-t1",
-                })
+                post_msg(
+                    {
+                        "message": (
+                            'Call the hitl-channel MCP tool call_phone_tool '
+                            'with name="smoke_slow_steer" '
+                            "and arguments={}. After it completes, reply with ORIGINAL_DONE."
+                        ),
+                        "id": "smoke-steer-t1",
+                    }
+                )
                 if not slow_steer_started.wait(timeout=args.timeout):
                     raise RuntimeError("Timed out waiting for smoke_slow_steer tool call to start")
                 ts1 = wait_for_reply(
@@ -661,11 +705,17 @@ def main() -> int:
                     elif ts.get("state") == "idle":
                         break
                 if not turn2_id:
-                    raise RuntimeError(f"Expected turn2 running transition before idle, got {step4b_states!r}")
+                    raise RuntimeError(
+                        f"Expected turn2 running transition before idle, got {step4b_states!r}"
+                    )
                 if [s.get("state") for s in step4b_states] != ["running", "running", "idle"]:
-                    raise RuntimeError(f"Unexpected turn_state sequence in Step 4b: {step4b_states!r}")
+                    raise RuntimeError(
+                        f"Unexpected turn_state sequence in Step 4b: {step4b_states!r}"
+                    )
                 if step4b_states[-1].get("turnId") != turn2_id:
-                    raise RuntimeError(f"Expected idle turnId={turn2_id}, got {step4b_states[-1]!r}")
+                    raise RuntimeError(
+                        f"Expected idle turnId={turn2_id}, got {step4b_states[-1]!r}"
+                    )
                 r_steer = wait_for_reply(
                     replies,
                     lambda f: f.get("isTurnFinal") is True and f.get("turnId") == turn2_id,
@@ -673,11 +723,16 @@ def main() -> int:
                 )
                 if "STEER_SMOKE_OK" not in r_steer.get("text", ""):
                     raise RuntimeError(f"Expected STEER_SMOKE_OK in steered reply, got {r_steer!r}")
-                print(f"[smoke]   PASS: Mid-turn steer rotated {turn1_id} -> {turn2_id} with zero idle flicker")
+                print(
+                    f"[smoke]   PASS: Mid-turn steer rotated {turn1_id} -> {turn2_id} "
+                    "with zero idle flicker"
+                )
 
         # ── Check 5: SIGTERM clean shutdown + pgid cleanup <= 5s ─────────────────────
         print("[smoke] Step 5: SIGTERM clean shutdown")
-        descendant_pids_before, child_pgids_before = list_descendants_and_child_pgids(daemon_proc.pid)
+        descendant_pids_before, child_pgids_before = list_descendants_and_child_pgids(
+            daemon_proc.pid
+        )
         shutdown_deadline = time.time() + 5.0
         daemon_proc.send_signal(signal.SIGTERM)
         exit_code = daemon_proc.wait(timeout=5.0)
@@ -705,9 +760,13 @@ def main() -> int:
             time.sleep(0.05)
 
         if surviving_descendants:
-            raise RuntimeError(f"Descendant pids still alive after SIGTERM: {surviving_descendants}")
+            raise RuntimeError(
+                f"Descendant pids still alive after SIGTERM: {surviving_descendants}"
+            )
         if surviving_pgid_pids:
-            raise RuntimeError(f"Detached child process group still alive after SIGTERM: {surviving_pgid_pids}")
+            raise RuntimeError(
+                f"Detached child process group still alive after SIGTERM: {surviving_pgid_pids}"
+            )
         print("[smoke]   PASS: Daemon and all descendant/process-group children terminated cleanly")
         print("CV6_HANDSHAKE_SMOKE_PASS" if args.handshake_only else "CV6_ACP_SMOKE_PASS")
         return 0
@@ -727,8 +786,7 @@ def main() -> int:
                 subprocess.run(
                     ["agy", "conversations", "clean", "--yes", *created_session_ids],
                     check=False,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    capture_output=True,
                     text=True,
                 )
             except Exception:
