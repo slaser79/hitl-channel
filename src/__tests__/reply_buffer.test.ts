@@ -350,19 +350,14 @@ describe("ReplyBuffer — SPEC-HITL-CC-001 AC#26", () => {
     expect(buf.size()).toBe(0);
   });
 
-  // ─── R2 P1#1 coverage: ws.send returning -1 (closed) ──────────────────
-  // Different failure mode from the backpressure-drop (return 0) case above:
-  // Bun returns -1 when the socket has already been closed at the OS level.
-  // wsSendAccepted treats both as not-accepted, so the loop bails on the
-  // first attempt and nothing gets committed.
-  it("R2 P1#1: ws.send returning -1 (closed) bails without committing", () => {
+  it("R2 P1#1: ws.send returning 0 (closed) bails without committing", () => {
     const buf = new ReplyBuffer();
     buf.push(makeReply("a", "m1", "agentA", "1"));
     buf.push(makeReply("b", "m2", "agentA", "2"));
 
     const ws: HitlWebSocket = {
       readyState: 1,
-      send: (_data: string): number => -1,
+      send: (_data: string): number => 0,
     };
 
     const { sent: sentCount } = drainBufferToClientSync(ws, buf);

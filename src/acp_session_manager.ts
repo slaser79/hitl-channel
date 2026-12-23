@@ -34,6 +34,7 @@ import {
   replyBuffer,
   sendControlToClient,
   unicastFrame,
+  wsSendAccepted,
   type BroadcastReplyOptions,
   type InboundHandlers,
   type InboundMessage,
@@ -1521,13 +1522,8 @@ export class AcpSessionManager {
     let sent = 0;
     for (const entry of entries) {
       if (ws.readyState !== 1) break;
-      try {
-        const res = ws.send(entry.raw);
-        if (typeof res === "number" && res <= 0) break;
-        sent++;
-      } catch {
-        break;
-      }
+      if (!wsSendAccepted(ws, entry.raw)) break;
+      sent++;
     }
     return sent;
   }
