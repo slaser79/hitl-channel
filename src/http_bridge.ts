@@ -64,6 +64,8 @@ export type CorrelatedUnicastResult<T> =
       delivered: true;
       targetDevice?: string;
       waiter: Promise<T>;
+      /** The connection the frame went out on. */
+      phone: HitlWebSocket;
     }
   | {
       delivered: false;
@@ -185,6 +187,7 @@ export function unicastCorrelatedFrame<T>(
     delivered: true,
     targetDevice: deviceId,
     waiter,
+    phone: client,
   };
 }
 

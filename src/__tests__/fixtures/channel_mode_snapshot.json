@@ -126,7 +126,7 @@
           },
           "timeout_seconds": {
             "type": "number",
-            "description": "Round-trip timeout in seconds. Default 90, hard cap 300."
+            "description": "How long the phone has in seconds, including the person's tap. Default 90, at most 295. If the phone stays silent, the reply comes 3 seconds later."
           },
           "device": {
             "type": "string",

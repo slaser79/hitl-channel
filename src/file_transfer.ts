@@ -20,18 +20,23 @@ import {
 } from "./file_links.js";
 import { clients, correlator, getMostRecentlyActiveClient, unicastCorrelatedFrame } from "./http_bridge.js";
 import { getIdentity, isDisallowedPeerHostname } from "./identity.js";
+import { explainSilence, phoneFacts } from "./phone_status.js";
 import type { HitlWebSocket, ToolCallResultFrame } from "./types.js";
 
 /** Changed only by tests. */
 export const transferLimits = {
   /**
-   * One transfer: 10 minutes for the file and one for the user's tap. Today's
-   * app ends its side after 5 minutes; a later one will use all of it.
+   * One transfer, grace included: 10 minutes for the file and nearly one for the
+   * user's tap. Today's app ends its side after 5 minutes; a later one will use
+   * all of it.
    */
   callMs: 660_000,
   listMs: 30_000,
-  /** Once the file is here, how long to wait for the phone to report the approval. */
-  replyGraceMs: 2_000,
+  /**
+   * How much longer than the phone this side waits, so the phone's own answer
+   * arrives first. Also how long to wait for that answer once a file is here.
+   */
+  replyGraceMs: 3_000,
 };
 /** Asked of the app for one upload. An app with a lower maximum (2 minutes today) uses that. */
 const kUploadTimeoutMs = 600_000;
@@ -177,11 +182,14 @@ interface PhoneOutcome {
   /** Set when there is no result. */
   failure?: "not_delivered" | "no_answer" | "cancelled";
   minutes: number;
+  /** The connection the call went out on, if it did. */
+  phone?: HitlWebSocket;
 }
 
 async function callPhone(
   name: string,
   args: Record<string, unknown>,
+  /** For this side. The phone is told to finish `replyGraceMs` earlier. */
   timeoutMs: number,
   device: string | undefined,
   context: FileToolContext,
@@ -199,7 +207,7 @@ async function callPhone(
       request_id: requestId,
       name,
       arguments: args,
-      timeout_seconds: Math.max(1, Math.round(timeoutMs / 1000)),
+      timeout_seconds: Math.max(1, Math.round((timeoutMs - transferLimits.replyGraceMs) / 1000)),
       cc_instance_id: instanceId,
     },
     requestId,
@@ -235,11 +243,11 @@ async function callPhone(
   let outcome: PhoneOutcome;
   let approval: AuditEvent["approval"] = null;
   try {
-    outcome = { result: await sent.waiter, minutes: minutes() };
+    outcome = { result: await sent.waiter, minutes: minutes(), phone: sent.phone };
     approval = outcome.result?.approval ?? null;
   } catch (err) {
     if (err instanceof Error && err.message.startsWith("timeout")) approval = "timeout";
-    outcome = { failure: context.signal?.aborted ? "cancelled" : "no_answer", minutes: minutes() };
+    outcome = { failure: context.signal?.aborted ? "cancelled" : "no_answer", minutes: minutes(), phone: sent.phone };
   } finally {
     context.signal?.removeEventListener("abort", cancel);
   }
@@ -318,6 +326,7 @@ interface FailedTransfer {
 function explainFailure({ outcome, link, baseUrl, direction }: FailedTransfer) {
   const { result, failure } = outcome;
   const pull = direction === "pull";
+  const silence = failure === "no_answer" && outcome.phone ? ` ${explainSilence(outcome.phone)}` : "";
   const nothingKept = pull ? "Nothing was kept. " : "";
   const code = String(result?.error ?? "");
   const detail = [code, typeof result?.output === "string" ? result.output : ""]
@@ -329,6 +338,7 @@ function explainFailure({ outcome, link, baseUrl, direction }: FailedTransfer) {
     fail(error, message, {
       approval: result?.approval ?? null,
       ...(detail ? { phone_error: detail } : {}),
+      ...(outcome.phone ? { phone: phoneFacts(outcome.phone) } : {}),
     });
 
   if (failure === "cancelled") return because("cancelled", "The call was cancelled, so its link no longer works.");
@@ -372,13 +382,13 @@ function explainFailure({ outcome, link, baseUrl, direction }: FailedTransfer) {
   if (failure === "no_answer" || code === "execution_timeout") {
     const wait = `${outcome.minutes} minute${outcome.minutes === 1 ? "" : "s"}`;
     if (!link.started) {
-      return because("no_answer", `The transfer did not start within ${wait}. The user may not have approved it yet, or the phone is out of reach. Ask before trying again.`);
+      return because("no_answer", `The transfer did not start within ${wait}.${silence ? "" : " The user may not have approved it yet. Ask before trying again."}${silence}`);
     }
     return because(
       "transfer_cut_off",
       pull
-        ? `Time ran out after ${wait} with only part of the file here. ${nothingKept}Try again on a faster connection.`
-        : `The phone did not confirm within ${wait}. It may still have saved the file: check with call_phone_tool('list_files') before sending it again.`,
+        ? `Time ran out after ${wait} with only part of the file here. ${nothingKept}Try again on a faster connection.${silence}`
+        : `The phone did not confirm within ${wait}. It may still have saved the file: check with call_phone_tool('list_files') before sending it again.${silence}`,
     );
   }
   if (/FileSystemException|storage_dir_error|invalid_path/.test(code)) {
@@ -469,7 +479,13 @@ export async function pullFile(rawPath: unknown, context: FileToolContext) {
   // `list_files` shows no card, so a file that cannot be sent never bothers the user.
   const listed = await callPhone("list_files", { path: posix.dirname(path) === "." ? "/" : posix.dirname(path) }, transferLimits.listMs, device, context);
   if (listed.failure === "cancelled") return fail("cancelled", "The call was cancelled.");
-  if (!listed.result) return fail("phone_unreachable", "The phone did not answer. Check that it is connected and the HITL app is open.");
+  if (!listed.result) {
+    return fail(
+      "phone_unreachable",
+      listed.phone ? explainSilence(listed.phone) : "The phone did not answer. Check that it is connected and the HITL app is open.",
+      listed.phone ? { phone: phoneFacts(listed.phone) } : {},
+    );
+  }
   const { files, path: folder } = (listed.result.data ?? {}) as { files?: unknown; path?: unknown };
   if (!listed.result.success || !Array.isArray(files)) {
     return fail("phone_storage_error", "The phone could not list that folder.", { phone_error: String(listed.result.error ?? "").slice(0, 300) });

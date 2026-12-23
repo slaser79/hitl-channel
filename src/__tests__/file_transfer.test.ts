@@ -385,7 +385,7 @@ describe("pull_file", () => {
 });
 
 describe("the time a transfer may take", () => {
-  it("is 11 minutes for push_file and pull_file, and at most 5 for other calls as before", async () => {
+  it("is 11 minutes for push_file and pull_file, and under 5 for other calls, with the phone's limit 3 seconds shorter", async () => {
     const waits = spyOn(correlator, "register");
     try {
       phone.files.set("a.mp4", randomBytes(100));
@@ -395,11 +395,11 @@ describe("the time a transfer may take", () => {
       await h.callTool("call_phone_tool", { name: "list_files", arguments: {} });
       // Both what the phone is told and how long this side really waits.
       expect(phone.calls.map((c, i) => [c.name, c.timeout_seconds, waits.mock.calls[i]![1]])).toEqual([
-        ["list_files", 30, 30_000],
-        ["http_request", 660, 660_000],
-        ["download_file", 660, 660_000],
-        ["list_files", 300, 300_000],
-        ["list_files", 90, 90_000],
+        ["list_files", 27, 30_000],
+        ["http_request", 657, 660_000],
+        ["download_file", 657, 660_000],
+        ["list_files", 295, 298_000],
+        ["list_files", 90, 93_000],
       ]);
     } finally {
       waits.mockRestore();

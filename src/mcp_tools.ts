@@ -33,7 +33,9 @@ import {
   pullFile,
   PUSH_FILE_TOOL,
   pushByLink,
+  transferLimits,
 } from "./file_transfer.js";
+import { explainSilence, kMaxPhoneSeconds, refusalFields } from "./phone_status.js";
 import type {
   HitlAttachment,
   ListToolsResultFrame,
@@ -248,6 +250,8 @@ function resolveDaemonAcpSessionId(
   }
   return null;
 }
+
+const kSeePhones = "list_devices shows which phones are connected.";
 
 function generateRequestId(): string {
   return globalThis.crypto.randomUUID();
@@ -706,7 +710,7 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
           },
           timeout_seconds: {
             type: "number",
-            description: "Round-trip timeout in seconds. Default 90, hard cap 300.",
+            description: "How long the phone has in seconds, including the person's tap. Default 90, at most 295. If the phone stays silent, the reply comes 3 seconds later.",
           },
           device: {
             type: "string",
@@ -844,7 +848,7 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
           },
           timeout_seconds: {
             type: "number",
-            description: "Round-trip timeout in seconds. Default 120, hard cap 300.",
+            description: "How long the phone has in seconds, including the person's tap. Default 120, at most 295. If the phone stays silent, the reply comes 3 seconds later.",
           },
           device: {
             type: "string",
@@ -1530,7 +1534,7 @@ export function registerHitlTools(
       const unicastResult = unicastCorrelatedFrame<ListToolsResultFrame>(
         frame,
         requestId,
-        30_000,
+        30_000 + transferLimits.replyGraceMs,
         targetDevice,
       );
       if (!unicastResult.delivered) {
@@ -1539,7 +1543,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `list_phone_tools failed: ${unicastResult.error ?? "no_phone_connected"}`,
+              text: `list_phone_tools failed: ${unicastResult.error ?? "no_phone_connected"}. ${kSeePhones}`,
             },
           ],
         };
@@ -1565,7 +1569,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `list_phone_tools failed: ${err instanceof Error ? err.message : err}`,
+              text: `list_phone_tools failed: ${err instanceof Error ? err.message : err}. ${explainSilence(unicastResult.phone)}`,
             },
           ],
         };
@@ -1787,7 +1791,7 @@ export function registerHitlTools(
       }
       const rawTimeout = Number(args.timeout_seconds ?? 90);
       const timeoutSeconds = Math.min(
-        300,
+        kMaxPhoneSeconds,
         Math.max(1, Number.isFinite(rawTimeout) ? rawTimeout : 90),
       );
       const targetDevice = resolveUnicastTargetDevice(
@@ -1815,7 +1819,7 @@ export function registerHitlTools(
       const unicastResult = unicastCorrelatedFrame<ToolCallResultFrame>(
         frame,
         requestId,
-        timeoutSeconds * 1000,
+        timeoutSeconds * 1000 + transferLimits.replyGraceMs,
         targetDevice,
       );
       if (!unicastResult.delivered) {
@@ -1824,7 +1828,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `call_phone_tool failed: ${unicastResult.error ?? "no_phone_connected"}`,
+              text: `call_phone_tool failed: ${unicastResult.error ?? "no_phone_connected"}. ${kSeePhones}`,
             },
           ],
         };
@@ -1885,6 +1889,7 @@ export function registerHitlTools(
                     data: result.data ?? null,
                     error: result.error ?? "unknown_error",
                     approval: result.approval ?? null,
+                    ...refusalFields(result, unicastResult.phone, startedAt),
                   },
                   null,
                   2,
@@ -1963,7 +1968,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `call_phone_tool failed: ${msg}`,
+              text: `call_phone_tool failed: ${msg}. ${explainSilence(unicastResult.phone)}`,
             },
           ],
         };
@@ -2233,7 +2238,7 @@ export function registerHitlTools(
       const unicastResult = unicastCorrelatedFrame<ToolCallResultFrame>(
         frame,
         requestId,
-        timeoutSeconds * 1000,
+        timeoutSeconds * 1000 + transferLimits.replyGraceMs,
         targetDevice,
       );
       if (!unicastResult.delivered) {
@@ -2242,7 +2247,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `push_file failed: ${unicastResult.error ?? "no_phone_connected"}`,
+              text: `push_file failed: ${unicastResult.error ?? "no_phone_connected"}. ${kSeePhones}`,
             },
           ],
         };
@@ -2307,6 +2312,7 @@ export function registerHitlTools(
                     success: false,
                     error: result.error ?? "unknown_error",
                     approval: result.approval ?? null,
+                    ...refusalFields(result, unicastResult.phone, startedAt),
                   },
                   null,
                   2,
@@ -2361,7 +2367,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `push_file failed: ${msg}`,
+              text: `push_file failed: ${msg}. ${explainSilence(unicastResult.phone)}`,
             },
           ],
         };
@@ -2734,7 +2740,7 @@ export function registerHitlTools(
 
       const rawTimeout = Number(args.timeout_seconds ?? defaultTimeout);
       const timeoutSeconds = Math.min(
-        300,
+        kMaxPhoneSeconds,
         Math.max(1, Number.isFinite(rawTimeout) ? rawTimeout : defaultTimeout),
       );
       const targetDevice = resolveUnicastTargetDevice(
@@ -2762,7 +2768,7 @@ export function registerHitlTools(
       const unicastResult = unicastCorrelatedFrame<ToolCallResultFrame>(
         frame,
         requestId,
-        timeoutSeconds * 1000,
+        timeoutSeconds * 1000 + transferLimits.replyGraceMs,
         targetDevice,
       );
       if (!unicastResult.delivered) {
@@ -2771,7 +2777,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `${toolName} failed: ${unicastResult.error ?? "no_phone_connected"}`,
+              text: `${toolName} failed: ${unicastResult.error ?? "no_phone_connected"}. ${kSeePhones}`,
             },
           ],
         };
@@ -2832,6 +2838,7 @@ export function registerHitlTools(
                     data: result.data ?? null,
                     error: result.error ?? "unknown_error",
                     approval: result.approval ?? null,
+                    ...refusalFields(result, unicastResult.phone, startedAt),
                   },
                   null,
                   2,
@@ -2885,7 +2892,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `${toolName} failed: ${msg}`,
+              text: `${toolName} failed: ${msg}. ${explainSilence(unicastResult.phone)}`,
             },
           ],
         };

@@ -57,6 +57,7 @@ bun run src/cli.ts daemon --harness agy --cwd ~/lab/hitl
 | `src/acp_session_manager.ts` | Harness registry, ACP session management, `stream_delta`/`tool_progress`/`turn_state`/`cancel_turn`, and `choices_settled` |
 | `src/mcp_tools.ts` | Shared MCP tools (`reply_to_hitl`, phone tool bridge, `push_file`) |
 | `src/file_transfer.ts` | `push_file` (binary) and `pull_file`: phone calls, secret-path refusal, plain errors |
+| `src/phone_status.ts` | What an agent is told when a call to a phone fails: which phone, why, what next |
 | `src/file_links.ts` | One-time `/files/<link>` transfers and the private file inbox |
 | `src/mcp_instructions.ts` | Channel & daemon MCP instructions (`createChannelInstructions`, `DAEMON_INSTRUCTIONS`) |
 | `src/mcp_shim.ts` | Stdio ndjson ↔ loopback HTTP MCP proxy fallback |
