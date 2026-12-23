@@ -680,6 +680,7 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
         "Soft/hard-confirm tools surface the existing trust-tier sheet on the " +
         "phone; the call returns with approval = 'auto' | 'user_approved' | " +
         "'user_denied' | 'timeout'. Free-tier tools run silently. " +
+        "The default timeout is 90 seconds. Long renders need more than 60 seconds to return a run ID. " +
         "Use list_phone_tools() for the live catalog.",
       inputSchema: {
         type: "object",
@@ -694,7 +695,7 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
           },
           timeout_seconds: {
             type: "number",
-            description: "Round-trip timeout. Default 60, hard cap 300.",
+            description: "Round-trip timeout in seconds. Default 90, hard cap 300.",
           },
           device: {
             type: "string",
@@ -1805,10 +1806,10 @@ export function registerHitlTools(
           `Phone is offline; device tool '${name}' requires a connected paired phone.`,
         );
       }
-      const rawTimeout = Number(args.timeout_seconds ?? 60);
+      const rawTimeout = Number(args.timeout_seconds ?? 90);
       const timeoutSeconds = Math.min(
         300,
-        Math.max(1, Number.isFinite(rawTimeout) ? rawTimeout : 60),
+        Math.max(1, Number.isFinite(rawTimeout) ? rawTimeout : 90),
       );
       const targetDevice = resolveUnicastTargetDevice(
         args.device,
@@ -1822,6 +1823,11 @@ export function registerHitlTools(
         request_id: requestId,
         name,
         arguments: toolArgs,
+        // Only the bound session owns completion. A worker run may belong to another phone.
+        origin: {
+          mode: options.mode,
+          acp_session_id: options.mode === "daemon" ? options.requestAcpSessionId || null : null,
+        } satisfies ToolCallOrigin,
         timeout_seconds: timeoutSeconds,
         cc_instance_id: identity.instanceId,
       };
