@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { correlator, startHttpBridge } from "../http_bridge.js";
 import type { QuestionsBatchResultFrame } from "../types.js";
 
-const TEST_PORT = 8794;
+const TEST_PORT = 18794;
 const TEST_API_KEY = "test-key-qb";
 
 describe("hitl-channel WS routing for SPEC-HC-004", () => {
