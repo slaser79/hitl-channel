@@ -56,6 +56,8 @@ bun run src/cli.ts daemon --harness agy --cwd ~/lab/hitl
 | `src/acp_client.ts` | JSON-RPC over stdio ACP subprocess client (`spawnAcpTransport`) |
 | `src/acp_session_manager.ts` | Harness registry, ACP session management, `stream_delta`/`tool_progress`/`turn_state`/`cancel_turn`, and `choices_settled` |
 | `src/mcp_tools.ts` | Shared MCP tools (`reply_to_hitl`, phone tool bridge, `push_file`) |
+| `src/file_transfer.ts` | `push_file` (binary) and `pull_file`: phone calls, secret-path refusal, plain errors |
+| `src/file_links.ts` | One-time `/files/<link>` transfers and the private file inbox |
 | `src/mcp_instructions.ts` | Channel & daemon MCP instructions (`createChannelInstructions`, `DAEMON_INSTRUCTIONS`) |
 | `src/mcp_shim.ts` | Stdio ndjson ↔ loopback HTTP MCP proxy fallback |
 | `src/http_bridge.ts` | HTTP/WS bridge, `client_hello` negotiation, `broadcastReply`, `unicastFrame`, `drainBufferToClient(Sync)` |
@@ -80,6 +82,7 @@ bun run src/cli.ts daemon --harness agy --cwd ~/lab/hitl
 | `/pair/request` | POST | No | Request pairing code |
 | `/pair/validate` | POST | No | Validate code, get token |
 | `/` | POST | Yes | Send message or structured `choices_id`/`option_id` selection |
+| `/files/<link>` | GET, PUT | One-time link | One file for one `push_file`/`pull_file` call |
 | `/ws` | GET | Yes | WebSocket with `client_hello` negotiation (`sessions`, `choices_settled`, `streaming`) and frames |
 
 ## Environment Variables
