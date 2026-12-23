@@ -24,7 +24,7 @@ import {
   stableStringify,
   summariseAttachments,
 } from "./audit.js";
-import { fileInboxDir, kInboxKeepDays, kMaxTransferBytes, openChecked, saveToInbox } from "./file_links.js";
+import { fileInboxDir, kInboxKeepDays, kMaxTransferBytes, openChecked, pictureLimits, savePicture, tidyFileInbox } from "./file_links.js";
 import {
   isSecretPath,
   isSkillsPath,
@@ -35,7 +35,7 @@ import {
   pushByLink,
   transferLimits,
 } from "./file_transfer.js";
-import { explainSilence, kMaxPhoneSeconds, phoneFacts, refusalFields } from "./phone_status.js";
+import { explainNoAnswer, kMaxPhoneSeconds, phoneFacts, refusalFields } from "./phone_status.js";
 import type {
   HitlAttachment,
   ListToolsResultFrame,
@@ -266,20 +266,29 @@ function picturesIn(attachments: unknown): Picture[] {
     .map((a) => ({ type: "image", data: a.data, mimeType: a.media_type }));
 }
 
-/** Save the pictures in a reply as files too. The reply goes out even if that fails. */
-async function savePictures(tool: string, pictures: Picture[]): Promise<Record<string, unknown>> {
-  if (pictures.length === 0) return {};
+const kScreenshotTool = "capture_app_screen";
+
+/**
+ * Save a screenshot of the app as a file too. Only that tool's picture: others,
+ * such as a web page, a photo or a stored file, stay in the reply alone. The
+ * reply goes out even if saving fails.
+ */
+async function saveScreenshot(tool: string, pictures: Picture[]): Promise<Record<string, unknown>> {
+  if (tool !== kScreenshotTool || pictures.length === 0) return {};
   const saved: Array<{ path: string; media_type: string; size_bytes: number }> = [];
   try {
-    for (const { data, mimeType } of pictures) {
+    // The app sends one. More than the inbox keeps would push each other out.
+    for (const { data, mimeType } of pictures.slice(0, pictureLimits.count)) {
       const bytes = Buffer.from(data, "base64");
       const kind = /^image\/([a-z0-9]+)/i.exec(mimeType)?.[1]?.toLowerCase() ?? "img";
-      const path = await saveToInbox(`${tool}.${kind === "jpeg" ? "jpg" : kind}`, bytes);
+      const path = await savePicture(`${tool}.${kind === "jpeg" ? "jpg" : kind}`, bytes);
       saved.push({ path, media_type: mimeType, size_bytes: bytes.length });
     }
     return {
       saved_files: saved,
-      saved_files_note: `Deleted after ${kInboxKeepDays} days. Copy them elsewhere to keep them.`,
+      saved_files_note:
+        `Deleted after ${kInboxKeepDays} days, or sooner once there are more than ${pictureLimits.count} screenshots ` +
+        `or ${pictureLimits.bytes / (1024 * 1024)} MB of them. Copy what you want to keep.`,
     };
   } catch (err) {
     process.stderr.write(
@@ -291,6 +300,8 @@ async function savePictures(tool: string, pictures: Picture[]): Promise<Record<s
         `Not every picture could be saved as a file in ${fileInboxDir()}. ` +
         "Check that it is a normal folder and the disk is not full. The pictures are still in this reply.",
     };
+  } finally {
+    await tidyFileInbox().catch(() => {});
   }
 }
 
@@ -739,7 +750,7 @@ export function getHitlToolDefinitions(mode: HitlToolsMode) {
         "phone; the call returns with approval = 'auto' | 'user_approved' | " +
         "'user_denied' | 'timeout'. Free-tier tools run silently. " +
         "The default timeout is 90 seconds. Long renders need more than 60 seconds to return a run ID. " +
-        "Pictures in the answer, such as a screenshot, are also saved on this computer: see `saved_files` for the paths. " +
+        "The screenshot from capture_app_screen is also saved on this computer: see `saved_files` for the path. " +
         "Use list_phone_tools() for the live catalog.",
       inputSchema: {
         type: "object",
@@ -1614,7 +1625,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `list_phone_tools failed: ${err instanceof Error ? err.message : err}. ${explainSilence(unicastResult.phone)}`,
+              text: explainNoAnswer("list_phone_tools", err instanceof Error ? err.message : String(err), unicastResult.phone),
             },
           ],
         };
@@ -1956,7 +1967,7 @@ export function registerHitlTools(
                   approval: result.approval ?? null,
                   attachment_count: attachmentCount,
                   attachment_bytes: attachmentBytes,
-                  ...(await savePictures(name, pictures)),
+                  ...(await saveScreenshot(name, pictures)),
                 },
                 null,
                 2,
@@ -1994,7 +2005,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `call_phone_tool failed: ${msg}. ${explainSilence(unicastResult.phone)}`,
+              text: explainNoAnswer("call_phone_tool", msg, unicastResult.phone),
             },
           ],
         };
@@ -2393,7 +2404,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `push_file failed: ${msg}. ${explainSilence(unicastResult.phone)}`,
+              text: explainNoAnswer("push_file", msg, unicastResult.phone),
             },
           ],
         };
@@ -2918,7 +2929,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `${toolName} failed: ${msg}. ${explainSilence(unicastResult.phone)}`,
+              text: explainNoAnswer(toolName, msg, unicastResult.phone),
             },
           ],
         };

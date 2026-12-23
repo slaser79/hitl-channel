@@ -1,14 +1,15 @@
-// A picture in a phone's answer, such as a screenshot, is also saved as a file in the private inbox.
+// The picture from `capture_app_screen` is also saved as a file in the private inbox. No other picture is.
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { fileInboxDir } from "../file_links.js";
+import { fileInboxDir, pictureLimits } from "../file_links.js";
 import { FakePhone, parseResult, randomBytes, sameBytes, startHarness, type Harness } from "./fake_phone.js";
 
 const picture = (bytes: Uint8Array, media_type = "image/png") => ({
   type: "image", media_type, data: Buffer.from(bytes).toString("base64"), fileName: "screen.png",
 });
 
+const defaults = { ...pictureLimits };
 let h: Harness;
 let phone: FakePhone;
 
@@ -17,14 +18,16 @@ beforeEach(async () => {
   phone = await FakePhone.connect(h.port);
 });
 afterEach(async () => {
+  Object.assign(pictureLimits, defaults);
   await phone.close();
   h.stop();
 });
 
-const capture = (attachments?: unknown[], name = "capture_app_screen") => {
-  phone.overrides.set(name, () => ({ success: true, output: "Captured.", data: { screen: "home" }, ...(attachments ? { attachments } : {}) }));
+const callFor = (name: string, attachments?: unknown[], approval = "user_approved") => {
+  phone.overrides.set(name, () => ({ success: true, output: "Captured.", data: { screen: "home" }, approval, ...(attachments ? { attachments } : {}) }));
   return h.callTool("call_phone_tool", { name });
 };
+const capture = (attachments?: unknown[]) => callFor("capture_app_screen", attachments);
 
 describe("a returned screenshot", () => {
   const bytes = randomBytes(50_000);
@@ -69,8 +72,8 @@ describe("a returned screenshot", () => {
     expect(readdirSync(fileInboxDir())).not.toContain("pull-old");
   });
 
-  it("stays inside the inbox whatever the names say", async () => {
-    const { path } = parseResult(await capture([{ ...picture(bytes, "image/../../x"), fileName: "../../x" }], "../../evil")).saved_files[0];
+  it("stays inside the inbox whatever the phone calls it", async () => {
+    const { path } = parseResult(await capture([{ ...picture(bytes, "image/../../x"), fileName: "../../x" }])).saved_files[0];
     expect(dirname(dirname(path))).toBe(fileInboxDir());
   });
 
@@ -85,6 +88,68 @@ describe("a returned screenshot", () => {
     expect(parseResult(result).saved_files_note).toContain("still in this reply");
     expect(result.content[1].data).toBe(picture(bytes).data);
     expect(readdirSync(elsewhere)).toEqual([]);
+  });
+});
+
+describe("a picture from any other tool", () => {
+  it.each([
+    ["browser_screenshot", "auto"],
+    ["read_file", "auto"],
+    ["take_photo", "user_approved"],
+  ])("%s (%s) is in the reply and nowhere on this computer", async (name, approval) => {
+    const bytes = randomBytes(1000);
+    const result = await callFor(name, [picture(bytes)], approval);
+    expect(Object.keys(parseResult(result))).toEqual(["success", "output", "data", "approval", "attachment_count", "attachment_bytes"]);
+    expect(result.content[1]).toEqual({ type: "image", mimeType: "image/png", data: picture(bytes).data });
+    expect(existsSync(fileInboxDir()) ? readdirSync(fileInboxDir()) : []).toEqual([]);
+  });
+});
+
+describe("the limit on saved screenshots", () => {
+  const saveOne = async (size: number, seed: number): Promise<string> => {
+    const { path } = parseResult(await capture([picture(randomBytes(size, seed))])).saved_files[0];
+    await Bun.sleep(5); // So that each is newer than the one before.
+    return path;
+  };
+  const kept = (paths: string[]) => paths.map((p) => existsSync(p));
+
+  it("by number: the oldest goes first", async () => {
+    pictureLimits.count = 3;
+    const paths: string[] = [];
+    for (let i = 1; i <= 5; i++) paths.push(await saveOne(10, i));
+    expect(kept(paths)).toEqual([false, false, true, true, true]);
+  });
+
+  it("by total size: the oldest go first, and the new one stays", async () => {
+    pictureLimits.bytes = 1000;
+    const paths = [await saveOne(400, 1), await saveOne(400, 2), await saveOne(400, 3)];
+    expect(kept(paths)).toEqual([false, true, true]);
+    paths.push(await saveOne(900, 4));
+    expect(kept(paths)).toEqual([false, false, false, true]);
+  });
+
+  it("leaves pulled files, unfinished ones and everything else alone", async () => {
+    pictureLimits.count = 1;
+    const put = (folder: string, file: string) => {
+      mkdirSync(join(fileInboxDir(), folder), { recursive: true });
+      writeFileSync(join(fileInboxDir(), folder, file), "x");
+      const t = Date.now() / 1000 - 600;
+      utimesSync(join(fileInboxDir(), folder), t, t);
+    };
+    put("pull-clip", "clip.mp4");
+    put("screenshot-running", ".part");
+    put("mine", "keep.png");
+    const paths = [await saveOne(10, 1), await saveOne(10, 2)];
+    expect(kept(paths)).toEqual([false, true]);
+    expect(readdirSync(fileInboxDir())).toEqual(expect.arrayContaining(["pull-clip", "screenshot-running", "mine"]));
+  });
+
+  it("holds for one answer with very many pictures, and every path in it exists", async () => {
+    pictureLimits.count = 3;
+    const out = parseResult(await capture(Array.from({ length: 50 }, (_, i) => picture(randomBytes(10, i + 1)))));
+    expect(out.attachment_count).toBe(50);
+    expect(kept(out.saved_files.map((f: any) => f.path))).toEqual([true, true, true]);
+    expect(out.saved_files_note).toContain("3");
   });
 });
 

@@ -27,13 +27,14 @@ function getCallHandler() {
     });
 }
 
-function createMockSocket(tokenHash: string, lastSeenMs: number): HitlWebSocket & { sent: string[] } {
+function createMockSocket(tokenHash: string, lastUsedMs: number): HitlWebSocket & { sent: string[] } {
   const sent: string[] = [];
   return {
     data: {
       tokenHash,
-      connectedAt: new Date(lastSeenMs - 10000).toISOString(),
-      lastSeen: new Date(lastSeenMs).toISOString(),
+      connectedAt: new Date(lastUsedMs - 10000).toISOString(),
+      lastSeen: new Date(lastUsedMs).toISOString(),
+      lastInteractionAt: new Date(lastUsedMs).toISOString(),
     },
     readyState: 1,
     send(data: string) {
@@ -334,7 +335,7 @@ describe("Multi-device routing and arbitration (Issue #40)", () => {
       clientA.sent.push(data);
       // Simulate another device becoming most-active and the target replying
       // synchronously during send.
-      clientB.data!.lastSeen = new Date(Date.now() + 1000).toISOString();
+      clientB.data!.lastInteractionAt = new Date(Date.now() + 1000).toISOString();
       expect(correlator.getTargetDevice(requestId)).toBe("hash-device-A");
       correlator.resolve(requestId, { success: true }, "hash-device-A");
       return 1;

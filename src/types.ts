@@ -81,7 +81,10 @@ export interface HitlWebSocketData {
   tokenHash?: string;
   deviceKey?: string;
   connectedAt?: string;
+  /** Set when the phone's earlier connection was still open: since when that phone is connected. */
+  phoneConnectedAt?: string;
   lastSeen?: string;
+  /** When somebody last wrote from or tapped on this phone, also before it reconnected. */
   lastInteractionAt?: string;
   proto?: number;
   features?: Set<string>;

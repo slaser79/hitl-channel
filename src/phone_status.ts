@@ -111,19 +111,31 @@ export function explainSilence(ws: HitlWebSocket): string {
   if (open.length === 0) {
     return (
       `${nameOf(ws)} never answered and has disconnected. ${heard ? `${heard}. ` : ""}` +
-      `It connects again once the HITL app is open on it; list_devices shows which phones are connected now. ${mayHaveRun}`
+      `${mayHaveRun} It connects again once the HITL app is open on it; list_devices shows which phones are connected now.`
     );
   }
   if (!open.includes(ws)) {
     return (
       `${nameOf(ws)} never answered. It lost its connection during the call and has connected again, so the answer may be lost. ` +
-      `${heard ? `${heard}. ` : ""}Try again. ${mayHaveRun}`
+      `${heard ? `${heard}. ` : ""}${mayHaveRun}`
     );
   }
   return (
     `${nameOf(ws)} never answered. ${heard ? `${heard} and is` : "It is"} still connected. ` +
-    `Try again once; if it stays silent, the HITL app needs to be opened on that phone, or pass \`device\` to use another one from list_devices. ${mayHaveRun}`
+    `${mayHaveRun} If it stays silent, the HITL app needs to be opened on that phone, or pass \`device\` to use another one from list_devices.`
   );
+}
+
+/**
+ * The whole message for a call that got no answer. That is not a failure: a
+ * clip, for one, may still be rendering.
+ */
+export function explainNoAnswer(tool: string, reason: string, ws: HitlWebSocket): string {
+  const stillRunning =
+    tool === "call_phone_tool"
+      ? " Long work, such as rendering a clip, may still be running on the phone. call_phone_tool('list_files') shows which files are there now; a listed file may still be unfinished."
+      : "";
+  return `${tool} got no answer, so its outcome is unknown: ${reason}. ${explainSilence(ws)}${stillRunning}`;
 }
 
 /**
