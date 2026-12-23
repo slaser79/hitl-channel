@@ -130,6 +130,25 @@ describe("one-time file links", () => {
     await link.close();
   });
 
+  it("accepts an upload that gives no size up front, but only if it is complete", async () => {
+    const bytes = randomBytes(1000);
+    const chunked = (body: Uint8Array) =>
+      new ReadableStream<Uint8Array>({
+        async start(c) {
+          c.enqueue(body.subarray(0, 400));
+          await Bun.sleep(20);
+          c.enqueue(body.subarray(400));
+          c.close();
+        },
+      });
+    const link = openReceiveLink({ name: "a.bin", size: 1000 });
+    expect((await fetch(url(link), { method: "PUT", body: chunked(bytes.subarray(0, 900)) })).status).toBe(400);
+    expect(filesUnder(fileInboxDir())).toEqual([]);
+    expect((await fetch(url(link), { method: "PUT", body: chunked(bytes) })).status).toBe(200);
+    expect(sameBytes(readFileSync(link.received!.path), bytes)).toBe(true);
+    await link.close();
+  });
+
   it("closing a link stops an upload in progress and leaves nothing", async () => {
     const link = openReceiveLink({ name: "a.bin", size: 2 * MB });
     const up = await rawUpload(url(link), 2 * MB);

@@ -27,6 +27,7 @@ import {
 import { kMaxTransferBytes } from "./file_links.js";
 import {
   isSecretPath,
+  isSkillsPath,
   mayLeaveThisComputer,
   PULL_FILE_TOOL,
   pullFile,
@@ -2058,7 +2059,7 @@ export function registerHitlTools(
       }
 
       // Verify it is a file and meets size constraints
-      const isSkill = /^[/\\]*skills[/\\]/.test(dest);
+      const isSkill = isSkillsPath(dest);
       let size: number;
       try {
         const st = await stat(realAbsolute);

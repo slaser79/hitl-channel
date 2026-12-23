@@ -177,7 +177,7 @@ export class ReceiveLink extends FileLink {
       this.problem = "empty_upload";
       return refuse(400, "empty_upload");
     }
-    if (Number(declared) !== this.size) {
+    if (declared !== null && Number(declared) !== this.size) {
       this.problem = "size_mismatch";
       return refuse(409, "size_mismatch");
     }

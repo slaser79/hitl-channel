@@ -5,7 +5,7 @@
  * `http_request` with `body_file`. The app needs no change, and it still asks
  * the user before either tool runs.
  */
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, posix, relative, sep } from "node:path";
 import { appendAudit, sha256Hex, stableStringify, type AuditEvent } from "./audit.js";
 import { getChannelHome } from "./channel_home.js";
@@ -164,7 +164,8 @@ function pathInside(folder: string, path: string): string | null {
  * This channel's own state holds keys, but files pulled from the phone may go back.
  */
 export function mayLeaveThisComputer(path: string): boolean {
-  const pulled = pathInside(fileInboxDir(), path);
+  // An inbox that is itself a link could point at a folder of keys.
+  const pulled = lstatSync(fileInboxDir(), { throwIfNoEntry: false })?.isDirectory() && pathInside(fileInboxDir(), path);
   if (pulled) return !isSecretPath(`/${pulled}`);
   return pathInside(getChannelHome(), path) === null && !isSecretPath(path);
 }
@@ -189,6 +190,7 @@ async function callPhone(
 ): Promise<PhoneOutcome> {
   if (context.signal?.aborted) return { failure: "cancelled", minutes: 0 };
   const { instanceId } = await getIdentity();
+  if (context.signal?.aborted) return { failure: "cancelled", minutes: 0 };
   const requestId = crypto.randomUUID();
   const startedAt = Date.now();
   const sent = unicastCorrelatedFrame<ToolCallResultFrame>(
@@ -446,13 +448,18 @@ function readPhonePath(raw: unknown): string | null {
   return posix.normalize(path);
 }
 
+/** Whether a phone path is under `skills/`, however it is written. */
+export function isSkillsPath(path: string): boolean {
+  return /^\/*skills\//i.test(posix.normalize(path.replace(/\\/g, "/")));
+}
+
 /** Bring one file back with the app's `http_request` and `body_file`. */
 export async function pullFile(rawPath: unknown, context: FileToolContext) {
   const path = readPhonePath(rawPath);
   if (!path) {
     return fail("invalid_path", "pull_file needs `path`: one file in the phone's app storage, such as 'image_studio/clip.mp4', without '..'.");
   }
-  if (/^\/*(linked:|skills\/)/i.test(path)) {
+  if (/^\/*linked:/i.test(path) || isSkillsPath(path)) {
     return fail("invalid_path", "pull_file reads the phone's own app storage only, not linked folders or skills. Use call_phone_tool('read_file') for those.");
   }
   const route = findRoute(context.targetDevice);

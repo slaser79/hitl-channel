@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileInboxDir } from "../file_links.js";
+import * as identity from "../identity.js";
 import { isSecretPath, transferLimits } from "../file_transfer.js";
 import { hashToken } from "../allowlist.js";
 import { clients, correlator } from "../http_bridge.js";
@@ -89,6 +90,24 @@ describe("push_file with binary files", () => {
     const result = await push({ local_path: local("logo.png", randomBytes(100)), dest: "skills/a/logo.png" });
     expect(result.isError).toBe(true);
     expect(text(result)).toContain("text");
+    expect(phone.calls).toEqual([]);
+  });
+
+  it.each(["./skills/a/logo.png", "SKILLS/a/logo.png", "foo/../skills/a/logo.png", "\\skills\\a\\logo.png"])(
+    "applies the skill limits to %s too", async (dest) => {
+      const binary = await push({ local_path: local("logo.png", randomBytes(100)), dest });
+      expect(binary.isError).toBe(true);
+      const big = await push({ local_path: local("big.md", "x".repeat(5 * MB + 1)), dest });
+      expect(text(big)).toContain("exceeds limit of 5 MB");
+      expect(phone.calls).toEqual([]);
+    });
+
+  it.skipIf(process.platform === "win32")("does not trust an inbox that is a link to a key folder", async () => {
+    local(".ssh/config", randomBytes(100));
+    mkdirSync(dirname(fileInboxDir()), { recursive: true });
+    symlinkSync(join(process.env.HOME!, ".ssh"), fileInboxDir());
+    const result = await push({ local_path: join(fileInboxDir(), "config"), dest: "x" });
+    expect(text(result)).toContain("keys or secrets");
     expect(phone.calls).toEqual([]);
   });
 
@@ -254,6 +273,25 @@ describe("pull_file", () => {
     expect(parseResult(await pending).error).toBe("cancelled");
     const { url } = phone.cards[0]!.arguments;
     expect((await fetch(url, { method: "PUT", body: Buffer.from(randomBytes(1000)) })).status).toBe(404);
+  });
+
+  it("a call cancelled while it is being prepared never reaches the phone", async () => {
+    phone.files.set("a.mp4", randomBytes(1000));
+    const real = identity.getIdentity;
+    const abort = new AbortController();
+    let lookups = 0;
+    const spy = spyOn(identity, "getIdentity").mockImplementation(async () => {
+      // 1 is for list_files, 2 for the request that shows the card.
+      if (++lookups === 2) abort.abort();
+      return real();
+    });
+    try {
+      expect(parseResult(await pull("a.mp4", abort.signal)).error).toBe("cancelled");
+      expect(lookups).toBe(2);
+      expect(phone.cards).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   describe("plain errors", () => {
