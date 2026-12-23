@@ -53,14 +53,16 @@ async function slowLink(serverPort: number) {
   const server = net.createServer((phone) => {
     const upstream = net.connect(serverPort, "127.0.0.1");
     upstreams.add(upstream);
+    let handshake = "";
     let handshakeDone = false;
     phone.on("data", (d) => upstream.write(d));
     upstream.on("data", (d) => {
       phone.write(d);
-      // Let the WebSocket handshake through, then stop reading.
+      // Let the whole WebSocket handshake through, up to its blank line, then stop reading.
       if (!handshakeDone) {
-        handshakeDone = true;
-        if (held) upstream.pause();
+        handshake += d.toString("latin1");
+        handshakeDone = handshake.includes("\r\n\r\n");
+        if (handshakeDone && held) upstream.pause();
       }
     });
     phone.on("close", () => upstream.destroy());
@@ -126,6 +128,37 @@ const answer = (output: unknown) => (f: Frame, ws: WebSocket) => {
     }),
   );
 };
+
+describe("the slow link itself", () => {
+  it("lets the whole handshake through, even when it comes in pieces, and holds back the rest", async () => {
+    // Bun's server sometimes sends its handshake like this.
+    const pieces = ["HTTP/1.1 101 Switching Protocols\r\nUpgrade: web", "socket\r\n\r", "\n", "frames"];
+    const server = net.createServer(async (socket) => {
+      socket.on("error", () => {});
+      socket.setNoDelay(true);
+      for (const piece of pieces) {
+        socket.write(piece);
+        await Bun.sleep(30);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    cleanups.push(() => server.close());
+    const link = await slowLink((server.address() as net.AddressInfo).port);
+    let got = "";
+    const phone = net.connect(link.port, "127.0.0.1");
+    phone.on("data", (d) => (got += d.toString("latin1")));
+    phone.on("error", () => {});
+    cleanups.push(() => phone.destroy());
+
+    const handshake = pieces.slice(0, 3).join("");
+    await waitFor(() => got.length >= handshake.length, 1000);
+    await Bun.sleep(100);
+    expect(got).toBe(handshake);
+    link.release();
+    await waitFor(() => got.length > handshake.length, 1000);
+    expect(got).toBe(pieces.join(""));
+  }, 10_000);
+});
 
 describe("large messages to a phone on a slow link", () => {
   it("a large call that is still on its way is not reported as failed, and runs once", async () => {
