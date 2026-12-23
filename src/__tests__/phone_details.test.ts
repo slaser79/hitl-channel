@@ -133,48 +133,195 @@ describe("an old app", () => {
   });
 });
 
-describe("the default phone while nobody has written or tapped", () => {
-  const reached = async (phones: FakePhone[]) => {
-    const before = phones.map((p) => p.calls.length);
-    await h.callTool("call_phone_tool", { name: "view_semantic_snapshot" });
-    return phones.findIndex((p, i) => p.calls.length > before[i]!);
-  };
-  async function phones(...tokens: string[]) {
-    const all: FakePhone[] = [];
-    for (const token of tokens) {
-      const phone = await phoneNamed(token);
-      phone.overrides.set("view_semantic_snapshot", () => ({ success: true, output: "x", approval: "auto" }));
-      all.push(phone);
-      await Bun.sleep(5); // Connected at different times.
-    }
-    return all;
+/** Phones by name, and which of them gets the calls that name no phone. */
+class Phones {
+  readonly all = new Map<string, FakePhone>();
+
+  static async connect(...names: string[]): Promise<Phones> {
+    const phones = new Phones();
+    for (const name of names) await phones.connect(name);
+    return phones;
   }
 
-  it("stays the same one, whichever phone was heard from last", async () => {
-    const all = await phones("a", "b", "c", "d");
-    const went: number[] = [];
-    for (let i = 0; i < 8; i++) {
-      all[i % 4]!.send({ type: "heartbeat" });
+  async connect(name: string): Promise<void> {
+    const phone = await phoneNamed(name);
+    phone.overrides.set("view_semantic_snapshot", () => ({ success: true, output: "x", approval: "auto" }));
+    phone.overrides.set("tap", () => ({ success: true, output: "x", approval: "user_approved" }));
+    this.all.set(name, phone);
+    await Bun.sleep(5); // So that no two connect at the same moment.
+  }
+
+  async drop(name: string): Promise<void> {
+    const phone = this.all.get(name)!;
+    await phone.close();
+    open = open.filter((p) => p !== phone);
+    this.all.delete(name);
+  }
+
+  async reconnect(name: string): Promise<void> {
+    await this.drop(name);
+    await this.connect(name);
+  }
+
+  async write(name: string): Promise<void> {
+    const before = Date.now();
+    this.all.get(name)!.send({ type: "user_message", message: "hello" });
+    await until(() => [...clients].some(
+      (c) => c.data?.tokenHash === hashToken(name) && Date.parse(c.data.lastInteractionAt ?? "") >= before,
+    ));
+    await Bun.sleep(5);
+  }
+
+  /** Where the next calls go, one per phone, each after a heartbeat from another phone. */
+  async next(): Promise<string> {
+    const went = new Set<string>();
+    for (const phone of [...this.all.values()]) {
+      phone.send({ type: "heartbeat" });
       await Bun.sleep(8);
-      went.push(await reached(all));
+      const count = (p: FakePhone) => p.calls.filter((c) => c.name === "view_semantic_snapshot").length;
+      const before = new Map([...this.all].map(([name, p]) => [name, count(p)]));
+      await h.callTool("call_phone_tool", { name: "view_semantic_snapshot" });
+      for (const [name, p] of this.all) if (count(p) > before.get(name)!) went.add(name);
     }
-    expect(went).toEqual(Array(8).fill(3)); // The one that connected last.
+    return [...went].join(" then ");
+  }
+}
+
+describe("the default phone while nobody has written or tapped", () => {
+  it("is the first one, whichever was heard from last, and a new one does not take over", async () => {
+    const phones = await Phones.connect("a", "b", "c", "d");
+    expect(await phones.next()).toBe("a");
+    await phones.connect("e");
+    expect(await phones.next()).toBe("a");
+    await phones.reconnect("c");
+    expect(await phones.next()).toBe("a");
   });
 
-  it("is the phone the person was using, once that has reconnected", async () => {
-    const all = await phones("a", "b", "c");
-    all[0]!.send({ type: "user_message", message: "hello from A" });
-    await until(() => [...clients].some((c) => c.data?.lastInteractionAt));
-    await all[0]!.close();
-    open = open.filter((p) => p !== all[0]);
-    [all[0]] = await phones("a") as [FakePhone];
-    const went: number[] = [];
-    for (const i of [1, 2, 1, 2]) {
-      all[i]!.send({ type: "heartbeat" });
-      await Bun.sleep(8);
-      went.push(await reached(all));
+  it("moves only when the first one drops, and then stays", async () => {
+    const phones = await Phones.connect("a", "b", "c");
+    await phones.drop("a");
+    expect(await phones.next()).toBe("b");
+    await phones.connect("a");
+    expect(await phones.next()).toBe("b");
+  });
+
+  it("is the first one back after a restart", async () => {
+    const before = await Phones.connect("a", "b", "c", "d");
+    await before.write("a");
+    for (const name of ["a", "b", "c", "d"]) await before.drop(name);
+    h.stop();
+    h = startHarness();
+    const phones = new Phones();
+    const went: string[] = [];
+    for (const name of ["d", "b", "a", "c"]) {
+      await phones.connect(name);
+      went.push(await phones.next());
     }
-    expect(went).toEqual([0, 0, 0, 0]);
+    expect(went).toEqual(["d", "d", "d", "d"]);
+  });
+
+  it("keeps its place when its new connection opens before the old one closes", async () => {
+    const phones = await Phones.connect("a", "b");
+    const old = phones.all.get("a")!;
+    await phones.connect("a");
+    // The new connection gets the calls: the old one may be dead already.
+    expect(await phones.next()).toBe("a");
+    await old.close();
+    open = open.filter((p) => p !== old);
+    expect(await phones.next()).toBe("a");
+  });
+});
+
+describe("the default phone after it was used", () => {
+  it("stays the default through its own reconnect and through another phone's", async () => {
+    const phones = await Phones.connect("pc1", "pc2", "iphone");
+    await phones.write("iphone");
+    expect(await phones.next()).toBe("iphone");
+    await phones.drop("iphone");
+    expect(await phones.next()).toBe("pc1");
+    await phones.connect("iphone");
+    expect(await phones.next()).toBe("iphone");
+    await phones.reconnect("pc2");
+    expect(await phones.next()).toBe("iphone");
+  });
+
+  it("does not lose out to a phone that was used earlier", async () => {
+    const phones = await Phones.connect("pc1", "pc2", "iphone");
+    await phones.write("pc2");
+    await phones.write("iphone");
+    await phones.reconnect("iphone");
+    expect(await phones.next()).toBe("iphone");
+    await phones.reconnect("pc2");
+    expect(await phones.next()).toBe("iphone");
+    // While it is away, the one used before it is next.
+    await phones.drop("iphone");
+    expect(await phones.next()).toBe("pc2");
+  });
+
+  it("remembers a tap the same way", async () => {
+    const phones = await Phones.connect("a", "b", "c");
+    await h.callTool("call_phone_tool", { name: "tap", device: hashToken("b") });
+    await phones.reconnect("b");
+    await phones.reconnect("c");
+    expect(await phones.next()).toBe("b");
+    expect((await entry("b")).last_interaction_at).toEqual(expect.any(String));
+    expect((await entry("c")).last_interaction_at).toBeNull();
+  });
+
+  it("remembers a message sent over HTTP while the phone was not connected", async () => {
+    const phones = await Phones.connect("a", "b");
+    await phones.drop("b");
+    const sent = await fetch(`http://127.0.0.1:${h.port}/`, {
+      method: "POST",
+      headers: { authorization: "Bearer b", "content-type": "application/json" },
+      body: JSON.stringify({ message: "hello" }),
+    });
+    expect(sent.status).toBe(200);
+    await phones.connect("b");
+    expect(await phones.next()).toBe("b");
+  });
+
+  it("is not taken over by a phone whose app reports its voice mode by itself", async () => {
+    const phones = await Phones.connect("a", "b");
+    await phones.write("a");
+    await phones.reconnect("b");
+    // Sent on every reconnect while a voice chat is open, and again when that ends by itself.
+    for (const enabled of [true, false]) phones.all.get("b")!.send({ type: "session_voice_mode", enabled });
+    await Bun.sleep(20);
+    expect(await phones.next()).toBe("a");
+  });
+
+  it("does not mix up phones that share the old API key", async () => {
+    process.env.HITL_CHANNEL_API_KEY = "shared-key";
+    const sockets: WebSocket[] = [];
+    try {
+      const got = [0, 0];
+      const connect = async (i: number) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${h.port}/ws?token=shared-key`);
+        sockets.push(ws);
+        ws.onmessage = (e) => {
+          const frame = JSON.parse(String(e.data));
+          if (frame.type !== "tool_call_request") return;
+          got[i]!++;
+          ws.send(JSON.stringify({ type: "tool_call_result", request_id: frame.request_id, success: true, approval: "auto" }));
+        };
+        await until(() => clients.size === sockets.length);
+        await Bun.sleep(5);
+        return ws;
+      };
+      const first = await connect(0);
+      await connect(1);
+      first.send(JSON.stringify({ type: "user_message", message: "hello" }));
+      await until(() => [...clients].some((c) => c.data?.lastInteractionAt));
+      await h.callTool("call_phone_tool", { name: "x" });
+      await connect(1);
+      await h.callTool("call_phone_tool", { name: "x" });
+      expect(got).toEqual([2, 0]);
+    } finally {
+      delete process.env.HITL_CHANNEL_API_KEY;
+      for (const ws of sockets) ws.close();
+      await until(() => clients.size === 0);
+    }
   });
 });
 

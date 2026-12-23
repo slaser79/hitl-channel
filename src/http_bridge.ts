@@ -80,26 +80,58 @@ function parseTimestampMs(iso?: string): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function compareClientsByActivityDesc(a: HitlWebSocket, b: HitlWebSocket): number {
-  const interA = parseTimestampMs(a.data?.lastInteractionAt);
-  const interB = parseTimestampMs(b.data?.lastInteractionAt);
-  if (interA !== interB) {
-    return interB - interA;
-  }
-  return parseTimestampMs(b.data?.connectedAt) - parseTimestampMs(a.data?.connectedAt);
+/**
+ * When somebody last wrote from or tapped on each phone, by phone id. The app closes its
+ * connection whenever it goes to the background, so this has to outlive the connection.
+ * Kept for as long as the channel runs.
+ */
+const lastUseByPhone = new Map<string, string>();
+
+/** Nothing for the old shared API key: several phones can use that one. */
+function phoneIdOf(ws: HitlWebSocket): string | undefined {
+  return ws.data?.deviceKey === LEGACY_API_KEY_DEVICE ? undefined : ws.data?.tokenHash;
+}
+
+function notePhoneUse(ws: HitlWebSocket, nowIso: string): void {
+  if (ws.data) ws.data.lastInteractionAt = nowIso;
+  const id = phoneIdOf(ws);
+  if (id) lastUseByPhone.set(id, nowIso);
+}
+
+/** Give a new connection what is known about its phone: its last use, and its place in line. */
+function recognisePhone(ws: HitlWebSocket): void {
+  const id = phoneIdOf(ws);
+  if (!id || !ws.data) return;
+  ws.data.lastInteractionAt ??= lastUseByPhone.get(id);
+  const earlier = Array.from(clients).find(
+    (other) => other !== ws && other.readyState === 1 && phoneIdOf(other) === id,
+  );
+  ws.data.phoneConnectedAt = earlier?.data?.phoneConnectedAt ?? earlier?.data?.connectedAt;
+}
+
+function compareClients(a: HitlWebSocket, b: HitlWebSocket): number {
+  const phoneSince = (ws: HitlWebSocket) =>
+    parseTimestampMs(ws.data?.phoneConnectedAt ?? ws.data?.connectedAt);
+  return (
+    parseTimestampMs(b.data?.lastInteractionAt) - parseTimestampMs(a.data?.lastInteractionAt) ||
+    phoneSince(a) - phoneSince(b) ||
+    // Two connections of one phone: the older may be dead already.
+    parseTimestampMs(b.data?.connectedAt) - parseTimestampMs(a.data?.connectedAt)
+  );
 }
 
 /**
- * Find the most-recently-active connected client, or target a specific device by tokenHash.
- * Genuine human interaction (`lastInteractionAt`) comes first. When nobody has interacted,
- * the phone that connected last is used. Not `lastSeen`: every heartbeat moves that, so
- * calls in a row would go to different phones.
+ * The connection that gets calls naming no phone, or the one of a phone given by tokenHash.
+ *
+ * That is the phone somebody last wrote from or tapped on (`lastInteractionAt`). While it is
+ * away, the one used before it. When none was ever used, the one connected longest, so a
+ * phone that merely connects never takes over. Heartbeats (`lastSeen`) do not count.
  */
 export function getMostRecentlyActiveClient(targetDevice?: string): HitlWebSocket | undefined {
   const openClients = Array.from(clients).filter((ws) => ws.readyState === 1);
   if (openClients.length === 0) return undefined;
 
-  openClients.sort(compareClientsByActivityDesc);
+  openClients.sort(compareClients);
 
   if (targetDevice) {
     const exact = openClients.find((ws) => ws.data?.tokenHash === targetDevice);
@@ -124,7 +156,7 @@ export function getMostRecentlyActiveClient(targetDevice?: string): HitlWebSocke
 
 /**
  * Unicast a JSON request-shaped (Class B) frame to a single targeted client.
- * If `targetDevice` is omitted, targets the most-recently-active connected client.
+ * If `targetDevice` is omitted, see `getMostRecentlyActiveClient` for which phone gets it.
  */
 export function unicastFrame(frame: Record<string, unknown>, targetDevice?: string): UnicastResult {
   const client = getMostRecentlyActiveClient(targetDevice);
@@ -932,6 +964,7 @@ const INTERACTIVE_CONTROL_FRAMES = new Set([
 ]);
 
 function touchClientInteraction(tokenHash: string, nowIso: string): void {
+  lastUseByPhone.set(tokenHash, nowIso);
   for (const ws of Array.from(clients)) {
     if (ws.readyState === 1 && ws.data?.tokenHash === tokenHash) {
       ws.data.lastSeen = nowIso;
@@ -1265,6 +1298,7 @@ export function startHttpBridge(
   target: Server | InboundHandlers,
   opts?: HttpBridgeOptions,
 ) {
+  lastUseByPhone.clear();
   // Configure durable outbox persistence when an instanceId is provided
   // (daemon/server), or reset cleanly in-memory for isolated bridge tests.
   if (opts?.replyOutboxInstanceId) {
@@ -1957,6 +1991,7 @@ export function startHttpBridge(
         const nowIso = new Date().toISOString();
         if (!typedWs.data.connectedAt) typedWs.data.connectedAt = nowIso;
         typedWs.data.lastSeen = nowIso;
+        recognisePhone(typedWs);
         const deviceKey = getClientDeviceKey(typedWs);
         if (deviceKey) {
           replyBuffer.touchDevice(deviceKey);
@@ -2085,7 +2120,7 @@ export function startHttpBridge(
             frameType === "p2p_resolve_approval"
           ) {
             if (INTERACTIVE_CONTROL_FRAMES.has(frameType)) {
-              typedWs.data.lastInteractionAt = nowIso;
+              notePhoneUse(typedWs, nowIso);
             }
             const requestId = optionalString(data.request_id);
             const sendP2pFrame = (payload: Record<string, unknown>) => {
@@ -2260,7 +2295,7 @@ export function startHttpBridge(
                   : undefined;
             const effectiveDeviceKey = deviceKey ?? senderDeviceId;
             setVoiceModeState(effectiveDeviceKey, enabled, rawSessionId);
-            typedWs.data.lastInteractionAt = nowIso;
+            // Not counted as use: the app also sends this by itself when it reconnects.
             return;
           }
           if (
@@ -2276,7 +2311,7 @@ export function startHttpBridge(
             frameType === "phone_run_wake"
           ) {
             if (INTERACTIVE_CONTROL_FRAMES.has(frameType)) {
-              typedWs.data.lastInteractionAt = nowIso;
+              notePhoneUse(typedWs, nowIso);
             }
             if (handlers.onControlFrame) {
               void Promise.resolve(handlers.onControlFrame(typedWs, data)).catch((err) => {
@@ -2393,7 +2428,7 @@ export function startHttpBridge(
                 data.approval !== "auto" &&
                 data.approval !== "timeout")
             ) {
-              typedWs.data.lastInteractionAt = nowIso;
+              notePhoneUse(typedWs, nowIso);
             }
             if (frameType === "questions_batch_result") {
               // SPEC-HC-004 — closed-schema audit emission for the return path.
@@ -2462,7 +2497,7 @@ export function startHttpBridge(
 
           const normalized = normalizeInboundPayload(data);
           if (!normalized.isEmpty) {
-            typedWs.data.lastInteractionAt = nowIso;
+            notePhoneUse(typedWs, nowIso);
             const effectiveDeviceKey = deviceKey ?? senderDeviceId;
             const inboundSessionId = extractInboundSessionId(data);
             if (

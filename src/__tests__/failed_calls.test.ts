@@ -104,6 +104,7 @@ describe("a phone that never answers", () => {
     expect(said).toContain("outcome is unknown");
     expect(said).toContain("rendering a clip, may still be running on the phone");
     expect(said).toContain("list_files");
+    expect(said).toContain("a listed file may still be unfinished");
     // Checking comes before any advice to repeat the call.
     const again = said.search(/try again/i);
     expect(said.indexOf("check before you repeat")).toBeGreaterThan(0);
@@ -127,6 +128,11 @@ describe("a phone that never answers", () => {
     const agents = await h.callTool("list_phone_agents", { timeout_seconds: 1 });
     expect(text(agents)).toContain("list_phone_agents got no answer, so its outcome is unknown: timeout after");
     expect(text(agents)).toContain("still connected");
+    const { correlator } = await import("../http_bridge.js");
+    const tools = h.callTool("list_phone_tools", {});
+    await until(() => correlator.size === 1);
+    correlator.rejectAll(new Error("timeout after 33000ms")); // Its own limit is 30 seconds.
+    expect(text(await tools)).toContain("list_phone_tools got no answer, so its outcome is unknown: timeout after");
     const pull = parseResult(await h.callTool("pull_file", { path: "a.mp4" }));
     expect(pull).toMatchObject({ success: false, error: "phone_unreachable", phone: { device_id: id } });
     expect(pull.message).toContain("still connected");

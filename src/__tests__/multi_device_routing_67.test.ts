@@ -181,12 +181,12 @@ describe("Issue #67: Multi-device liveness vs interaction, per-session affinity,
     );
     registerHitlTools(mcpServer, { mode: "daemon" });
 
-    // Connect Phone A then Phone B (neither has interacted yet -> the one that connected last)
-    const connA = await openRealWs(bridge.port!, tokenA);
-    cleanups.push(() => connA.ws.close());
-    await new Promise((r) => setTimeout(r, 15));
+    // Connect Phone B then Phone A (neither has interacted yet -> the one that connected first)
     const connB = await openRealWs(bridge.port!, tokenB);
     cleanups.push(() => connB.ws.close());
+    await new Promise((r) => setTimeout(r, 15));
+    const connA = await openRealWs(bridge.port!, tokenA);
+    cleanups.push(() => connA.ws.close());
     await waitFor(() => clients.size === 2);
 
     expect(getMostRecentlyActiveClient()?.data?.tokenHash).toBe(hashB);

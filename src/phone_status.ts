@@ -128,12 +128,12 @@ export function explainSilence(ws: HitlWebSocket): string {
 
 /**
  * The whole message for a call that got no answer. That is not a failure: a
- * clip, for one, goes on rendering while the phone is away.
+ * clip, for one, may still be rendering.
  */
 export function explainNoAnswer(tool: string, reason: string, ws: HitlWebSocket): string {
   const stillRunning =
     tool === "call_phone_tool"
-      ? " Long work, such as rendering a clip, may still be running on the phone; call_phone_tool('list_files') shows a file once it is finished."
+      ? " Long work, such as rendering a clip, may still be running on the phone. call_phone_tool('list_files') shows which files are there now; a listed file may still be unfinished."
       : "";
   return `${tool} got no answer, so its outcome is unknown: ${reason}. ${explainSilence(ws)}${stillRunning}`;
 }

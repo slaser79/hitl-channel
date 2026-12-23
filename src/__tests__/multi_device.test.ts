@@ -27,13 +27,14 @@ function getCallHandler() {
     });
 }
 
-function createMockSocket(tokenHash: string, lastSeenMs: number): HitlWebSocket & { sent: string[] } {
+function createMockSocket(tokenHash: string, lastUsedMs: number): HitlWebSocket & { sent: string[] } {
   const sent: string[] = [];
   return {
     data: {
       tokenHash,
-      connectedAt: new Date(lastSeenMs - 10000).toISOString(),
-      lastSeen: new Date(lastSeenMs).toISOString(),
+      connectedAt: new Date(lastUsedMs - 10000).toISOString(),
+      lastSeen: new Date(lastUsedMs).toISOString(),
+      lastInteractionAt: new Date(lastUsedMs).toISOString(),
     },
     readyState: 1,
     send(data: string) {

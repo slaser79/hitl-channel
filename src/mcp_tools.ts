@@ -35,7 +35,7 @@ import {
   pushByLink,
   transferLimits,
 } from "./file_transfer.js";
-import { explainNoAnswer, explainSilence, kMaxPhoneSeconds, phoneFacts, refusalFields } from "./phone_status.js";
+import { explainNoAnswer, kMaxPhoneSeconds, phoneFacts, refusalFields } from "./phone_status.js";
 import type {
   HitlAttachment,
   ListToolsResultFrame,
@@ -1625,7 +1625,7 @@ export function registerHitlTools(
           content: [
             {
               type: "text" as const,
-              text: `list_phone_tools failed: ${err instanceof Error ? err.message : err}. ${explainSilence(unicastResult.phone)}`,
+              text: explainNoAnswer("list_phone_tools", err instanceof Error ? err.message : String(err), unicastResult.phone),
             },
           ],
         };
