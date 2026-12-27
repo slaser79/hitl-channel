@@ -2842,6 +2842,86 @@ export class P2pThreadOwner {
     }));
   }
 
+  private resolveStickyThreadTargetIds(
+    db: Database,
+    params: {
+      channelId: string;
+      threadId: string;
+      priorLastSeq: number;
+      members: readonly P2pChannelMember[];
+      maxTargets?: number;
+    },
+  ): string[] {
+    const maxTargets = params.maxTargets ?? MAX_CONCURRENT_CHANNEL_THREAD_RUNS;
+    if (
+      params.priorLastSeq <= 0 ||
+      maxTargets <= 0 ||
+      params.members.length === 0
+    ) {
+      return [];
+    }
+
+    const validMemberIds = new Set<string>(
+      params.members
+        .map((m) => m.agent_id)
+        .filter((id) => id && id !== "user" && id !== "system"),
+    );
+    if (validMemberIds.size === 0) {
+      return [];
+    }
+
+    const rows = db
+      .query(
+        `SELECT agent_id, role, event_type, mentions_json
+         FROM thread_events
+         WHERE channel_id = ? AND thread_id = ? AND thread_seq <= ?
+         ORDER BY thread_seq DESC`,
+      )
+      .all(params.channelId, params.threadId, params.priorLastSeq) as Array<{
+      agent_id: string | null;
+      role: string | null;
+      event_type: string;
+      mentions_json: string | null;
+    }>;
+
+    const resolved: string[] = [];
+    const seen = new Set<string>();
+    const addCandidate = (id: unknown): boolean => {
+      if (typeof id !== "string" || !validMemberIds.has(id) || seen.has(id)) {
+        return false;
+      }
+      seen.add(id);
+      resolved.push(id);
+      return resolved.length >= maxTargets;
+    };
+
+    for (const row of rows) {
+      if (addCandidate(row.agent_id)) {
+        break;
+      }
+      if (
+        (row.role === "user" || row.event_type === "message") &&
+        row.mentions_json
+      ) {
+        const mentions = parseJsonSafe<unknown>(row.mentions_json, null);
+        if (Array.isArray(mentions)) {
+          let reachedLimit = false;
+          for (const mentionedId of mentions) {
+            if (addCandidate(mentionedId)) {
+              reachedLimit = true;
+              break;
+            }
+          }
+          if (reachedLimit) {
+            break;
+          }
+        }
+      }
+    }
+
+    return resolved;
+  }
+
   private isMessageIdUsableForStreaming(
     db: Database,
     channelId: string,
@@ -3987,6 +4067,8 @@ export class P2pThreadOwner {
         }
       }
 
+      const priorLastSeq = threadRow.last_seq;
+
       const participants: MentionParticipant[] = manifest.members.map((m) => ({
         id: m.agent_id,
         name: m.name,
@@ -4139,6 +4221,18 @@ export class P2pThreadOwner {
             0,
             MAX_CONCURRENT_CHANNEL_THREAD_RUNS,
           );
+        } else if (priorLastSeq > 0) {
+          const stickyIds = this.resolveStickyThreadTargetIds(db, {
+            channelId: input.channelId,
+            threadId: effectiveThreadId,
+            priorLastSeq,
+            members: manifest.members,
+          });
+          if (stickyIds.length > 0) {
+            targetIds = stickyIds;
+          } else if (parseResult.targetAgentId) {
+            targetIds = [parseResult.targetAgentId];
+          }
         } else if (parseResult.targetAgentId) {
           targetIds = [parseResult.targetAgentId];
         }

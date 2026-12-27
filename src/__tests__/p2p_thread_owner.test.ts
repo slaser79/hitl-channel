@@ -1503,4 +1503,379 @@ describe("SPEC-HITL-APP-10848 Slice 1A — P2pThreadOwner, Golden Vectors & Peer
       expect("peerUrl" in (published[1]!.txt as Record<string, string>)).toBe(false);
     });
   });
+
+  // ─── Sticky Task-Thread Participant Routing ──────────────────────────────
+
+  describe("Sticky task-thread participant routing for untagged user replies", () => {
+    function spawnedAgentsFor(owner: P2pThreadOwner, runIds: string[]): string[] {
+      return runIds.map(
+        (id) =>
+          (
+            owner
+              .requireDb()
+              .query("SELECT agent_id FROM thread_runs WHERE run_id = ?")
+              .get(id) as { agent_id: string }
+          ).agent_id,
+      );
+    }
+
+    function makeStickyMembers(): P2pChannelMember[] {
+      return [
+        ...makeDefaultMembers(),
+        {
+          agent_id: "claude-code:inst-screenshot",
+          name: "App Screenshot",
+          system_alias: "appscreenshot",
+          kind: "hostAgent",
+          harness: "claude-code",
+          mode: "channel",
+          instance_id: "inst-screenshot",
+          peer_url: "http://100.64.10.5:8789",
+          base_agent_soul: "You are App Screenshot.",
+          role_or_description: "Device Visual QA",
+        },
+      ];
+    }
+
+    it("routes a new untagged task thread ONLY to the channel lead", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest({ members: makeStickyMembers() }));
+
+      const res = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "Summarize open release blockers",
+      });
+
+      expect(spawnedAgentsFor(owner, res.spawned_run_ids)).toEqual([
+        "claude-code:inst-mac",
+      ]);
+    });
+
+    it("fans out untagged follow-ups to sticky participants, honors explicit @tag overrides, and restores full sticky set afterward", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest({ members: makeStickyMembers() }));
+
+      // 1. New task with @BetaPM @XOoperator
+      const open = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@BetaPM @XOoperator coordinate the hotfix rollout",
+      });
+      const threadId = open.thread_id;
+      expect(spawnedAgentsFor(owner, open.spawned_run_ids)).toEqual([
+        "claude-code:inst-beta",
+        "claude-code:inst-xo",
+      ]);
+
+      // 2a. Untagged follow-up BEFORE either run finishes -> still captures BOTH participants (not lead)
+      const earlyFollowUp = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "user",
+        content: "Also include staging telemetry in your check",
+      });
+      const earlyTargets = spawnedAgentsFor(owner, earlyFollowUp.spawned_run_ids);
+      expect(new Set(earlyTargets)).toEqual(
+        new Set(["claude-code:inst-beta", "claude-code:inst-xo"]),
+      );
+      expect(earlyTargets).not.toContain("claude-code:inst-mac");
+
+      // Complete all active/queued runs for clean turn state
+      for (const runId of [...open.spawned_run_ids, ...earlyFollowUp.spawned_run_ids]) {
+        owner.recordRunEvent({
+          channelId: "channel-a1b2c3d4",
+          runId,
+          kind: "completed",
+          output: "Acknowledged.",
+        });
+      }
+
+      // 2b. Untagged follow-up AFTER runs finish -> still fans out ONLY to Beta PM + XO operator (not lead)
+      const postReplyFollowUp = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "user",
+        content: "Ready to proceed?",
+      });
+      const postReplyTargets = spawnedAgentsFor(
+        owner,
+        postReplyFollowUp.spawned_run_ids,
+      );
+      expect(new Set(postReplyTargets)).toEqual(
+        new Set(["claude-code:inst-beta", "claude-code:inst-xo"]),
+      );
+      expect(postReplyTargets).not.toContain("claude-code:inst-mac");
+
+      for (const runId of postReplyFollowUp.spawned_run_ids) {
+        owner.recordRunEvent({
+          channelId: "channel-a1b2c3d4",
+          runId,
+          kind: "completed",
+          output: "Ready.",
+        });
+      }
+
+      // 3. Explicit @BetaPM follow-up -> goes ONLY to Beta PM (not XO operator, not lead)
+      const targeted = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "user",
+        content: "@BetaPM draft the release note paragraph",
+      });
+      expect(spawnedAgentsFor(owner, targeted.spawned_run_ids)).toEqual([
+        "claude-code:inst-beta",
+      ]);
+
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: targeted.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "Release note drafted.",
+      });
+
+      // 4. Subsequent untagged follow-up -> goes back to BOTH Beta PM (most recent) and XO operator
+      const resumeBoth = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "user",
+        content: "Ship it now",
+      });
+      expect(spawnedAgentsFor(owner, resumeBoth.spawned_run_ids)).toEqual([
+        "claude-code:inst-beta",
+        "claude-code:inst-xo",
+      ]);
+    });
+
+    it("includes a 3rd peer pulled in mid-thread by an agent on the next untagged user follow-up", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest({ members: makeStickyMembers() }));
+
+      const open = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@BetaPM @XOoperator verify the login screen",
+      });
+      const threadId = open.thread_id;
+      const [betaRunId, xoRunId] = open.spawned_run_ids;
+
+      // Beta PM pulls in @AppScreenshot mid-thread
+      const betaDone = owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: betaRunId!,
+        kind: "completed",
+        output: "@AppScreenshot please capture the login screen on device",
+      });
+      expect(spawnedAgentsFor(owner, betaDone.spawned_run_ids ?? [])).toEqual([
+        "claude-code:inst-screenshot",
+      ]);
+
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: xoRunId!,
+        kind: "completed",
+        output: "Backend logs look clean.",
+      });
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: betaDone.spawned_run_ids![0]!,
+        kind: "completed",
+        output: "Screenshot captured and attached.",
+      });
+
+      // Next untagged user follow-up includes all 3 participating members (and NOT lead)
+      const followUp = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "user",
+        content: "Looks good — please sign off",
+      });
+      const targets = spawnedAgentsFor(owner, followUp.spawned_run_ids);
+      expect(targets).toEqual([
+        "claude-code:inst-screenshot",
+        "claude-code:inst-xo",
+        "claude-code:inst-beta",
+      ]);
+      expect(targets).not.toContain("claude-code:inst-mac");
+    });
+
+    it("caps sticky fan-out at MAX_CONCURRENT_CHANNEL_THREAD_RUNS (4), picking the 4 most recently active members", () => {
+      const { owner } = createOwner();
+      const sixMembers: P2pChannelMember[] = Array.from({ length: 6 }, (_, i) => ({
+        agent_id: `claude-code:inst-${i}`,
+        name: `Agent${i}`,
+        system_alias: `a${i}`,
+        kind: "hostAgent",
+        harness: "claude-code",
+        mode: "channel",
+        instance_id: `inst-${i}`,
+        peer_url: `http://100.64.10.${10 + i}:8789`,
+        base_agent_soul: `Agent ${i}`,
+      }));
+      owner.upsertManifest(
+        makeManifest({
+          owner_agent_id: "claude-code:inst-0",
+          lead_agent_id: "claude-code:inst-0",
+          members: sixMembers,
+        }),
+      );
+
+      // Bring 5 non-lead members into the thread in order a1 -> a2 -> a3 -> a4 -> a5
+      const first = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@a1 kick off step 1",
+      });
+      const threadId = first.thread_id;
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: first.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "a1 done",
+      });
+
+      for (const alias of ["a2", "a3", "a4", "a5"]) {
+        const turn = owner.postMessage({
+          channelId: "channel-a1b2c3d4",
+          threadId,
+          senderAgentId: "user",
+          content: `@${alias} handle your part`,
+        });
+        owner.recordRunEvent({
+          channelId: "channel-a1b2c3d4",
+          runId: turn.spawned_run_ids[0]!,
+          kind: "completed",
+          output: `${alias} done`,
+        });
+      }
+
+      // Untagged follow-up caps at 4 and selects the 4 most recently active: a5, a4, a3, a2 (excludes a1 and lead a0)
+      const capped = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "user",
+        content: "Final check everyone",
+      });
+      expect(spawnedAgentsFor(owner, capped.spawned_run_ids)).toEqual([
+        "claude-code:inst-5",
+        "claude-code:inst-4",
+        "claude-code:inst-3",
+        "claude-code:inst-2",
+      ]);
+    });
+
+    it("excludes removed channel members and falls back to channel lead when no valid participants remain", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest({ manifest_version: 1 }));
+
+      const open = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@BetaPM @XOoperator start triage",
+      });
+      const threadId = open.thread_id;
+      for (const runId of open.spawned_run_ids) {
+        owner.recordRunEvent({
+          channelId: "channel-a1b2c3d4",
+          runId,
+          kind: "completed",
+          output: "On it.",
+        });
+      }
+
+      // Remove XO operator from channel manifest (Beta PM remains)
+      owner.upsertManifest(
+        makeManifest({
+          manifest_version: 2,
+          members: makeDefaultMembers().filter(
+            (m) => m.agent_id !== "claude-code:inst-xo",
+          ),
+        }),
+      );
+
+      const afterOneRemoved = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "user",
+        content: "Any updates?",
+      });
+      expect(spawnedAgentsFor(owner, afterOneRemoved.spawned_run_ids)).toEqual([
+        "claude-code:inst-beta",
+      ]);
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: afterOneRemoved.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "Updated.",
+      });
+
+      // Remove Beta PM as well -> no past thread participants remain in manifest -> falls back to channel lead
+      owner.upsertManifest(
+        makeManifest({
+          manifest_version: 3,
+          members: makeDefaultMembers().filter(
+            (m) =>
+              m.agent_id !== "claude-code:inst-xo" &&
+              m.agent_id !== "claude-code:inst-beta",
+          ),
+        }),
+      );
+
+      const afterAllRemoved = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "user",
+        content: "Who can take over?",
+      });
+      expect(spawnedAgentsFor(owner, afterAllRemoved.spawned_run_ids)).toEqual([
+        "claude-code:inst-mac",
+      ]);
+
+      // Thread with only a system event (thread_stopped, agent_id=null) also falls back to channel lead
+      const sysThreadId = "thread-system-only";
+      owner.stopThread({
+        channelId: "channel-a1b2c3d4",
+        threadId: sysThreadId,
+        reason: "preemptive_stop",
+      });
+      const afterSystemOnly = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: sysThreadId,
+        senderAgentId: "user",
+        content: "Starting fresh after stop",
+      });
+      expect(spawnedAgentsFor(owner, afterSystemOnly.spawned_run_ids)).toEqual([
+        "claude-code:inst-mac",
+      ]);
+    });
+
+    it("does NOT auto-fan-out untagged agent-to-agent messages in an existing thread", () => {
+      const { owner } = createOwner();
+      owner.upsertManifest(makeManifest());
+
+      const open = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@BetaPM @XOoperator investigate latency",
+      });
+      const threadId = open.thread_id;
+      for (const runId of open.spawned_run_ids) {
+        owner.recordRunEvent({
+          channelId: "channel-a1b2c3d4",
+          runId,
+          kind: "completed",
+          output: "Checked.",
+        });
+      }
+
+      // Agent posts an untagged message to the thread -> must spawn 0 runs
+      const agentUntagged = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "claude-code:inst-beta",
+        content: "FYI metrics stabilized after restart.",
+      });
+      expect(agentUntagged.spawned_run_ids).toEqual([]);
+    });
+  });
 });
