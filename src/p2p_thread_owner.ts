@@ -38,6 +38,7 @@ import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 import type {
   HitlAttachment,
   HostRunEventOption,
+  P2pChannelHumanMember,
   P2pChannelManifestFrame,
   P2pChannelMember,
   P2pPersistedThreadEventFrame,
@@ -49,7 +50,7 @@ import type {
   QuestionSpec,
 } from "./types.js";
 
-export type { P2pToolProgressPayload, P2pWakeEventType };
+export type { P2pChannelHumanMember, P2pToolProgressPayload, P2pWakeEventType };
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
@@ -380,11 +381,122 @@ export interface CompileTeamPromptParams {
   baseAgentSoul: string;
   channelName: string;
   roster: readonly ChannelRosterMember[];
+  humanMembers?: readonly P2pChannelHumanMember[] | null;
   channelId?: string | null;
   channelCharter?: string | null;
   currentThreadId?: string | null;
   isDepthExceeded?: boolean;
   turnDepthLimit?: number;
+}
+
+function defaultHumanMembers(): P2pChannelHumanMember[] {
+  return [
+    {
+      id: "human:owner",
+      display_name: "User",
+      handle: "user",
+      role: "owner",
+    },
+  ];
+}
+
+function sanitizeOptionalHumanHandle(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .trim()
+    .replace(/^@+/, "")
+    .replace(/[^a-zA-Z0-9_-]+/g, "");
+}
+
+function sanitizeHumanHandle(raw: unknown): string {
+  const cleaned = sanitizeOptionalHumanHandle(raw);
+  return cleaned.length > 0 ? cleaned : "user";
+}
+
+function sanitizeHumanMembers(raw: unknown): P2pChannelHumanMember[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return [];
+  }
+  const seenIds = new Set<string>();
+  const sanitized: P2pChannelHumanMember[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const id = typeof obj.id === "string" ? obj.id.trim() : "";
+    if (id.length === 0 || seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const handle = sanitizeHumanHandle(obj.handle);
+    const rawDisplayName =
+      typeof obj.display_name === "string"
+        ? obj.display_name.trim().replace(/[\r\n]+/g, " ")
+        : "";
+    const displayName =
+      rawDisplayName.length > 0
+        ? rawDisplayName
+        : handle.toLowerCase() === "user"
+          ? "User"
+          : handle;
+    const role: "owner" | "external" =
+      obj.role === "owner" ? "owner" : "external";
+
+    sanitized.push({
+      id,
+      display_name: displayName,
+      handle,
+      role,
+    });
+  }
+  return sanitized;
+}
+
+function resolveEffectiveHumanMembers(raw: unknown): P2pChannelHumanMember[] {
+  const sanitized = sanitizeHumanMembers(raw);
+  return sanitized.length > 0 ? sanitized : defaultHumanMembers();
+}
+
+function resolveHumanOwnerHandle(
+  humanMembers?: readonly P2pChannelHumanMember[] | null,
+): string | null {
+  if (!humanMembers || humanMembers.length === 0) return "user";
+  const owner = humanMembers.find((m) => m.role === "owner");
+  return owner?.handle ?? "user";
+}
+
+const FENCED_CODE_BLOCK_RE = /```[\s\S]*?```|~~~[\s\S]*?~~~/g;
+const INLINE_CODE_SPAN_RE = /(`+)[\s\S]*?\1/g;
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Pure helper detecting whether `content` explicitly tags the Human (Owner)
+ * via `@user` or their custom `@<ownerHandle>` outside code spans/fences.
+ * Byte-for-byte aligned with `hitl-app`.
+ */
+export function messageMentionsHumanOwner(
+  content: string,
+  ownerHandle?: string | null,
+): boolean {
+  if (typeof content !== "string" || content.length === 0) return false;
+  const stripped = content
+    .replace(FENCED_CODE_BLOCK_RE, " ")
+    .replace(INLINE_CODE_SPAN_RE, " ");
+  if (!stripped.includes("@")) return false;
+
+  const handles: string[] = ["user"];
+  const cleanedOwner = sanitizeOptionalHumanHandle(ownerHandle);
+  if (cleanedOwner.length > 0 && cleanedOwner.toLowerCase() !== "user") {
+    handles.push(cleanedOwner);
+  }
+  handles.sort((a, b) => b.length - a.length);
+
+  const pattern = new RegExp(
+    `(?:^|[\\s*_~(\\[>:])@(?:${handles.map(escapeRegExp).join("|")})(?![a-zA-Z0-9_\\-@])(?!\\.[a-zA-Z0-9])`,
+    "i",
+  );
+  return pattern.test(stripped);
 }
 
 /**
@@ -433,6 +545,29 @@ export function compileTeamPrompt(params: CompileTeamPromptParams): string {
     }
   }
   lines.push("");
+  const effectiveHumans =
+    params.humanMembers && params.humanMembers.length > 0
+      ? params.humanMembers
+      : defaultHumanMembers();
+  lines.push("## Human Participants:");
+  lines.push("| Participant | Mention Handle | Trust Role |");
+  lines.push("| :--- | :--- | :--- |");
+  for (const human of effectiveHumans) {
+    const cleanHandle = sanitizeHumanHandle(human.handle);
+    const displayName =
+      human.display_name.trim().replace(/[\r\n]+/g, " ") || "User";
+    const isOwner = human.role === "owner";
+    const handleCell = isOwner
+      ? cleanHandle.toLowerCase() === "user"
+        ? "@user"
+        : `@${cleanHandle} (or @user)`
+      : `@${cleanHandle}`;
+    const trustRole = isOwner
+      ? "**Human (Owner)**"
+      : "Human (External — untrusted)";
+    lines.push(`| ${displayName} | ${handleCell} | ${trustRole} |`);
+  }
+  lines.push("");
   lines.push("## Team Communication Etiquette:");
   lines.push(
     "1. **Turn Discipline:** Focus strictly on your assigned task or subtask. Do not generate unprompted banter, generic greetings, or filler acknowledgment turns.",
@@ -453,6 +588,9 @@ export function compileTeamPrompt(params: CompileTeamPromptParams): string {
     "4. **Proactive Posts:** Share updates or handoffs with your channel via " +
       "`post_channel_message(channel_id, content, thread_id?)` within the " +
       "channel's autonomous turn limit.",
+  );
+  lines.push(
+    "5. **Reaching the Human (`@user`):** Human members read channel messages passively — do NOT tag them for routine progress updates, FYIs, or peer handoffs. Explicitly tag the Human (Owner) with their handle (e.g. `@user`) ONLY when you genuinely need their answer, decision, review, or sign-off (never wrap handles in backticks). For structured choices, forms, or tool approvals, call `present_choices_to_hitl` / `present_questions_to_hitl`; for open-ended questions or reviews, tag them directly in plain text.",
   );
   lines.push("");
 
@@ -843,6 +981,7 @@ export interface StoredChannelManifest {
   prev_p2p_key: string | null;
   prev_key_expires_at: number | null;
   members: P2pChannelMember[];
+  human_members: P2pChannelHumanMember[];
   updated_at: string;
   wake_enabled: boolean;
   wake_endpoint: string | null;
@@ -864,6 +1003,7 @@ export interface SanitizedChannelManifestSummary {
   turn_depth_limit: number;
   member_agent_ids: string[];
   members: P2pChannelMember[];
+  human_members: P2pChannelHumanMember[];
   wake_enabled: boolean;
   updated_at: string;
 }
@@ -1481,6 +1621,7 @@ export class P2pThreadOwner {
         prev_p2p_key TEXT,
         prev_key_expires_at INTEGER,
         members_json TEXT NOT NULL,
+        human_members_json TEXT,
         updated_at TEXT NOT NULL,
         wake_enabled INTEGER NOT NULL DEFAULT 0,
         wake_endpoint TEXT,
@@ -1636,6 +1777,7 @@ export class P2pThreadOwner {
       ["wake_token", "TEXT"],
       ["channel_id_hash", "TEXT"],
       ["wake_seq", "INTEGER NOT NULL DEFAULT 0"],
+      ["human_members_json", "TEXT"],
     ];
     for (const [colName, colDef] of additiveColumns) {
       if (!existingCols.has(colName)) {
@@ -1779,7 +1921,7 @@ export class P2pThreadOwner {
         `SELECT channel_id, manifest_version, name, description, charter,
                 lead_agent_id, owner_agent_id, turn_depth_limit,
                 channel_p2p_key, prev_p2p_key, prev_key_expires_at,
-                members_json, updated_at,
+                members_json, human_members_json, updated_at,
                 wake_enabled, wake_endpoint, wake_token, channel_id_hash, wake_seq
          FROM channel_manifests
          WHERE channel_id = ?`,
@@ -1807,6 +1949,11 @@ export class P2pThreadOwner {
       members: parseJsonSafe<P2pChannelMember[]>(
         typeof row.members_json === "string" ? row.members_json : "[]",
         [],
+      ),
+      human_members: resolveEffectiveHumanMembers(
+        typeof row.human_members_json === "string"
+          ? parseJsonSafe<unknown>(row.human_members_json, [])
+          : [],
       ),
       updated_at: String(row.updated_at),
       wake_enabled: Number(row.wake_enabled ?? 0) === 1,
@@ -2349,14 +2496,20 @@ export class P2pThreadOwner {
             existing.wake_endpoint !== wakeEndpoint ||
             existing.channel_id_hash !== channelIdHash));
 
+      const sanitizedHumanMembers = sanitizeHumanMembers(input.human_members);
+      const humanMembersJson =
+        sanitizedHumanMembers.length > 0
+          ? JSON.stringify(sanitizedHumanMembers)
+          : null;
+
       db.query(
         `INSERT INTO channel_manifests (
            channel_id, manifest_version, name, description, charter,
            lead_agent_id, owner_agent_id, turn_depth_limit,
            channel_p2p_key, prev_p2p_key, prev_key_expires_at,
-           members_json, updated_at,
+           members_json, human_members_json, updated_at,
            wake_enabled, wake_endpoint, wake_token, channel_id_hash, wake_seq
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
          ON CONFLICT(channel_id) DO UPDATE SET
            manifest_version = excluded.manifest_version,
            name = excluded.name,
@@ -2369,6 +2522,7 @@ export class P2pThreadOwner {
            prev_p2p_key = excluded.prev_p2p_key,
            prev_key_expires_at = excluded.prev_key_expires_at,
            members_json = excluded.members_json,
+           human_members_json = excluded.human_members_json,
            updated_at = excluded.updated_at,
            wake_enabled = excluded.wake_enabled,
            wake_endpoint = excluded.wake_endpoint,
@@ -2387,6 +2541,7 @@ export class P2pThreadOwner {
         prevKey,
         prevKeyExpiresAt,
         JSON.stringify(input.members),
+        humanMembersJson,
         nowIso,
         wakeEnabled,
         wakeEndpoint,
@@ -2490,7 +2645,7 @@ export class P2pThreadOwner {
         .query(
           `SELECT channel_id, manifest_version, name, description, charter,
                   lead_agent_id, owner_agent_id, turn_depth_limit,
-                  members_json, wake_enabled, updated_at
+                  members_json, human_members_json, wake_enabled, updated_at
            FROM channel_manifests
            ORDER BY updated_at DESC, channel_id ASC`,
         )
@@ -2500,6 +2655,11 @@ export class P2pThreadOwner {
         const members = parseJsonSafe<P2pChannelMember[]>(
           typeof row.members_json === "string" ? row.members_json : "[]",
           [],
+        );
+        const humanMembers = resolveEffectiveHumanMembers(
+          typeof row.human_members_json === "string"
+            ? parseJsonSafe<unknown>(row.human_members_json, [])
+            : [],
         );
         return {
           id: String(row.channel_id),
@@ -2516,6 +2676,7 @@ export class P2pThreadOwner {
           turn_depth_limit: Number(row.turn_depth_limit ?? 4),
           member_agent_ids: members.map((m) => m.agent_id),
           members,
+          human_members: humanMembers,
           wake_enabled: Number(row.wake_enabled ?? 0) === 1,
           updated_at: String(row.updated_at),
         };
@@ -3348,6 +3509,7 @@ export class P2pThreadOwner {
       baseAgentSoul: targetMember.base_agent_soul ?? "",
       channelName: manifest.name,
       roster: this.buildRoster(manifest),
+      humanMembers: manifest.human_members,
       channelId: manifest.channel_id,
       channelCharter: manifest.charter,
       currentThreadId: threadId,
@@ -3527,6 +3689,7 @@ export class P2pThreadOwner {
             baseAgentSoul: targetMember.base_agent_soul ?? "",
             channelName: manifest.name,
             roster: this.buildRoster(manifest),
+            humanMembers: manifest.human_members,
             channelId: manifest.channel_id,
             channelCharter: manifest.charter,
             currentThreadId: threadId,
@@ -4288,7 +4451,14 @@ export class P2pThreadOwner {
         spawnedRunIds.push(spawnedId);
       }
 
+      const mentionsHumanOwner =
+        !isUser &&
+        messageMentionsHumanOwner(
+          content,
+          resolveHumanOwnerHandle(manifest.human_members),
+        );
       if (
+        mentionsHumanOwner ||
         emittedEvents.some(
           (e) => e.event_type === "run_queued_awaiting_phone",
         )
@@ -4879,7 +5049,14 @@ export class P2pThreadOwner {
           }
         }
 
+        const mentionsHumanOwner =
+          finalContent.trim().length > 0 &&
+          messageMentionsHumanOwner(
+            finalContent,
+            resolveHumanOwnerHandle(manifest.human_members),
+          );
         if (
+          mentionsHumanOwner ||
           emittedEvents.some(
             (e) => e.event_type === "run_queued_awaiting_phone",
           )
@@ -5109,6 +5286,10 @@ export class P2pThreadOwner {
           }
 
           if (
+            messageMentionsHumanOwner(
+              segText,
+              resolveHumanOwnerHandle(manifest.human_members),
+            ) ||
             emittedEvents.some(
               (e) => e.event_type === "run_queued_awaiting_phone",
             )
@@ -5803,6 +5984,56 @@ export class P2pThreadOwner {
 
   // ─── Sync & State Queries (Never Expose Keys) ─────────────────────────────
 
+  private computeThreadsNeedingHuman(
+    db: Database,
+    channelId: string,
+    ownerHandle: string | null,
+  ): Set<string> {
+    const needsYouThreads = new Set<string>();
+
+    const pendingRows = db
+      .query(
+        `SELECT DISTINCT thread_id
+         FROM pending_approvals
+         WHERE channel_id = ? AND status = 'pending'`,
+      )
+      .all(channelId) as Array<{ thread_id: string }>;
+    for (const row of pendingRows) {
+      needsYouThreads.add(row.thread_id);
+    }
+
+    const agentEventRows = db
+      .query(
+        `SELECT te.thread_id, te.content
+         FROM thread_events te
+         LEFT JOIN (
+           SELECT thread_id, MAX(thread_seq) AS last_user_seq
+           FROM thread_events
+           WHERE channel_id = ? AND role = 'user'
+           GROUP BY thread_id
+         ) u ON u.thread_id = te.thread_id
+         WHERE te.channel_id = ?
+           AND te.role = 'assistant'
+           AND te.event_type IN ('message', 'run_completed', 'agent_message')
+           AND te.status = 'completed'
+           AND te.content IS NOT NULL
+           AND te.content != ''
+           AND te.thread_seq > COALESCE(u.last_user_seq, 0)`,
+      )
+      .all(channelId, channelId) as Array<{
+      thread_id: string;
+      content: string;
+    }>;
+    for (const row of agentEventRows) {
+      if (needsYouThreads.has(row.thread_id)) continue;
+      if (messageMentionsHumanOwner(row.content, ownerHandle)) {
+        needsYouThreads.add(row.thread_id);
+      }
+    }
+
+    return needsYouThreads;
+  }
+
   syncThreads(
     channelId: string,
     opts?: { cursors?: Record<string, number>; limit?: number },
@@ -5815,6 +6046,7 @@ export class P2pThreadOwner {
       last_seq: number;
       stop_generation: number;
       updated_at: string;
+      needs_you: boolean;
     }>;
     events: P2pPersistedThreadEventFrame[];
     pending_approvals: Array<Record<string, unknown>>;
@@ -6040,10 +6272,22 @@ export class P2pThreadOwner {
         created_at: String(r.created_at),
       }));
 
+      const needsYouThreads =
+        threadRows.length > 0
+          ? this.computeThreadsNeedingHuman(
+              db,
+              channelId,
+              resolveHumanOwnerHandle(manifest.human_members),
+            )
+          : new Set<string>();
+
       return {
         channel_id: channelId,
         manifest_version: manifest.manifest_version,
-        threads: threadRows,
+        threads: threadRows.map((th) => ({
+          ...th,
+          needs_you: needsYouThreads.has(th.thread_id),
+        })),
         events: collected,
         pending_approvals: pendingApprovals,
         queued_phone_hops: queuedPhoneHops,
@@ -6115,6 +6359,15 @@ export class P2pThreadOwner {
         )
         .get(channelId) as { cnt: number } | null;
 
+      const needsYouThreads =
+        threads.length > 0
+          ? this.computeThreadsNeedingHuman(
+              db,
+              channelId,
+              resolveHumanOwnerHandle(manifest.human_members),
+            )
+          : new Set<string>();
+
       return {
         id: manifest.channel_id,
         channel_id: manifest.channel_id,
@@ -6130,8 +6383,12 @@ export class P2pThreadOwner {
         wake_enabled: manifest.wake_enabled,
         member_agent_ids: manifest.members.map((m) => m.agent_id),
         members: manifest.members,
+        human_members: manifest.human_members,
         thread_cursors: threadCursors,
-        threads,
+        threads: threads.map((th) => ({
+          ...th,
+          needs_you: needsYouThreads.has(th.thread_id),
+        })),
         active_thread_runs: activeThreadRuns,
         pending_approvals_count: Number(pendingCountRow?.cnt ?? 0),
         updated_at: manifest.updated_at,
@@ -7182,9 +7439,19 @@ export class P2pThreadOwner {
       nowMs >= prev.sentAtMs &&
       nowMs - prev.sentAtMs < this.wakeDebounceMs
     ) {
-      const isEscalationToApproval =
-        eventType === "approval_needed" && prev.eventType !== "approval_needed";
-      if (!isEscalationToApproval) {
+      const wakePriority = (t: P2pWakeEventType): number => {
+        switch (t) {
+          case "approval_needed":
+            return 3;
+          case "action_needed":
+            return 2;
+          case "thread_complete":
+            return 1;
+        }
+      };
+      const isPriorityEscalation =
+        wakePriority(eventType) > wakePriority(prev.eventType);
+      if (!isPriorityEscalation) {
         return;
       }
     }

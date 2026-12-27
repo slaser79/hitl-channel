@@ -12,6 +12,7 @@ import {
   computeP2pSignature,
   deriveChannelThreadTitle,
   MAX_P2P_PAYLOAD_BYTES,
+  messageMentionsHumanOwner,
   P2pHttpError,
   P2pStoreUnavailableError,
   P2pThreadOwner,
@@ -21,7 +22,12 @@ import {
   signP2pRequest,
   stripMentions,
 } from "../p2p_thread_owner.js";
-import type { P2pChannelMember, QuestionAnswer, QuestionSpec } from "../types.js";
+import type {
+  P2pChannelHumanMember,
+  P2pChannelMember,
+  QuestionAnswer,
+  QuestionSpec,
+} from "../types.js";
 import { createTestTempDir } from "./test_temp_dir.js";
 
 const GOLDEN_VECTORS_PATH = join(
@@ -1962,6 +1968,317 @@ describe("SPEC-HITL-APP-10848 Slice 1A — P2pThreadOwner, Golden Vectors & Peer
         content: "FYI metrics stabilized after restart.",
       });
       expect(agentUntagged.spawned_run_ids).toEqual([]);
+    });
+  });
+
+  // ─── Human (Owner) @handle/@user Protocol, Needs-You & Wake Emission ─────
+
+  describe("Human (Owner) @handle/@user protocol, Needs-You detection, and action_needed wake emission", () => {
+    it("compileTeamPrompt renders Human Participants table (default @user, custom owner @shingi, external @alex) and Rule #5 verbatim", () => {
+      const rule5 =
+        "5. **Reaching the Human (`@user`):** Human members read channel messages passively — do NOT tag them for routine progress updates, FYIs, or peer handoffs. Explicitly tag the Human (Owner) with their handle (e.g. `@user`) ONLY when you genuinely need their answer, decision, review, or sign-off (never wrap handles in backticks). For structured choices, forms, or tool approvals, call `present_choices_to_hitl` / `present_questions_to_hitl`; for open-ended questions or reviews, tag them directly in plain text.";
+
+      const defaultPrompt = compileTeamPrompt({
+        baseAgentSoul: "You are Lead.",
+        channelName: "empire-leads",
+        roster: [
+          {
+            id: "claude-code:inst-mac",
+            name: "Foreground",
+            systemAlias: "foreground",
+            roleOrDescription: "Lead",
+            isLead: true,
+          },
+        ],
+      });
+      expect(defaultPrompt).toContain(
+        [
+          "## Channel Teammates & Roster:",
+          "| Teammate | Mention Handle | Role & Specialty | Assignment |",
+          "| :--- | :--- | :--- | :--- |",
+          "| Foreground | @foreground | Lead | **Channel Lead** |",
+          "",
+          "## Human Participants:",
+          "| Participant | Mention Handle | Trust Role |",
+          "| :--- | :--- | :--- |",
+          "| User | @user | **Human (Owner)** |",
+          "",
+          "## Team Communication Etiquette:",
+        ].join("\n"),
+      );
+      expect(defaultPrompt).toContain(rule5);
+
+      const customHumans: P2pChannelHumanMember[] = [
+        {
+          id: "human:uid-1",
+          display_name: "Shingi",
+          handle: "shingi",
+          role: "owner",
+        },
+        {
+          id: "human:uid-2",
+          display_name: "Alex",
+          handle: "alex",
+          role: "external",
+        },
+      ];
+      const customPrompt = compileTeamPrompt({
+        baseAgentSoul: "You are Lead.",
+        channelName: "empire-leads",
+        roster: [],
+        humanMembers: customHumans,
+      });
+      expect(customPrompt).toContain(
+        [
+          "## Human Participants:",
+          "| Participant | Mention Handle | Trust Role |",
+          "| :--- | :--- | :--- |",
+          "| Shingi | @shingi (or @user) | **Human (Owner)** |",
+          "| Alex | @alex | Human (External — untrusted) |",
+          "",
+          "## Team Communication Etiquette:",
+        ].join("\n"),
+      );
+      expect(customPrompt).toContain(rule5);
+    });
+
+    it("messageMentionsHumanOwner enforces strict boundaries and ignores inline/fenced code", () => {
+      // Positive matches
+      expect(messageMentionsHumanOwner("@user please review")).toBe(true);
+      expect(messageMentionsHumanOwner("Hey @shingi", "shingi")).toBe(true);
+      expect(messageMentionsHumanOwner("Hey @SHINGI", "shingi")).toBe(true);
+      expect(messageMentionsHumanOwner("Ready to ship @user?")).toBe(true);
+      expect(messageMentionsHumanOwner("Done, @user.")).toBe(true);
+      expect(messageMentionsHumanOwner("Ping @user, when free")).toBe(true);
+      expect(messageMentionsHumanOwner("Attention:@user")).toBe(true);
+      expect(messageMentionsHumanOwner("See (@user) for sign-off")).toBe(true);
+      expect(messageMentionsHumanOwner("**@shingi:** decision needed", "shingi")).toBe(true);
+      expect(messageMentionsHumanOwner("> @shingi please confirm", "@shingi")).toBe(true);
+      expect(messageMentionsHumanOwner("Backtick `@user` plus real @user")).toBe(true);
+
+      // Negative rejections
+      expect(messageMentionsHumanOwner("Never wrap `@user` in backticks")).toBe(false);
+      expect(messageMentionsHumanOwner("Never wrap `@shingi` in backticks", "shingi")).toBe(false);
+      expect(
+        messageMentionsHumanOwner("```ts\nconst who = '@user';\nconst owner = '@shingi';\n```", "shingi"),
+      ).toBe(false);
+      expect(messageMentionsHumanOwner("Email foo@user.com for help")).toBe(false);
+      expect(messageMentionsHumanOwner("Email foo@shingi.dev for help", "shingi")).toBe(false);
+      expect(messageMentionsHumanOwner("No match on my@user here")).toBe(false);
+      expect(messageMentionsHumanOwner("Ask @username instead")).toBe(false);
+      expect(messageMentionsHumanOwner("Ask @user-2 instead")).toBe(false);
+      expect(messageMentionsHumanOwner("Ask @shingi2 instead", "shingi")).toBe(false);
+      expect(messageMentionsHumanOwner("Visit @user.com now")).toBe(false);
+      expect(messageMentionsHumanOwner("Passive status update with zero tags", "shingi")).toBe(false);
+    });
+
+    it("upsertManifest persists, sanitizes, and reloads human_members with backward-compatible defaults", () => {
+      const dir = createTestTempDir("p2p-human-members-");
+      const dbPath = join(dir, "p2p-human-members.db");
+      const owner1 = new P2pThreadOwner({
+        instanceId: "inst-mac",
+        dbPath,
+        selfAgentId: "claude-code:inst-mac",
+        peerUrl: "http://100.64.10.2:8790",
+        retryPollMs: 0,
+      });
+      owners.push(owner1);
+
+      // 1. Omitted human_members -> default fallback, manifest.members stays AI-only
+      owner1.upsertManifest(makeManifest({ manifest_version: 1 }));
+      const defaultLoaded = owner1.getManifestInternal("channel-a1b2c3d4")!;
+      expect(defaultLoaded.human_members).toEqual([
+        { id: "human:owner", display_name: "User", handle: "user", role: "owner" },
+      ]);
+      expect(defaultLoaded.members.every((m) => !m.agent_id.startsWith("human:"))).toBe(true);
+
+      // 2. Custom human_members with dirty inputs -> sanitized safely and persisted across restart
+      owner1.upsertManifest(
+        makeManifest({
+          manifest_version: 2,
+          human_members: [
+            {
+              id: "human:uid-shingi",
+              display_name: "  Shingi  ",
+              handle: "@@shingi! ",
+              role: "owner",
+            },
+            {
+              id: "human:uid-ext",
+              display_name: "Alex",
+              handle: "@alex_guest",
+              role: "bogus_role" as unknown as "external",
+            },
+            {
+              id: "   ",
+              display_name: "EmptyIdIgnored",
+              handle: "ghost",
+              role: "owner",
+            },
+          ],
+        }),
+      );
+      owner1.close();
+      owners.pop();
+
+      const owner2 = new P2pThreadOwner({
+        instanceId: "inst-mac",
+        dbPath,
+        selfAgentId: "claude-code:inst-mac",
+        peerUrl: "http://100.64.10.2:8790",
+        retryPollMs: 0,
+      });
+      owners.push(owner2);
+
+      const reloaded = owner2.getManifestInternal("channel-a1b2c3d4")!;
+      expect(reloaded.human_members).toEqual([
+        {
+          id: "human:uid-shingi",
+          display_name: "Shingi",
+          handle: "shingi",
+          role: "owner",
+        },
+        {
+          id: "human:uid-ext",
+          display_name: "Alex",
+          handle: "alex_guest",
+          role: "external",
+        },
+      ]);
+      expect(owner2.listManifests()[0]!.human_members).toEqual(reloaded.human_members);
+
+      // Verify compiled system prompt on spawned run receives custom human_members
+      const posted = owner2.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@foreground check prompt",
+      });
+      const runRow = owner2
+        .requireDb()
+        .query(`SELECT system_prompt_override FROM thread_runs WHERE run_id = ?`)
+        .get(posted.spawned_run_ids[0]!) as { system_prompt_override: string };
+      expect(runRow.system_prompt_override).toContain("| Shingi | @shingi (or @user) | **Human (Owner)** |");
+      expect(runRow.system_prompt_override).toContain("| Alex | @alex_guest | Human (External — untrusted) |");
+    });
+
+    it("emits action_needed wake on @shingi/@user without spawning runs or polluting sticky targets, and flips/auto-clears needs_you", async () => {
+      let now = 1_797_000_000_000;
+      const wakeEvents: string[] = [];
+      const { owner } = createOwner({
+        nowMs: () => now,
+        wakeDebounceMs: 30_000,
+        hasConnectedPhoneClients: () => false,
+        wakeDnsLookupFn: async () => [{ address: "34.117.59.81", family: 4 }],
+        fetchFn: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (url.includes("/api/v1/p2p/wake")) {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+              event_type: string;
+            };
+            wakeEvents.push(parsed.event_type);
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+
+      const channelId = "channel-a1b2c3d4";
+      owner.upsertManifest(
+        makeManifest({
+          wake_enabled: true,
+          wake_endpoint: "https://relay.hitlrelay.app/api/v1/p2p/wake",
+          wake_token: "test-wake-token",
+          channel_id_hash: computeP2pChannelIdHash(TEST_KEY_V1, channelId),
+          human_members: [
+            {
+              id: "human:uid-shingi",
+              display_name: "Shingi",
+              handle: "shingi",
+              role: "owner",
+            },
+          ],
+        }),
+      );
+
+      const getThreadNeedsYou = (threadId: string) => {
+        const state = owner.getChannelState(channelId) as {
+          threads: Array<{ thread_id: string; needs_you: boolean }>;
+        };
+        const synced = owner.syncThreads(channelId);
+        const stateVal = state.threads.find((t) => t.thread_id === threadId)?.needs_you;
+        const syncVal = synced.threads.find((t) => t.thread_id === threadId)?.needs_you;
+        expect(stateVal).toBe(syncVal);
+        return stateVal;
+      };
+
+      // 1. User tags @BetaPM -> agent completes passively -> thread_complete wake, needs_you === false
+      const open = owner.postMessage({
+        channelId,
+        senderAgentId: "user",
+        content: "@BetaPM check build status",
+      });
+      const threadId = open.thread_id;
+      expect(getThreadNeedsYou(threadId)).toBe(false);
+
+      owner.recordRunEvent({
+        channelId,
+        runId: open.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "Build is green, no action required.",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(wakeEvents).toEqual(["thread_complete"]);
+      expect(getThreadNeedsYou(threadId)).toBe(false);
+
+      // 2. Agent proactively tags @shingi -> preempts thread_complete with action_needed, spawns 0 runs, needs_you === true
+      now += 2_000;
+      const tagged = owner.postMessage({
+        channelId,
+        threadId,
+        senderAgentId: "claude-code:inst-beta",
+        content: "@shingi should we deploy this to staging today?",
+      });
+      expect(tagged.spawned_run_ids).toEqual([]);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(wakeEvents).toEqual(["thread_complete", "action_needed"]);
+      expect(getThreadNeedsYou(threadId)).toBe(true);
+
+      // 3. Subsequent untagged user reply auto-clears needs_you and sticky-routes ONLY to AI agent (Beta PM), never human
+      now += 35_000;
+      const userReply = owner.postMessage({
+        channelId,
+        threadId,
+        senderAgentId: "user",
+        content: "Yes, go ahead and deploy!",
+      });
+      expect(getThreadNeedsYou(threadId)).toBe(false);
+      expect(userReply.spawned_run_ids.length).toBe(1);
+      const runAgentRow = owner
+        .requireDb()
+        .query(`SELECT agent_id FROM thread_runs WHERE run_id = ?`)
+        .get(userReply.spawned_run_ids[0]!) as { agent_id: string };
+      expect(runAgentRow.agent_id).toBe("claude-code:inst-beta");
+
+      // 4. Pending approval also sets needs_you = true and clears on resolution
+      const parked = owner.recordRunEvent({
+        channelId,
+        runId: userReply.spawned_run_ids[0]!,
+        kind: "permission_request",
+        prompt: "Approve deploy command?",
+      });
+      expect(getThreadNeedsYou(threadId)).toBe(true);
+      owner.resolveApproval({
+        channelId,
+        approvalId: parked.approval_id!,
+        optionId: "allow",
+      });
+      expect(getThreadNeedsYou(threadId)).toBe(false);
     });
   });
 });
