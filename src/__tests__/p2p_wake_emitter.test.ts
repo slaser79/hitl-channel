@@ -285,6 +285,7 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
       expect(colNames.has("wake_token")).toBe(true);
       expect(colNames.has("channel_id_hash")).toBe(true);
       expect(colNames.has("wake_seq")).toBe(true);
+      expect(colNames.has("human_members_json")).toBe(true);
 
       const migrated = owner1.getManifestInternal("channel-legacy");
       expect(migrated).not.toBeNull();
@@ -884,8 +885,8 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
 
   // ─── AV4: 30s Per-Channel Debounce & Escalation Bypass ───────────────────
 
-  describe("AV4: 30s per-channel debounce with approval_needed escalation bypass", () => {
-    it("coalesces lower-priority bursts, escalates immediately to approval_needed, and coalesces consecutive approval_needed pings", async () => {
+  describe("AV4: 30s per-channel debounce with priority escalation (thread_complete < action_needed < approval_needed)", () => {
+    it("coalesces same/lower-priority bursts, escalates thread_complete -> action_needed -> approval_needed, and coalesces consecutive same-tier pings", async () => {
       let now = 1_796_890_000_000;
       const { owner, wakeCalls } = createWakeHarness({
         nowMs: () => now,
@@ -910,8 +911,25 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
       expect(wakeCalls.length).toBe(1);
       expect(wakeCalls[0]!.body.event_type).toBe("thread_complete");
 
-      // t = +5s: action_needed inside 30s window -> suppressed
-      now += 5_000;
+      // t = +2s: consecutive thread_complete inside 30s window -> suppressed
+      now += 2_000;
+      const p1b = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: "th-1b",
+        senderAgentId: "user",
+        content: "@foreground task 1b",
+      });
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: p1b.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "Done 1b.",
+      });
+      await flushMicrotasks();
+      expect(wakeCalls.length).toBe(1);
+
+      // t = +5s: action_needed inside 30s window after thread_complete -> ESCALATES IMMEDIATELY! (seq 2)
+      now += 3_000;
       const p2 = owner.postMessage({
         channelId: "channel-a1b2c3d4",
         threadId: "th-2",
@@ -925,10 +943,23 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
         error: "err",
       });
       await flushMicrotasks();
-      expect(wakeCalls.length).toBe(1);
+      expect(wakeCalls.length).toBe(2);
+      expect(wakeCalls[1]!.body.event_type).toBe("action_needed");
+      expect(wakeCalls[1]!.body.seq).toBe(2);
 
-      // t = +6s: approval_needed inside 30s window after thread_complete -> ESCALATES IMMEDIATELY! (seq 2)
-      now += 1_000;
+      // t = +5.5s: consecutive action_needed inside 30s window -> COALESCED / suppressed!
+      now += 500;
+      owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: "th-2",
+        senderAgentId: "claude-code:inst-owner",
+        content: "@user follow-up question while already action_needed",
+      });
+      await flushMicrotasks();
+      expect(wakeCalls.length).toBe(2);
+
+      // t = +6s: approval_needed inside 30s window after action_needed -> ESCALATES IMMEDIATELY! (seq 3)
+      now += 500;
       const p3 = owner.postMessage({
         channelId: "channel-a1b2c3d4",
         threadId: "th-3",
@@ -942,9 +973,9 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
         prompt: "Approve deploy?",
       });
       await flushMicrotasks();
-      expect(wakeCalls.length).toBe(2);
-      expect(wakeCalls[1]!.body.event_type).toBe("approval_needed");
-      expect(wakeCalls[1]!.body.seq).toBe(2);
+      expect(wakeCalls.length).toBe(3);
+      expect(wakeCalls[2]!.body.event_type).toBe("approval_needed");
+      expect(wakeCalls[2]!.body.seq).toBe(3);
 
       // t = +10s (4s after approval): consecutive approval_needed -> COALESCED / suppressed!
       now += 4_000;
@@ -961,10 +992,21 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
         prompt: "Approve second deploy?",
       });
       await flushMicrotasks();
-      expect(wakeCalls.length).toBe(2);
+      expect(wakeCalls.length).toBe(3);
 
-      // t = +36s (30s after the escalation at +6s): debounce expires -> next wake emits! (seq 3)
-      now += 26_000;
+      // t = +12s (6s after approval): action_needed cannot preempt approval_needed -> suppressed!
+      now += 2_000;
+      owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: "th-4",
+        senderAgentId: "claude-code:inst-owner",
+        content: "@user can you also check this?",
+      });
+      await flushMicrotasks();
+      expect(wakeCalls.length).toBe(3);
+
+      // t = +36s (30s after the escalation at +6s): debounce expires -> next wake emits! (seq 4)
+      now += 24_000;
       const p5 = owner.postMessage({
         channelId: "channel-a1b2c3d4",
         threadId: "th-5",
@@ -978,9 +1020,101 @@ describe("SPEC-HITL-APP-10849 Slice 2 — Thread Owner Blind Zero-Content Wake E
         output: "Done 5.",
       });
       await flushMicrotasks();
+      expect(wakeCalls.length).toBe(4);
+      expect(wakeCalls[3]!.body.event_type).toBe("thread_complete");
+      expect(wakeCalls[3]!.body.seq).toBe(4);
+    });
+
+    it("emits action_needed when an agent tags the Human (Owner) via @handle or @user on completion, postMessage, or finalized segment, while passive completion stays thread_complete", async () => {
+      let now = 1_796_891_000_000;
+      const { owner, wakeCalls } = createWakeHarness({
+        nowMs: () => now,
+        wakeDebounceMs: 30_000,
+      });
+      owner.upsertManifest(
+        makeWakeManifest({
+          human_members: [
+            {
+              id: "human:uid-shingi",
+              display_name: "Shingi",
+              handle: "shingi",
+              role: "owner",
+            },
+          ],
+        }),
+      );
+
+      // 1. Agent completes with @shingi -> promotes thread_complete to action_needed (seq 1)
+      const p1 = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: "th-owner-1",
+        senderAgentId: "user",
+        content: "@foreground check release readiness",
+      });
+      const r1 = owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: p1.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "@shingi ready to cut v2.1 — should we proceed?",
+      });
+      expect(r1.spawned_run_ids).toEqual([]);
+      await flushMicrotasks();
+      expect(wakeCalls.length).toBe(1);
+      expect(wakeCalls[0]!.body.event_type).toBe("action_needed");
+      expect(wakeCalls[0]!.body.seq).toBe(1);
+
+      // 2. Proactive agent postMessage with @user -> emits action_needed (seq 2)
+      now += 35_000;
+      const proactive = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: "th-owner-1",
+        senderAgentId: "claude-code:inst-owner",
+        content: "Hey @user, please confirm the staging URL.",
+      });
+      expect(proactive.spawned_run_ids).toEqual([]);
+      await flushMicrotasks();
+      expect(wakeCalls.length).toBe(2);
+      expect(wakeCalls[1]!.body.event_type).toBe("action_needed");
+      expect(wakeCalls[1]!.body.seq).toBe(2);
+
+      // 3. Finalized mid-run agent_message segment with @shingi -> emits action_needed (seq 3)
+      now += 35_000;
+      const p3 = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: "th-owner-2",
+        senderAgentId: "user",
+        content: "@foreground run audit",
+      });
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: p3.spawned_run_ids[0]!,
+        kind: "agent_message",
+        segmentFinal: true,
+        text: "**@shingi:** found a blocker, need your call.",
+      });
+      await flushMicrotasks();
       expect(wakeCalls.length).toBe(3);
-      expect(wakeCalls[2]!.body.event_type).toBe("thread_complete");
+      expect(wakeCalls[2]!.body.event_type).toBe("action_needed");
       expect(wakeCalls[2]!.body.seq).toBe(3);
+
+      // 4. Passive completion without @user/@shingi (or only code-quoted `@user`) -> thread_complete (seq 4)
+      now += 35_000;
+      const p4 = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId: "th-owner-3",
+        senderAgentId: "user",
+        content: "@foreground summarize logs",
+      });
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: p4.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "All green. Note: never wrap `@user` or `@shingi` in backticks.",
+      });
+      await flushMicrotasks();
+      expect(wakeCalls.length).toBe(4);
+      expect(wakeCalls[3]!.body.event_type).toBe("thread_complete");
+      expect(wakeCalls[3]!.body.seq).toBe(4);
     });
   });
 

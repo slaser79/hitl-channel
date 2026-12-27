@@ -579,6 +579,13 @@ export interface P2pChannelMember {
   role_or_description?: string | null;
 }
 
+export interface P2pChannelHumanMember {
+  id: string; // e.g. "human:<userId>" or "human:owner"
+  display_name: string; // e.g. "Shingi" or "User"
+  handle: string; // sanitized handle without leading "@", e.g. "shingi" or "user"
+  role: "owner" | "external";
+}
+
 export type P2pWakeEventType =
   | "approval_needed"
   | "thread_complete"
@@ -596,6 +603,7 @@ export interface P2pChannelManifestFrame {
   turn_depth_limit: number;
   channel_p2p_key: string;
   members: P2pChannelMember[];
+  human_members?: P2pChannelHumanMember[] | null;
   wake_enabled?: boolean;
   wake_endpoint?: string | null;
   wake_token?: string | null;
