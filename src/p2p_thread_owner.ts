@@ -2871,18 +2871,22 @@ export class P2pThreadOwner {
     }
 
     const rows = db
-      .query(
+      .query<
+        {
+          agent_id: string | null;
+          role: string | null;
+          event_type: string;
+          mentions_json: string | null;
+        },
+        [string, string, number]
+      >(
         `SELECT agent_id, role, event_type, mentions_json
          FROM thread_events
          WHERE channel_id = ? AND thread_id = ? AND thread_seq <= ?
+           AND (agent_id IS NOT NULL OR mentions_json IS NOT NULL)
          ORDER BY thread_seq DESC`,
       )
-      .all(params.channelId, params.threadId, params.priorLastSeq) as Array<{
-      agent_id: string | null;
-      role: string | null;
-      event_type: string;
-      mentions_json: string | null;
-    }>;
+      .iterate(params.channelId, params.threadId, params.priorLastSeq);
 
     const resolved: string[] = [];
     const seen = new Set<string>();
@@ -2896,9 +2900,6 @@ export class P2pThreadOwner {
     };
 
     for (const row of rows) {
-      if (addCandidate(row.agent_id)) {
-        break;
-      }
       if (
         (row.role === "user" || row.event_type === "message") &&
         row.mentions_json
@@ -2916,6 +2917,9 @@ export class P2pThreadOwner {
             break;
           }
         }
+      }
+      if (addCandidate(row.agent_id)) {
+        break;
       }
     }
 

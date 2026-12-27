@@ -1576,9 +1576,10 @@ describe("SPEC-HITL-APP-10848 Slice 1A — P2pThreadOwner, Golden Vectors & Peer
         content: "Also include staging telemetry in your check",
       });
       const earlyTargets = spawnedAgentsFor(owner, earlyFollowUp.spawned_run_ids);
-      expect(new Set(earlyTargets)).toEqual(
-        new Set(["claude-code:inst-beta", "claude-code:inst-xo"]),
-      );
+      expect([...earlyTargets].sort()).toEqual([
+        "claude-code:inst-beta",
+        "claude-code:inst-xo",
+      ]);
       expect(earlyTargets).not.toContain("claude-code:inst-mac");
 
       // Complete all active/queued runs for clean turn state
@@ -1602,9 +1603,10 @@ describe("SPEC-HITL-APP-10848 Slice 1A — P2pThreadOwner, Golden Vectors & Peer
         owner,
         postReplyFollowUp.spawned_run_ids,
       );
-      expect(new Set(postReplyTargets)).toEqual(
-        new Set(["claude-code:inst-beta", "claude-code:inst-xo"]),
-      );
+      expect([...postReplyTargets].sort()).toEqual([
+        "claude-code:inst-beta",
+        "claude-code:inst-xo",
+      ]);
       expect(postReplyTargets).not.toContain("claude-code:inst-mac");
 
       for (const runId of postReplyFollowUp.spawned_run_ids) {
@@ -1761,6 +1763,90 @@ describe("SPEC-HITL-APP-10848 Slice 1A — P2pThreadOwner, Golden Vectors & Peer
         "claude-code:inst-4",
         "claude-code:inst-3",
         "claude-code:inst-2",
+      ]);
+    });
+
+    it("ranks newly @mentioned peer ahead of sender on message events at the 4-agent cap boundary", () => {
+      const { owner } = createOwner();
+      const sixMembers: P2pChannelMember[] = Array.from({ length: 6 }, (_, i) => ({
+        agent_id: `claude-code:inst-${i}`,
+        name: `Agent${i}`,
+        system_alias: `a${i}`,
+        kind: "hostAgent",
+        harness: "claude-code",
+        mode: "channel",
+        instance_id: `inst-${i}`,
+        peer_url: `http://100.64.10.${10 + i}:8789`,
+        base_agent_soul: `Agent ${i}`,
+      }));
+      owner.upsertManifest(
+        makeManifest({
+          owner_agent_id: "claude-code:inst-0",
+          lead_agent_id: "claude-code:inst-0",
+          turn_depth_limit: 1,
+          members: sixMembers,
+        }),
+      );
+
+      // Reach turn_depth_limit (depth 0 -> depth 1) so the proactive agent message below
+      // records mentions_json=['claude-code:inst-5'] without spawning a newer run_started row.
+      const open = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        senderAgentId: "user",
+        content: "@a1 start investigation",
+      });
+      const threadId = open.thread_id;
+      const a1Done = owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: open.spawned_run_ids[0]!,
+        kind: "completed",
+        output: "@a2 please check metrics",
+      });
+      owner.recordRunEvent({
+        channelId: "channel-a1b2c3d4",
+        runId: a1Done.spawned_run_ids![0]!,
+        kind: "completed",
+        output: "Metrics checked.",
+      });
+
+      // a1 posts a proactive message mentioning newcomer @a5 (depth 2 > turn_depth_limit 1)
+      const handoffMsg = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "claude-code:inst-1",
+        content: "@a5 looping you in for final sign-off",
+      });
+      expect(handoffMsg.spawned_run_ids).toEqual([]);
+
+      // Three other peers (a2, a3, a4) become the 3 most recently active members,
+      // leaving exactly 1 slot left under the 4-agent cap when scanning hits a1's message row.
+      for (const alias of ["a2", "a3", "a4"]) {
+        const turn = owner.postMessage({
+          channelId: "channel-a1b2c3d4",
+          threadId,
+          senderAgentId: "user",
+          content: `@${alias} share status`,
+        });
+        owner.recordRunEvent({
+          channelId: "channel-a1b2c3d4",
+          runId: turn.spawned_run_ids[0]!,
+          kind: "completed",
+          output: `${alias} ready`,
+        });
+      }
+
+      // Untagged follow-up must rank newly mentioned a5 ahead of sender a1 so a5 takes slot 4
+      const followUp = owner.postMessage({
+        channelId: "channel-a1b2c3d4",
+        threadId,
+        senderAgentId: "user",
+        content: "Proceed when ready",
+      });
+      expect(spawnedAgentsFor(owner, followUp.spawned_run_ids)).toEqual([
+        "claude-code:inst-4",
+        "claude-code:inst-3",
+        "claude-code:inst-2",
+        "claude-code:inst-5",
       ]);
     });
 
