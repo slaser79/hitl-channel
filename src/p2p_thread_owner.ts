@@ -413,6 +413,18 @@ function sanitizeHumanHandle(raw: unknown): string {
   return cleaned.length > 0 ? cleaned : "user";
 }
 
+function sanitizeHumanDisplayName(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[\x00-\x1f\x7f]+/g, "")
+    .trim();
+}
+
+function escapeMarkdownTableCell(raw: string): string {
+  return raw.replace(/\\/g, "\\\\").replace(/\|/g, "\\|");
+}
+
 function sanitizeHumanMembers(raw: unknown): P2pChannelHumanMember[] {
   if (!Array.isArray(raw) || raw.length === 0) {
     return [];
@@ -427,10 +439,7 @@ function sanitizeHumanMembers(raw: unknown): P2pChannelHumanMember[] {
     seenIds.add(id);
 
     const handle = sanitizeHumanHandle(obj.handle);
-    const rawDisplayName =
-      typeof obj.display_name === "string"
-        ? obj.display_name.trim().replace(/[\r\n]+/g, " ")
-        : "";
+    const rawDisplayName = sanitizeHumanDisplayName(obj.display_name);
     const displayName =
       rawDisplayName.length > 0
         ? rawDisplayName
@@ -464,7 +473,7 @@ function resolveHumanOwnerHandle(
 }
 
 const FENCED_CODE_BLOCK_RE = /```[\s\S]*?```|~~~[\s\S]*?~~~/g;
-const INLINE_CODE_SPAN_RE = /(`+)[\s\S]*?\1/g;
+const INLINE_CODE_SPAN_RE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g;
 
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -554,8 +563,9 @@ export function compileTeamPrompt(params: CompileTeamPromptParams): string {
   lines.push("| :--- | :--- | :--- |");
   for (const human of effectiveHumans) {
     const cleanHandle = sanitizeHumanHandle(human.handle);
-    const displayName =
-      human.display_name.trim().replace(/[\r\n]+/g, " ") || "User";
+    const displayName = escapeMarkdownTableCell(
+      sanitizeHumanDisplayName(human.display_name) || "User",
+    );
     const isOwner = human.role === "owner";
     const handleCell = isOwner
       ? cleanHandle.toLowerCase() === "user"
@@ -2496,11 +2506,28 @@ export class P2pThreadOwner {
             existing.wake_endpoint !== wakeEndpoint ||
             existing.channel_id_hash !== channelIdHash));
 
-      const sanitizedHumanMembers = sanitizeHumanMembers(input.human_members);
-      const humanMembersJson =
-        sanitizedHumanMembers.length > 0
-          ? JSON.stringify(sanitizedHumanMembers)
-          : null;
+      let humanMembersJson: string | null;
+      if (input.human_members === undefined) {
+        if (existing) {
+          const existingRow = db
+            .query(
+              `SELECT human_members_json FROM channel_manifests WHERE channel_id = ?`,
+            )
+            .get(channelId) as { human_members_json?: unknown } | null;
+          humanMembersJson =
+            typeof existingRow?.human_members_json === "string"
+              ? existingRow.human_members_json
+              : null;
+        } else {
+          humanMembersJson = null;
+        }
+      } else {
+        const sanitizedHumanMembers = sanitizeHumanMembers(input.human_members);
+        humanMembersJson =
+          sanitizedHumanMembers.length > 0
+            ? JSON.stringify(sanitizedHumanMembers)
+            : null;
+      }
 
       db.query(
         `INSERT INTO channel_manifests (
