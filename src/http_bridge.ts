@@ -1,5 +1,5 @@
 import { mkdir } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, type NetworkInterfaceInfo } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { sendChannelNotification } from "./notification.js";
@@ -1005,6 +1005,8 @@ export interface HttpBridgeOptions {
   replyOutboxInstanceId?: string;
   /** Optional explicit advertised peer URL override (defaults to resolveAdvertisedPeerUrl). */
   peerUrl?: string | null;
+  /** Optional network interface snapshot override for peerUrl discovery (primarily for tests). */
+  networkInterfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>;
   /** Optional SPEC-HITL-APP-10848 SQLite-WAL Thread Owner instance. */
   p2pOwner?: P2pThreadOwner | null;
   /** Optional peer execution hooks for `/p2p/peers/*` routes. */
@@ -1334,15 +1336,25 @@ export function startHttpBridge(
     p2pWakePush: opts?.capabilities?.p2pWakePush ?? Boolean(p2pOwner),
   };
   let boundServerPort = port;
-  const resolveEffectivePeerUrl = (effectivePort: number): string | null => {
+  const resolveEffectivePeerUrl = (
+    effectivePort: number,
+    requestHost?: string | null,
+  ): string | null => {
     if (opts?.peerUrl !== undefined) {
       return opts.peerUrl;
     }
-    const ownerUrl = p2pOwner?.getPeerUrl();
-    if (ownerUrl) {
+    const ownerUrl = p2pOwner?.getPeerUrl() ?? null;
+    if (ownerUrl && !p2pOwner?.isPeerUrlAutoResolved()) {
       return ownerUrl;
     }
-    return resolveAdvertisedPeerUrl(effectivePort);
+    const resolved = resolveAdvertisedPeerUrl(effectivePort, {
+      requestHost,
+      interfaces: opts?.networkInterfaces,
+    });
+    if (resolved) {
+      return resolved;
+    }
+    return ownerUrl;
   };
   const unsubscribeP2pEvents = p2pOwner
     ? p2pOwner.onThreadEvent((frame) => {
@@ -1426,7 +1438,10 @@ export function startHttpBridge(
               mode,
               harness,
               capabilities,
-              peerUrl: resolveEffectivePeerUrl(effectivePort),
+              peerUrl: resolveEffectivePeerUrl(
+                effectivePort,
+                req.headers.get("host"),
+              ),
             }),
             { headers: { "content-type": "application/json" } }
           );
@@ -1877,14 +1892,16 @@ export function startHttpBridge(
         const tokenHash = authResult.tokenHash;
         const deviceKey = authResult.deviceKey;
         const nowIso = new Date().toISOString();
+        const hostHeader = req.headers.get("host") ?? undefined;
         const data: HitlWebSocketData = {
           tokenHash,
           deviceKey,
           connectedAt: nowIso,
           lastSeen: nowIso,
           remoteAddress: server.requestIP(req)?.address,
-          connectedVia: req.headers.get("host") ?? undefined,
-          advertisedUrl: () => resolveEffectivePeerUrl(boundServerPort),
+          connectedVia: hostHeader,
+          advertisedUrl: () =>
+            resolveEffectivePeerUrl(boundServerPort, hostHeader),
         };
         if (server.upgrade(req, { data })) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
@@ -2084,7 +2101,10 @@ export function startHttpBridge(
                 mode,
                 harness,
                 capabilities,
-                peer_url: resolveEffectivePeerUrl(boundServerPort),
+                peer_url: resolveEffectivePeerUrl(
+                  boundServerPort,
+                  typedWs.data.connectedVia,
+                ),
               });
               if (p2pOwner && p2pOwner.isHealthy()) {
                 for (const toolFrame of p2pOwner.getActiveToolProgressFrames()) {
@@ -2141,7 +2161,10 @@ export function startHttpBridge(
                   channel_id: ack.channel_id,
                   manifest_version: ack.manifest_version,
                   peer_url:
-                    ack.peer_url ?? resolveEffectivePeerUrl(boundServerPort),
+                    resolveEffectivePeerUrl(
+                      boundServerPort,
+                      typedWs.data.connectedVia,
+                    ) ?? ack.peer_url,
                   instance_id: ack.instance_id,
                   ...(requestId ? { request_id: requestId } : {}),
                 });

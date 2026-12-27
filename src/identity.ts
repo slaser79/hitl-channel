@@ -210,6 +210,49 @@ export function isDisallowedPeerHostname(hostname: string): boolean {
 export interface ResolvePeerUrlOptions {
   env?: Record<string, string | undefined>;
   interfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>;
+  /**
+   * Optional HTTP `Host` header value from the incoming request or WS upgrade.
+   * Fail-closed: only accepted when it parses cleanly as a hostname bound to
+   * one of this machine's own non-internal routable IPv4 interfaces, and only
+   * within its own tier (Tailscale CGNAT beats other Tailscale IPs; private
+   * LAN beats other LAN IPs only when no Tailscale CGNAT IP exists).
+   */
+  requestHost?: string | null;
+}
+
+const DEDICATED_TAILSCALE_IFACE_RE = /^(tailscale\d*|utun\d*|wg\d*|ts\d*)$/i;
+
+function isDedicatedTailscaleInterface(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  return (
+    DEDICATED_TAILSCALE_IFACE_RE.test(trimmed) ||
+    trimmed.toLowerCase().includes("tailscale")
+  );
+}
+
+function extractRequestHostHostname(requestHost?: string | null): string | null {
+  if (typeof requestHost !== "string") return null;
+  const trimmed = requestHost.trim();
+  if (!trimmed) return null;
+  // Reject whitespace, scheme/path/query/fragment/userinfo characters.
+  if (/[\s/@?#\\]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    const hostname = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    return hostname || null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -219,9 +262,16 @@ export interface ResolvePeerUrlOptions {
  * Precedence:
  * 1. Explicit `HITL_CHANNEL_PEER_URL` env override (validated `http://` or `https://`,
  *    trailing slash stripped, never loopback/unspecified).
- * 2. Non-internal IPv4 in Tailscale CGNAT range `100.64.0.0/10` (`http://<ip>:<port>`).
- * 3. Non-internal private LAN IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
- * 4. `null` (NEVER advertises `127.0.0.1`, `::1`, or `0.0.0.0`).
+ * 2. Caller-verified `requestHost` matching a local non-internal Tailscale CGNAT
+ *    (`100.64.0.0/10`) interface IP (`http://<ip>:<port>`).
+ * 3. Non-internal Tailscale CGNAT IPv4 (`100.64.0.0/10`) on a dedicated Tailscale/
+ *    TUN/WireGuard interface (`tailscale*`, `utun*`, `wg*`, `ts*`, or name containing
+ *    `tailscale`), then any other interface carrying `100.64.0.0/10` (e.g. WSL2
+ *    mirrored `eth*`), deterministically sorted by interface name.
+ * 4. Non-internal private LAN IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`),
+ *    preferring a caller-verified local private LAN `requestHost` only when no
+ *    Tailscale CGNAT IP exists (never downgrading Tailscale to LAN).
+ * 5. `null` (NEVER advertises `127.0.0.1`, `::1`, or `0.0.0.0`).
  */
 export function resolveAdvertisedPeerUrl(
   port: number,
@@ -254,12 +304,15 @@ export function resolveAdvertisedPeerUrl(
     return null;
   }
 
-  const tailscaleIps: string[] = [];
+  const localRoutableIpv4s = new Set<string>();
+  const dedicatedTailscaleIps: string[] = [];
+  const otherTailscaleIps: string[] = [];
   const privateLanIps: string[] = [];
 
   for (const name of Object.keys(ifaces).sort()) {
     const entries = ifaces[name];
     if (!entries) continue;
+    const isDedicatedTs = isDedicatedTailscaleInterface(name);
     for (const entry of entries) {
       if (!entry || entry.internal) continue;
       const isV4 = entry.family === "IPv4" || (entry.family as unknown) === 4;
@@ -267,18 +320,49 @@ export function resolveAdvertisedPeerUrl(
       const addr = entry.address.trim();
       if (!addr || isDisallowedPeerHostname(addr)) continue;
       if (isTailscaleCgnatIpv4(addr)) {
-        tailscaleIps.push(addr);
+        localRoutableIpv4s.add(addr);
+        if (isDedicatedTs) {
+          dedicatedTailscaleIps.push(addr);
+        } else {
+          otherTailscaleIps.push(addr);
+        }
       } else if (isPrivateLanIpv4(addr)) {
+        localRoutableIpv4s.add(addr);
         privateLanIps.push(addr);
       }
     }
   }
 
-  if (tailscaleIps.length > 0) {
-    return `http://${tailscaleIps[0]}:${port}`;
+  const reqHostname = extractRequestHostHostname(opts?.requestHost);
+  const verifiedReqHost =
+    reqHostname &&
+    !isDisallowedPeerHostname(reqHostname) &&
+    localRoutableIpv4s.has(reqHostname)
+      ? reqHostname
+      : null;
+
+  // Priority #2: caller-verified local Tailscale CGNAT IP wins within Tailscale tier.
+  if (verifiedReqHost && isTailscaleCgnatIpv4(verifiedReqHost)) {
+    return `http://${verifiedReqHost}:${port}`;
+  }
+
+  // Priority #3: dedicated Tailscale/TUN/WireGuard adapter before mirrored/other adapters.
+  if (dedicatedTailscaleIps.length > 0) {
+    return `http://${dedicatedTailscaleIps[0]}:${port}`;
+  }
+  if (otherTailscaleIps.length > 0) {
+    return `http://${otherTailscaleIps[0]}:${port}`;
+  }
+
+  // Priority #4: private LAN (only when no Tailscale CGNAT IP exists), preferring
+  // caller-verified local private LAN requestHost when matched.
+  if (verifiedReqHost && isPrivateLanIpv4(verifiedReqHost)) {
+    return `http://${verifiedReqHost}:${port}`;
   }
   if (privateLanIps.length > 0) {
     return `http://${privateLanIps[0]}:${port}`;
   }
+
+  // Priority #5: no routable non-internal address found.
   return null;
 }

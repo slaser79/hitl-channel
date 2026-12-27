@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { writeFileSync } from "node:fs";
+import type { NetworkInterfaceInfo } from "node:os";
 import { join } from "node:path";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
@@ -102,6 +103,7 @@ describe("SPEC-HITL-APP-10848 Slice 1A — HTTP & WS Bridge P2P Routes", () => {
     instanceId?: string;
     selfAgentId?: string;
     peerUrl?: string | null;
+    networkInterfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>;
     corruptDb?: boolean;
     omitOwner?: boolean;
     onP2pPeerRunStart?: P2pPeerHandler;
@@ -128,6 +130,7 @@ describe("SPEC-HITL-APP-10848 Slice 1A — HTTP & WS Bridge P2P Routes", () => {
     const server = startHttpBridge(mockServer(), {
       port: 0,
       peerUrl: opts?.peerUrl,
+      networkInterfaces: opts?.networkInterfaces,
       p2pOwner: owner,
       onP2pPeerRunStart: opts?.onP2pPeerRunStart,
       onP2pPeerRunMessage: opts?.onP2pPeerRunMessage,
@@ -543,5 +546,156 @@ describe("SPEC-HITL-APP-10848 Slice 1A — HTTP & WS Bridge P2P Routes", () => {
     await waitFor(() => peerCancels.length === 1);
     expect(peerCancels[0]!.stop_generation).toBe(1);
     expect(peerCancels[0]!.close_session).toBe(true);
+  });
+
+  it("advertises WSL2 tailscale0 over mirrored eth0 and honors caller-verified Tailscale Host header on /instance, WS hello, and manifest ack", async () => {
+    function iface(
+      address: string,
+      internal = false,
+      family: "IPv4" | "IPv6" = "IPv4",
+    ): NetworkInterfaceInfo {
+      return {
+        address,
+        netmask: family === "IPv4" ? "255.255.255.0" : "ffff:ffff:ffff:ffff::",
+        family,
+        mac: "00:00:00:00:00:00",
+        internal,
+        cidr: `${address}/24`,
+      } as NetworkInterfaceInfo;
+    }
+
+    const savedPeerEnv = process.env.HITL_CHANNEL_PEER_URL;
+    delete process.env.HITL_CHANNEL_PEER_URL;
+    cleanups.push(() => {
+      if (savedPeerEnv !== undefined) {
+        process.env.HITL_CHANNEL_PEER_URL = savedPeerEnv;
+      } else {
+        delete process.env.HITL_CHANNEL_PEER_URL;
+      }
+    });
+
+    const wslAndDualTailscaleIfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = {
+      lo: [iface("127.0.0.1", true)],
+      en0: [iface("192.168.1.50", false)],
+      eth0: [iface("100.75.35.94", false)],
+      tailscale0: [iface("100.117.217.90", false)],
+      utun4: [iface("100.120.50.104", false)],
+    };
+
+    const { baseUrl, server, owner } = createBridgeWithOwner({
+      networkInterfaces: wslAndDualTailscaleIfaces,
+    });
+    const port = server.port!;
+    // Simulate server.ts / daemon.ts boot-time auto-resolved peerUrl
+    owner!.setPeerUrl(`http://100.117.217.90:${port}`, { autoResolved: true });
+
+    // 1. Default GET /instance (Host: 127.0.0.1:<port>) picks tailscale0 over eth0
+    const defaultRes = await fetch(`${baseUrl}/instance`);
+    expect(defaultRes.status).toBe(200);
+    expect(((await defaultRes.json()) as Record<string, unknown>).peerUrl).toBe(
+      `http://100.117.217.90:${port}`,
+    );
+
+    // 2. Caller-verified local Tailscale Host header wins over boot-time auto-resolved IP
+    const verifiedTsRes = await fetch(`${baseUrl}/instance`, {
+      headers: { host: `100.120.50.104:${port}` },
+    });
+    expect(verifiedTsRes.status).toBe(200);
+    expect(
+      ((await verifiedTsRes.json()) as Record<string, unknown>).peerUrl,
+    ).toBe(`http://100.120.50.104:${port}`);
+
+    // 3. Local LAN Host header does NOT downgrade Tailscale peerUrl
+    const lanRes = await fetch(`${baseUrl}/instance`, {
+      headers: { host: `192.168.1.50:${port}` },
+    });
+    expect(lanRes.status).toBe(200);
+    expect(((await lanRes.json()) as Record<string, unknown>).peerUrl).toBe(
+      `http://100.117.217.90:${port}`,
+    );
+
+    // 4. Spoofed / external / unbound CGNAT Host headers are ignored (fail-closed)
+    for (const badHost of [
+      `100.99.99.99:${port}`,
+      `8.8.8.8:${port}`,
+      `evil.com:${port}`,
+    ]) {
+      const spoofRes = await fetch(`${baseUrl}/instance`, {
+        headers: { host: badHost },
+      });
+      expect(spoofRes.status).toBe(200);
+      expect(((await spoofRes.json()) as Record<string, unknown>).peerUrl).toBe(
+        `http://100.117.217.90:${port}`,
+      );
+    }
+
+    // 5. WS upgrade with caller-verified Tailscale Host propagates into WS hello & manifest ack
+    const wsFrames: Array<Record<string, unknown>> = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?api_key=${API_KEY}`, {
+      headers: { Host: `100.120.50.104:${port}` },
+    } as unknown as string[]);
+    cleanups.push(() => ws.close());
+    await new Promise<void>((resolve, reject) => {
+      ws.onopen = () => resolve();
+      ws.onerror = (e) => reject(e);
+    });
+    ws.onmessage = (ev) => {
+      wsFrames.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+    };
+
+    ws.send(
+      JSON.stringify({
+        type: "client_hello",
+        proto: 4,
+        features: ["p2p_channels"],
+      }),
+    );
+    await waitFor(() => wsFrames.some((f) => f.type === "hello"));
+    const hello = wsFrames.find((f) => f.type === "hello")!;
+    expect(hello.peer_url).toBe(`http://100.120.50.104:${port}`);
+
+    ws.send(
+      JSON.stringify({
+        type: "p2p_channel_manifest",
+        request_id: "req-host-ack",
+        channel_id: "ch-host-ack",
+        manifest_version: 1,
+        name: "empire-leads",
+        lead_agent_id: "claude-code:inst-owner",
+        owner_agent_id: "claude-code:inst-owner",
+        turn_depth_limit: 4,
+        channel_p2p_key: P2P_KEY,
+        members: makeMembers(
+          `http://100.120.50.104:${port}`,
+          `http://100.117.217.90:${port}`,
+        ),
+      }),
+    );
+    await waitFor(() =>
+      wsFrames.some((f) => f.type === "p2p_channel_manifest_ack"),
+    );
+    const ack = wsFrames.find((f) => f.type === "p2p_channel_manifest_ack")!;
+    expect(ack.peer_url).toBe(`http://100.120.50.104:${port}`);
+
+    // 6. Explicit HITL_CHANNEL_PEER_URL env override beats Host header on /instance
+    process.env.HITL_CHANNEL_PEER_URL = "https://wsl-box.tail99.ts.net:8789/";
+    const envOverrideRes = await fetch(`${baseUrl}/instance`, {
+      headers: { host: `100.120.50.104:${port}` },
+    });
+    expect(envOverrideRes.status).toBe(200);
+    expect(
+      ((await envOverrideRes.json()) as Record<string, unknown>).peerUrl,
+    ).toBe("https://wsl-box.tail99.ts.net:8789");
+    delete process.env.HITL_CHANNEL_PEER_URL;
+
+    // 7. Explicit non-auto-resolved owner.setPeerUrl(...) (used by tests) is preserved intact
+    owner!.setPeerUrl(`http://127.0.0.1:${port}`);
+    const explicitOwnerRes = await fetch(`${baseUrl}/instance`, {
+      headers: { host: `100.120.50.104:${port}` },
+    });
+    expect(explicitOwnerRes.status).toBe(200);
+    expect(
+      ((await explicitOwnerRes.json()) as Record<string, unknown>).peerUrl,
+    ).toBe(`http://127.0.0.1:${port}`);
   });
 });

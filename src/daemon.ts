@@ -508,11 +508,13 @@ export async function startDaemon(
       manager.handleP2pRunCancel(payload, verified),
   });
   const actualPort = httpServer.port ?? requestedPort;
-  p2pOwner.setPeerUrl(
-    options.peerUrl !== undefined
-      ? options.peerUrl
-      : resolveAdvertisedPeerUrl(actualPort),
-  );
+  if (options.peerUrl !== undefined) {
+    p2pOwner.setPeerUrl(options.peerUrl);
+  } else {
+    p2pOwner.setPeerUrl(resolveAdvertisedPeerUrl(actualPort), {
+      autoResolved: true,
+    });
+  }
 
   const useMdns = options.enableMdns !== false;
   if (useMdns) {

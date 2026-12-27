@@ -176,7 +176,9 @@ if (process.env.BUN_ENV !== "test" && process.env.NODE_ENV !== "test") {
     onP2pPeerRunCancel: (payload) =>
       p2pOwner!.handleChannelModePeerRunCancel(payload),
   });
-  p2pOwner.setPeerUrl(resolveAdvertisedPeerUrl(httpServer.port ?? PORT));
+  p2pOwner.setPeerUrl(resolveAdvertisedPeerUrl(httpServer.port ?? PORT), {
+    autoResolved: true,
+  });
 
   // Belt-and-braces: if stdin already reached end while we were awaiting the
   // transport / HTTP bridge, the `end` event has already fired and our late

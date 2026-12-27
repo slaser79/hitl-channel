@@ -1321,6 +1321,155 @@ describe("SPEC-HITL-APP-10848 Slice 1A — P2pThreadOwner, Golden Vectors & Peer
       ).toBeNull();
     });
 
+    it("prefers dedicated Tailscale/TUN/WireGuard interfaces over mirrored/generic adapters across WSL2, macOS, and Windows", () => {
+      // WSL2 mirrored networking: Windows mirrored Tailscale on eth0/eth2 sorts alphabetically before tailscale0
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            lo: [iface("127.0.0.1", true)],
+            eth0: [iface("100.75.35.94", false)],
+            eth2: [iface("100.75.35.95", false)],
+            tailscale0: [iface("100.117.217.90", false)],
+          },
+        }),
+      ).toBe("http://100.117.217.90:8789");
+
+      // macOS: utun4 beats en0 carrying a CGNAT IP
+      expect(
+        resolveAdvertisedPeerUrl(8790, {
+          env: {},
+          interfaces: {
+            en0: [iface("100.75.1.1", false)],
+            utun4: [iface("100.120.50.104", false)],
+          },
+        }),
+      ).toBe("http://100.120.50.104:8790");
+
+      // Windows: "Tailscale" / "Tailscale Tunnel" beats "Ethernet"
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            Ethernet: [iface("100.75.1.1", false)],
+            Tailscale: [iface("100.117.217.90", false)],
+          },
+        }),
+      ).toBe("http://100.117.217.90:8789");
+
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            Ethernet: [iface("100.75.1.1", false)],
+            "Tailscale Tunnel": [iface("100.117.217.91", false)],
+          },
+        }),
+      ).toBe("http://100.117.217.91:8789");
+
+      // WireGuard / ts* dedicated adapters beat generic adapters
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            eth0: [iface("100.75.1.1", false)],
+            wg0: [iface("100.80.1.2", false)],
+          },
+        }),
+      ).toBe("http://100.80.1.2:8789");
+
+      // Falls back to otherTailscaleIps when only non-dedicated adapters carry 100.64.0.0/10
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            en0: [iface("192.168.1.50", false)],
+            eth0: [iface("100.75.35.94", false)],
+          },
+        }),
+      ).toBe("http://100.75.35.94:8789");
+    });
+
+    it("honors caller-verified requestHost within its own tier, fails closed on spoofed/disallowed hosts, and preserves HITL_CHANNEL_PEER_URL override", () => {
+      const dualTailscaleAndLan: NodeJS.Dict<NetworkInterfaceInfo[]> = {
+        lo0: [iface("127.0.0.1", true), iface("::1", true, "IPv6")],
+        en0: [iface("192.168.1.50", false)],
+        eth0: [iface("100.75.35.94", false)],
+        tailscale0: [iface("100.64.10.1", false)],
+        utun4: [iface("100.117.217.90", false)],
+      };
+
+      // Local Tailscale requestHost beats alphabetically-earlier dedicated Tailscale interface
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: dualTailscaleAndLan,
+          requestHost: "100.117.217.90:8789",
+        }),
+      ).toBe("http://100.117.217.90:8789");
+
+      // Local Tailscale requestHost without explicit port uses server's port
+      expect(
+        resolveAdvertisedPeerUrl(8791, {
+          env: {},
+          interfaces: dualTailscaleAndLan,
+          requestHost: "100.117.217.90",
+        }),
+      ).toBe("http://100.117.217.90:8791");
+
+      // Local private LAN requestHost MUST NOT downgrade an available Tailscale peerUrl
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: dualTailscaleAndLan,
+          requestHost: "192.168.1.50:8789",
+        }),
+      ).toBe("http://100.64.10.1:8789");
+
+      // Local private LAN requestHost DOES win over other LAN interfaces when NO Tailscale IP exists
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: {},
+          interfaces: {
+            en0: [iface("192.168.1.50", false)],
+            en1: [iface("10.0.4.15", false)],
+          },
+          requestHost: "10.0.4.15:8789",
+        }),
+      ).toBe("http://10.0.4.15:8789");
+
+      // Spoofed, external, unbound CGNAT, loopback, and malformed requestHost values are ignored (fail-closed)
+      for (const badHost of [
+        "8.8.8.8:8789",
+        "100.99.99.99:8789",
+        "127.0.0.1:8789",
+        "[::1]:8789",
+        "0.0.0.0:8789",
+        "evil.com",
+        "evil.com:8789",
+        "user@100.117.217.90:8789",
+        "100.117.217.90:8789/pwn",
+        "100.117.217.90:99999",
+      ]) {
+        expect(
+          resolveAdvertisedPeerUrl(8789, {
+            env: {},
+            interfaces: dualTailscaleAndLan,
+            requestHost: badHost,
+          }),
+        ).toBe("http://100.64.10.1:8789");
+      }
+
+      // Explicit HITL_CHANNEL_PEER_URL always overrides requestHost and interfaces
+      expect(
+        resolveAdvertisedPeerUrl(8789, {
+          env: { HITL_CHANNEL_PEER_URL: "https://mac.tail123.ts.net:8789/" },
+          interfaces: dualTailscaleAndLan,
+          requestHost: "100.117.217.90:8789",
+        }),
+      ).toBe("https://mac.tail123.ts.net:8789");
+    });
+
     it("includes peerUrl in mDNS TXT records when non-null and omits when null", () => {
       const published: Array<Record<string, unknown>> = [];
       const publishSpy = spyOn(Bonjour.prototype, "publish").mockImplementation(

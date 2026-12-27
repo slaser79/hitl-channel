@@ -1308,6 +1308,7 @@ export class P2pThreadOwner {
   private storeError: P2pStoreUnavailableError | null = null;
   private selfAgentId: string | null;
   private peerUrl: string | null;
+  private peerUrlAutoResolved = false;
   private readonly nowMs: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly hasCustomFetchFn: boolean;
@@ -1673,12 +1674,20 @@ export class P2pThreadOwner {
     return !this.closed && this.db !== null && this.storeError === null;
   }
 
-  setPeerUrl(peerUrl: string | null): void {
+  setPeerUrl(
+    peerUrl: string | null,
+    opts?: { autoResolved?: boolean },
+  ): void {
     this.peerUrl = peerUrl;
+    this.peerUrlAutoResolved = Boolean(opts?.autoResolved);
   }
 
   getPeerUrl(): string | null {
     return this.peerUrl;
+  }
+
+  isPeerUrlAutoResolved(): boolean {
+    return this.peerUrlAutoResolved;
   }
 
   setSelfAgentId(agentId: string | null): void {
