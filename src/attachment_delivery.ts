@@ -33,12 +33,12 @@ export function sanitizeAttachmentFileName(
   // Normalize Windows separators then take basename (handles absolute + ../).
   // Note: on some platforms basename("/") is "/" (not ""); strip separators
   // explicitly so join(inbox, name) can never collapse to the inbox dir.
-  const base = basename(fileName.replace(/\\/g, "/").replace(/[\r\n]+/g, " "));
+  const base = basename(fileName.replace(/\\/g, "/"));
   const cleaned = base
     .replace(/^\.+/, "")
     .replace(/\0/g, "")
     .replace(/[/\\]/g, "");
-  if (!cleaned.trim() || cleaned === "." || cleaned === "..") return fallback;
+  if (!cleaned || cleaned === "." || cleaned === "..") return fallback;
   return cleaned;
 }
 
@@ -105,7 +105,7 @@ function saveToInbox(attachment: HitlAttachment): string | null {
   const fileName = sanitizeAttachmentFileName(
     attachment.fileName,
     `${isImage ? "img" : "file"}_${Date.now()}.${ext}`,
-  );
+  ).replace(/[\r\n]+/g, "_");
   const inboxDir = resolve(
     process.env.HOME?.trim() || homedir(),
     ".claude",
