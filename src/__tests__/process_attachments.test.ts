@@ -133,7 +133,7 @@ describe("processAttachments (unit — AV1–AV4)", () => {
     }
   });
 
-  it("AV4: attachment without data is skipped with stderr warning; message still delivered", async () => {
+  it("AV4: attachment without data is skipped with stderr warning; message still delivered with a note per attachment", async () => {
     const stderrChunks: string[] = [];
     const origWrite = process.stderr.write.bind(process.stderr);
     process.stderr.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
@@ -160,7 +160,8 @@ describe("processAttachments (unit — AV1–AV4)", () => {
         } as { type: string; media_type: string; data: string; fileName: string },
       ]);
 
-      expect(content).toBe("text only survives");
+      expect(content.startsWith("text only survives\n\n")).toBe(true);
+      expect(content.match(/\[Attachment not included: "(empty|nodata)\.json"/g)).toHaveLength(2);
       expect(content).not.toContain("[File:");
       const warning = stderrChunks.join("");
       expect(warning).toMatch(/Skipping attachment \(missing data\)/);
