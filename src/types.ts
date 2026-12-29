@@ -459,6 +459,7 @@ export interface HostRunStartFrame {
   message_hop: number;
   stream_deltas?: boolean;
   request_id?: string;
+  attachments?: HitlAttachment[];
 }
 
 export interface HostRunMessageFrame {
@@ -475,6 +476,7 @@ export interface HostRunMessageFrame {
   option_id?: string;
   answers?: QuestionAnswer[];
   cancelled?: boolean;
+  attachments?: HitlAttachment[];
 }
 
 export interface HostRunCancelFrame {

@@ -6643,7 +6643,11 @@ export class AcpSessionManager {
         ts: new Date(this.nowMs()).toISOString(),
       });
 
-      void this.queueTurnForSession(sessionId, prompt, {
+      const promptWithFiles = await this.processAttachmentsFn(
+        prompt,
+        frame.attachments,
+      );
+      void this.queueTurnForSession(sessionId, promptWithFiles, {
         runId,
         allowSteer: true,
       });
@@ -6881,12 +6885,15 @@ export class AcpSessionManager {
     }
 
     if (frame.kind === "agent_message") {
-      const text = typeof frame.text === "string" ? frame.text : "";
-      if (!text.trim()) return { accepted: false, reason: "empty_message" };
+      const rawText = typeof frame.text === "string" ? frame.text : "";
+      if (!rawText.trim() && !frame.attachments?.length) {
+        return { accepted: false, reason: "empty_message" };
+      }
       if (!this.workerSessions.has(acpSessionId)) {
         return { accepted: false, reason: "unknown_run_or_session" };
       }
       if (eventId) this.recordInboundEventId(eventId);
+      const text = await this.processAttachmentsFn(rawText, frame.attachments);
       const senderAttr = frame.sender_agent_id
         ? ` sender_agent_id="${frame.sender_agent_id}"`
         : "";

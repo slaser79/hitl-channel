@@ -34,6 +34,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { dirname, join } from "node:path";
+import { withTeamAttachments } from "./attachment_delivery.js";
 import { assertTestStatePath, getChannelHome } from "./channel_home.js";
 import type {
   HitlAttachment,
@@ -1374,6 +1375,14 @@ interface OutboundDispatchTask {
   steerFallback?: SteerFallbackContext;
 }
 
+function hostOfUrl(url: string | null | undefined): string | null {
+  try {
+    return url ? new URL(url).hostname : null;
+  } catch {
+    return null;
+  }
+}
+
 function supportsMidTurnSteering(member: P2pChannelMember): boolean {
   if (member.kind !== "hostAgent") return false;
   if (member.mid_turn_steering === false) return false;
@@ -1980,6 +1989,19 @@ export class P2pThreadOwner {
     if (this.selfAgentId && member.agent_id === this.selfAgentId) return true;
     if (member.instance_id && member.instance_id === this.instanceId) return true;
     return false;
+  }
+
+  /** Whether `member` runs on this computer and can open files saved here. */
+  private sharesFilesWith(
+    member: P2pChannelMember,
+    manifest: StoredChannelManifest,
+  ): boolean {
+    if (member.kind !== "hostAgent") return false;
+    if (this.isSelfMember(member)) return true;
+    const host = hostOfUrl(member.peer_url);
+    if (!host) return false;
+    const self = manifest.members.find((m) => this.isSelfMember(m));
+    return host === hostOfUrl(this.peerUrl) || host === hostOfUrl(self?.peer_url);
   }
 
   private isOwnerForManifestInput(
@@ -3500,6 +3522,7 @@ export class P2pThreadOwner {
       stopGeneration: number;
       targetMember: P2pChannelMember;
       incomingPrompt: string;
+      attachments?: HitlAttachment[];
       triggerMessageId: string;
       depth: number;
       isUserInitiated: boolean;
@@ -3518,7 +3541,6 @@ export class P2pThreadOwner {
       threadTitle,
       stopGeneration,
       targetMember,
-      incomingPrompt,
       triggerMessageId,
       depth,
       isUserInitiated,
@@ -3531,6 +3553,12 @@ export class P2pThreadOwner {
       outboundDispatches,
     } = params;
 
+    const incomingPrompt = withTeamAttachments(
+      params.incomingPrompt,
+      params.attachments,
+      this.sharesFilesWith(targetMember, manifest),
+      senderName,
+    );
     const isDepthExceeded = depth >= manifest.turn_depth_limit;
     const systemPrompt = compileTeamPrompt({
       baseAgentSoul: targetMember.base_agent_soul ?? "",
@@ -4465,6 +4493,7 @@ export class P2pThreadOwner {
           stopGeneration: threadRow.stop_generation,
           targetMember,
           incomingPrompt: content,
+          attachments: input.attachments,
           triggerMessageId: messageId,
           depth: nextDepth,
           isUserInitiated: isUser,
@@ -5062,6 +5091,7 @@ export class P2pThreadOwner {
               stopGeneration: threadRow.stop_generation,
               targetMember: peerMember,
               incomingPrompt: finalContent,
+              attachments: input.attachments,
               triggerMessageId: completedMessageId ?? input.runId,
               depth: nextDepth,
               isUserInitiated: false,
@@ -5298,6 +5328,7 @@ export class P2pThreadOwner {
                 stopGeneration: threadRow.stop_generation,
                 targetMember: peerMember,
                 incomingPrompt: segText,
+                attachments: input.attachments,
                 triggerMessageId: segMessageId,
                 depth: nextDepth,
                 isUserInitiated: false,

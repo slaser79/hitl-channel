@@ -1,7 +1,6 @@
-import { mkdir } from "node:fs/promises";
-import { homedir, type NetworkInterfaceInfo } from "node:os";
-import { basename, join, resolve, sep } from "node:path";
+import type { NetworkInterfaceInfo } from "node:os";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { withAttachmentFiles } from "./attachment_delivery.js";
 import { sendChannelNotification } from "./notification.js";
 import { ChoicesPayload, HitlAttachment, HitlMessage, HitlWebSocket, HitlWebSocketData, HostRunEventOption, InstanceCapabilities, P2pChannelManifestFrame, QuestionAnswer, QuestionSpec, ReplyPayload, ToolStepSummary } from "./types.js";
 import { createPairingRequest, consumePairingCode, validatePairingCode } from "./pairing.js";
@@ -24,6 +23,8 @@ import {
   type P2pVerifiedRequest,
   readBoundedBody,
 } from "./p2p_thread_owner.js";
+
+export { sanitizeAttachmentFileName } from "./attachment_delivery.js";
 
 export const clients = new Set<HitlWebSocket>();
 
@@ -649,42 +650,6 @@ export async function drainBufferToClient(
 }
 
 /**
- * Sanitize a phone-supplied attachment filename so it cannot escape the
- * inbox directory via path traversal (inbound sibling of #25 outbound
- * allowlist hardening). Basename-only; strip leading dots / null bytes /
- * residual path separators. Falls back to `fallback` when the result is
- * empty or not a safe single path segment.
- */
-export function sanitizeAttachmentFileName(
-  fileName: string | undefined,
-  fallback: string,
-): string {
-  if (!fileName || typeof fileName !== "string") return fallback;
-  // Normalize Windows separators then take basename (handles absolute + ../).
-  // Note: on some platforms basename("/") is "/" (not ""); strip separators
-  // explicitly so join(inbox, name) can never collapse to the inbox dir.
-  const base = basename(fileName.replace(/\\/g, "/"));
-  const cleaned = base
-    .replace(/^\.+/, "")
-    .replace(/\0/g, "")
-    .replace(/[/\\]/g, "");
-  if (!cleaned || cleaned === "." || cleaned === "..") return fallback;
-  return cleaned;
-}
-
-function extensionFromMediaType(
-  mediaType: string | undefined,
-  isImage: boolean,
-): string {
-  const raw = mediaType?.includes("/")
-    ? (mediaType.split("/")[1]?.split(";")[0] ?? "")
-    : "";
-  const ext = raw.replace(/[^a-zA-Z0-9]/g, "");
-  if (ext) return ext;
-  return isImage ? "jpg" : "bin";
-}
-
-/**
  * Save attachments (images + files) to the inbox directory and return
  * updated content with file paths appended as `[Image: …]` / `[File: …]`.
  *
@@ -696,87 +661,7 @@ export async function processAttachments(
   message: string,
   attachments?: HitlAttachment[],
 ): Promise<string> {
-  if (!attachments || attachments.length === 0) return message;
-
-  const inboxDir = join(
-    process.env.HOME?.trim() || homedir(),
-    ".claude",
-    "channels",
-    "hitl-channel",
-    "inbox",
-  );
-  await mkdir(inboxDir, { recursive: true });
-  const resolvedInbox = resolve(inboxDir);
-
-  let contentForNotification = message;
-
-  for (const attachment of attachments) {
-    if (!attachment || typeof attachment !== "object") {
-      process.stderr.write(
-        `[hitl-channel] Skipping attachment (invalid entry)\n`,
-      );
-      continue;
-    }
-
-    if (!attachment.data || typeof attachment.data !== "string") {
-      process.stderr.write(
-        `[hitl-channel] Skipping attachment (missing data): type=${attachment.type ?? "unknown"} fileName=${attachment.fileName ?? "(none)"}\n`,
-      );
-      continue;
-    }
-
-    const isImage = attachment.type === "image";
-    const ext = extensionFromMediaType(attachment.media_type, isImage);
-    const fallback = isImage
-      ? `img_${Date.now()}.${ext}`
-      : `file_${Date.now()}.${ext}`;
-    const fileName = sanitizeAttachmentFileName(attachment.fileName, fallback);
-    // Reject residual separator / empty segments even if sanitize regresses.
-    if (!fileName || fileName.includes("/") || fileName.includes("\\")) {
-      process.stderr.write(
-        `[hitl-channel] Skipping attachment (unsafe fileName after sanitize): fileName=${fileName}\n`,
-      );
-      continue;
-    }
-    const filePath = join(inboxDir, fileName);
-    const resolvedPath = resolve(filePath);
-
-    // Only allow strict child files of the inbox — not the inbox dir itself
-    // (e.g. join(inbox, "/") / join(inbox, "") collapsing to inboxDir) and
-    // not anything outside it.
-    const inboxPrefix = resolvedInbox.endsWith(sep)
-      ? resolvedInbox
-      : resolvedInbox + sep;
-    const isStrictChild =
-      resolvedPath.startsWith(inboxPrefix) &&
-      resolvedPath.length > inboxPrefix.length;
-    if (!isStrictChild) {
-      process.stderr.write(
-        `[hitl-channel] Skipping attachment (path not a strict inbox child): fileName=${fileName}\n`,
-      );
-      continue;
-    }
-
-    let buffer: Buffer;
-    try {
-      buffer = Buffer.from(attachment.data, "base64");
-    } catch (err) {
-      process.stderr.write(
-        `[hitl-channel] Skipping attachment (base64 decode failed): fileName=${fileName} ${err instanceof Error ? err.message : err}\n`,
-      );
-      continue;
-    }
-
-    await Bun.write(filePath, buffer);
-
-    const marker = isImage ? "Image" : "File";
-    contentForNotification += `\n\n[${marker}: ${filePath}]`;
-    process.stderr.write(
-      `[hitl-channel] Saved ${isImage ? "image" : "file"}: ${filePath} (${buffer.length} bytes)\n`,
-    );
-  }
-
-  return contentForNotification;
+  return withAttachmentFiles(message, attachments);
 }
 
 export type InteractionMode = "voice" | "text";
