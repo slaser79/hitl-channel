@@ -3557,6 +3557,7 @@ export class P2pThreadOwner {
       params.incomingPrompt,
       params.attachments,
       this.sharesFilesWith(targetMember, manifest),
+      senderName,
     );
     const isDepthExceeded = depth >= manifest.turn_depth_limit;
     const systemPrompt = compileTeamPrompt({

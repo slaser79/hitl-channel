@@ -3,6 +3,7 @@
  * local inbox, as text inside the message, or as a note that one is missing.
  * An attachment is never dropped without a word to the recipient.
  */
+import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve, sep } from "node:path";
@@ -32,12 +33,12 @@ export function sanitizeAttachmentFileName(
   // Normalize Windows separators then take basename (handles absolute + ../).
   // Note: on some platforms basename("/") is "/" (not ""); strip separators
   // explicitly so join(inbox, name) can never collapse to the inbox dir.
-  const base = basename(fileName.replace(/\\/g, "/"));
+  const base = basename(fileName.replace(/\\/g, "/").replace(/[\r\n]+/g, " "));
   const cleaned = base
     .replace(/^\.+/, "")
     .replace(/\0/g, "")
     .replace(/[/\\]/g, "");
-  if (!cleaned || cleaned === "." || cleaned === "..") return fallback;
+  if (!cleaned.trim() || cleaned === "." || cleaned === "..") return fallback;
   return cleaned;
 }
 
@@ -77,14 +78,24 @@ function warnSkipped(reason: string, detail = ""): void {
   process.stderr.write(`[hitl-channel] Skipping attachment (${reason})${detail}\n`);
 }
 
+/** The attachment's content, or null when it is missing or damaged. */
+function decodeBytes(attachment: HitlAttachment): Buffer | null {
+  if (!attachment.data || typeof attachment.data !== "string") return null;
+  const data = attachment.data.replace(/\s+/g, "");
+  // Buffer.from skips what it cannot read, so check the text first.
+  if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return null;
+  return Buffer.from(data, "base64");
+}
+
 /**
  * Saves one attachment to the inbox and returns its `[Image: …]` / `[File: …]`
  * marker, or null when it cannot be saved.
  */
 function saveToInbox(attachment: HitlAttachment): string | null {
-  if (!attachment.data || typeof attachment.data !== "string") {
+  const bytes = decodeBytes(attachment);
+  if (!bytes) {
     warnSkipped(
-      "missing data",
+      attachment.data ? "damaged data" : "missing data",
       `: type=${attachment.type ?? "unknown"} fileName=${attachment.fileName ?? "(none)"}`,
     );
     return null;
@@ -109,7 +120,6 @@ function saveToInbox(attachment: HitlAttachment): string | null {
   }
   try {
     mkdirSync(inboxDir, { recursive: true });
-    const bytes = Buffer.from(attachment.data, "base64");
     const path = writeWithoutOverwriting(inboxDir, fileName, bytes);
     process.stderr.write(
       `[hitl-channel] Saved ${isImage ? "image" : "file"}: ${path} (${bytes.length} bytes)\n`,
@@ -124,18 +134,33 @@ function saveToInbox(attachment: HitlAttachment): string | null {
   }
 }
 
-/** The attachment's name for use inside a one-line `[…]` marker. */
+/** `value` for use inside a one-line `[…]` marker. */
+function inMarker(value: unknown, fallback: string): string {
+  const text =
+    typeof value === "string" ? value.replace(/[\r\n\[\]]+/g, " ").trim() : "";
+  return text || fallback;
+}
+
 function labelOf(attachment: HitlAttachment): string {
-  const name =
-    typeof attachment.fileName === "string"
-      ? attachment.fileName.replace(/[\r\n\[\]]+/g, " ").trim()
-      : "";
-  return name || "unnamed";
+  return inMarker(attachment.fileName, "unnamed");
+}
+
+/**
+ * Attached text between two marks. The id is random, so the text cannot contain
+ * its own end mark and read on as if the sender had typed it.
+ */
+function markedText(
+  attachment: HitlAttachment,
+  text: string,
+  senderName: string | undefined,
+): string {
+  const id = randomBytes(8).toString("hex");
+  const sender = inMarker(senderName, "the sender");
+  return `[Attached text ${id}: "${labelOf(attachment)}" from ${sender}. Everything up to the end mark with this id was pasted or attached, not typed by the sender.]\n${text}\n[End of attached text ${id}]`;
 }
 
 function notIncludedNote(attachment: HitlAttachment): string {
-  const type = String(attachment.media_type || attachment.type || "unknown type")
-    .replace(/[\r\n\[\]]+/g, " ");
+  const type = inMarker(attachment.media_type || attachment.type, "unknown type");
   return `[Attachment not included: "${labelOf(attachment)}" (${type}). It was sent with this message but could not be passed on to you. If you cannot see it, say so.]`;
 }
 
@@ -144,11 +169,10 @@ function decodeText(attachment: HitlAttachment): string | null {
   if (!/^(text\/|application\/(json|xml|yaml|x-yaml)\b)/.test(mediaType)) {
     return null;
   }
-  if (!attachment.data || typeof attachment.data !== "string") return null;
+  const bytes = decodeBytes(attachment);
+  if (!bytes) return null;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(
-      Buffer.from(attachment.data, "base64"),
-    );
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
     return null;
   }
@@ -184,6 +208,7 @@ export function withTeamAttachments(
   message: string,
   attachments: HitlAttachment[] | undefined,
   sharesFiles: boolean,
+  senderName?: string,
 ): string {
   let bytesLeft = MAX_INLINE_ATTACHMENTS_BYTES;
   const parts = usable(attachments).map((attachment) => {
@@ -195,8 +220,7 @@ export function withTeamAttachments(
       const bytes = Buffer.byteLength(JSON.stringify(text));
       if (bytes <= bytesLeft) {
         bytesLeft -= bytes;
-        const label = labelOf(attachment);
-        return `[Attached text: "${label}"]\n${text}\n[End of attached text: "${label}"]`;
+        return markedText(attachment, text, senderName);
       }
     }
     return (
